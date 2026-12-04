@@ -1,0 +1,87 @@
+[
+  {
+    "event": "committed",
+    "sha": "8eb5263d8119d871a80f4493ad3cef8daea1da94",
+    "message": "feat: synthetic change 7fec40",
+    "author_date": "2024-10-07T12:26:20Z",
+    "committer_date": "2024-10-07T12:26:20Z",
+    "parents": [
+      "037c1bc9848fbc5117ca7a3e182bd9ca08cdbc4d"
+    ]
+  },
+  {
+    "event": "commented",
+    "id": 6037880598,
+    "created_at": "2024-10-07T12:26:55Z",
+    "updated_at": "2024-10-07T12:26:55Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 6f90d2.\n\nProsecutor verdict: **BROKEN**\n\nVERDICT: BROKEN"
+  },
+  {
+    "event": "commented",
+    "id": 6037881444,
+    "created_at": "2024-10-07T12:26:58Z",
+    "updated_at": "2024-10-07T12:28:38Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body c958f5.\n\n<!-- fleet-record {\"conditions\": [], \"reason\": \"\", \"attempts\": [{\"at\": \"2024-10-07T12:26:57.858608+00:00\", \"agent\": \"builder\", \"outcome\": \"FIXED\"}]} -->"
+  },
+  {
+    "event": "closed",
+    "id": 32688720376,
+    "created_at": "2024-10-07T12:27:42Z",
+    "actor": "example-owner",
+    "state_reason": null
+  },
+  {
+    "event": "head_ref_deleted",
+    "id": 32688722650,
+    "created_at": "2024-10-07T12:27:43Z",
+    "actor": "example-owner"
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T12:55:57Z",
+    "updated_at": "2024-10-07T12:55:57Z",
+    "actor": "example-owner",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 518,
+      "title": "Synthetic title 09b135.",
+      "state": "closed",
+      "state_reason": "not_planned",
+      "user": "example-owner",
+      "labels": [],
+      "body": "Synthetic body e01b34.",
+      "is_pull_request": false,
+      "merged_at": null
+    }
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T13:40:45Z",
+    "updated_at": "2024-10-07T13:40:45Z",
+    "actor": "example-owner",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 519,
+      "title": "Synthetic title 5e6381.",
+      "state": "open",
+      "state_reason": null,
+      "user": "example-owner",
+      "labels": [
+        "waiting"
+      ],
+      "body": "Synthetic body c5b659.",
+      "is_pull_request": false,
+      "merged_at": null
+    }
+  }
+]

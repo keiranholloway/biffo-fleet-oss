@@ -1,0 +1,109 @@
+#!/bin/sh
+# Read-only gh wrapper for agent sessions (first on PATH via consumer.credentials.agent_env_for).
+# Allowed: issue/pr view|list|diff|checks|status, run view|list, repo view, search *,
+# `api <path>` as a GET (fields only with an explicit -X GET: without it gh POSTs them), and
+# `api graphql` whose query is not a mutation. Everything else exits 97.
+# The real gh is $FLEET_REAL_GH, else the first other `gh` on PATH.
+#
+# This wrapper is the one place that reads gh's arguments. The agents' permission settings
+# (.claude/settings/*.settings.json) deny only the named write verbs: a glob cannot tell
+# `gh api graphql -f query=...` (a read) from a REST `-f` (a POST), and `gh pr *` denied
+# `gh pr view` (refused read verbs). The read-only App token is the barrier
+# underneath both: a write that got past them would still be refused by GitHub.
+
+refuse() {
+  echo "mutating gh call refused in agent session: gh $*" >&2
+  exit 97
+}
+
+real_gh() {
+  if [ -n "${FLEET_REAL_GH:-}" ] && [ -x "$FLEET_REAL_GH" ]; then
+    printf '%s\n' "$FLEET_REAL_GH"; return
+  fi
+  self_dir=$(cd "$(dirname "$0")" && pwd)
+  oldifs=$IFS; IFS=:
+  for d in $PATH; do
+    [ -n "$d" ] || continue
+    [ "$(cd "$d" 2>/dev/null && pwd)" = "$self_dir" ] && continue
+    if [ -x "$d/gh" ]; then IFS=$oldifs; printf '%s\n' "$d/gh"; return; fi
+  done
+  IFS=$oldifs
+  echo "agent gh wrapper: real gh not found" >&2
+  exit 127
+}
+
+cmd="${1:-}"
+sub="${2:-}"
+case "$cmd" in
+  issue|pr)
+    case "$sub" in view|list|diff|checks|status) ;; *) refuse "$@" ;; esac ;;
+  run)
+    case "$sub" in view|list) ;; *) refuse "$@" ;; esac ;;
+  repo)
+    case "$sub" in view) ;; *) refuse "$@" ;; esac ;;
+  search) ;;
+  api)
+    shift
+    endpoint=""; method=""; fields=0; input=0; query=""; take=""
+    field() {
+      fields=1
+      case "$1" in
+        query=@-) refuse api "$@" ;;
+        query=@*) query=$(cat "${1#query=@}" 2>/dev/null) || refuse api "$@" ;;
+        query=*) query=${1#query=} ;;
+      esac
+    }
+    for a in "$@"; do
+      if [ -n "$take" ]; then
+        case "$take" in method) method=$a ;; field) field "$a" ;; esac
+        take=""; continue
+      fi
+      case "$a" in
+        -X|--method) take=method ;;
+        -X*) method=${a#-X} ;;
+        --method=*) method=${a#--method=} ;;
+        -f|-F|--field|--raw-field) take=field ;;
+        --field=*|--raw-field=*) field "${a#*=}" ;;
+        -f*|-F*) field "${a#-?}" ;;
+        --input) input=1; take=skip ;;
+        --input=*) input=1 ;;
+        -H|--header|-q|--jq|-t|--template|-p|--preview|--hostname|--cache) take=skip ;;
+        -*) ;;
+        *) [ -z "$endpoint" ] && endpoint=$a ;;
+      esac
+    done
+    if [ "$endpoint" = graphql ]; then
+      # A read is a query: refuse a mutation (or a body the wrapper cannot see).
+      [ "$input" = 0 ] && [ -n "$query" ] || refuse api "$@"
+      case "$method" in ""|[Pp][Oo][Ss][Tt]) ;; *) refuse api "$@" ;; esac
+      if printf '%s' "$query" | grep -Eq '(^|[^A-Za-z0-9_])mutation([^A-Za-z0-9_]|$)'; then refuse api "$@"; fi
+    else
+      [ "$input" = 0 ] || refuse api "$@"
+      case "$method" in
+        [Gg][Ee][Tt]) ;;
+        "") [ "$fields" = 0 ] || refuse api "$@" ;;  # gh sends fields as a POST unless told GET
+        *) refuse api "$@" ;;
+      esac
+    fi
+    set -- api "$@" ;;
+  *) refuse "$@" ;;
+esac
+
+# Pick the read-only token for the owner named in the command (-R/--repo, or repos/<o>/ | orgs/<o>/
+# in an api path); GH_TOKEN_<OWNER> (upper-cased, - -> _) if set, else GH_TOKEN stays.
+owner=""; take=0
+for a in "$@"; do
+  if [ "$take" = 1 ]; then owner=${a%%/*}; break; fi
+  case "$a" in
+    -R|--repo) take=1 ;;
+    -R?*) owner=${a#-R}; owner=${owner%%/*}; break ;;
+    --repo=*) owner=${a#--repo=}; owner=${owner%%/*}; break ;;
+    repos/*|/repos/*|orgs/*|/orgs/*) if [ "$cmd" = api ]; then owner=${a#/}; owner=${owner#*/}; owner=${owner%%/*}; break; fi ;;
+  esac
+done
+if [ -n "$owner" ]; then
+  var="GH_TOKEN_$(printf '%s' "$owner" | tr 'a-z-' 'A-Z_')"
+  case "$var" in *[!A-Za-z0-9_]*) ;; *) eval "tok=\${$var:-}"; [ -n "$tok" ] && export GH_TOKEN="$tok" ;; esac
+fi
+
+exec "$(real_gh)" "$@"

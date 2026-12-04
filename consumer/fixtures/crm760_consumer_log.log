@@ -1,0 +1,4 @@
+issue_state: example-org/example-repo#760 -> waiting (removed: [], ok: False)
+poll: delivery a51a62a9-8127-1111-209a-5d180e6edc83 -- check_suite at 07294772aac99a2d51eb3aec0fcd9e09d5c77b4b: re-checked waiting PRs: none
+poll: delivery e93ffb69-0c6f-1111-48c9-1ce84045aa35 -- check_suite at 07294772aac99a2d51eb3aec0fcd9e09d5c77b4b: re-checked waiting PRs: none
+poll: delivery b3558145-a540-1111-4229-66deb6595e85 -- check_suite at 07294772aac99a2d51eb3aec0fcd9e09d5c77b4b: re-checked waiting PRs: none

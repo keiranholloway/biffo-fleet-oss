@@ -1,0 +1,8 @@
+[Unit]
+Description=Shared memory ceiling for all biffo-fleet agent scopes
+
+[Slice]
+# Every agent runs in its own scope under this slice; together they are capped here so that
+# FLEET_MAX_CONCURRENCY agents cannot exhaust the machine.
+MemoryMax={{memory_max}}
+MemorySwapMax=0

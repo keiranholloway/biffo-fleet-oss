@@ -1,0 +1,41 @@
+site_name: biffo-fleet
+site_description: An event-driven fleet of Claude agents that works GitHub issues and pull requests.
+docs_dir: docs
+strict: true
+theme:
+  name: readthedocs
+nav:
+  - Overview: index.md
+  - Concepts: concepts/index.md
+  - Working with the fleet: working/index.md
+  - Operating:
+      - Installing: operating/install.md
+      - Running and upgrading: operating/running.md
+      - Troubleshooting: operating/troubleshooting.md
+      - Delivery-log probe: operating/delivery-probe.md
+      - Releasing: operating/releasing.md
+  - Reference:
+      - Overview: reference/index.md
+      - Config keys: reference/config.md
+      - Environment variables: reference/environment.md
+      - Command line: reference/cli.md
+      - Labels and markers: reference/labels.md
+      - Verdict tokens and routes: reference/verdicts.md
+      - Agents:
+          - Overview: reference/agents/index.md
+          - builder: reference/agents/builder.md
+          - closer: reference/agents/closer.md
+          - decider: reference/agents/decider.md
+          - implementer: reference/agents/implementer.md
+          - planner: reference/agents/planner.md
+          - prosecutor: reference/agents/prosecutor.md
+          - rebaser: reference/agents/rebaser.md
+          - triage: reference/agents/triage.md
+          - verifier: reference/agents/verifier.md
+  - Security model: security/index.md
+  - Extending:
+      - The extension API: extending/index.md
+      - Example, the biffo extension: extending/biffo.md
+  - Architecture:
+      - Overview: architecture/index.md
+      - "ADR-0020: bounded state model": architecture/adr-0020.md

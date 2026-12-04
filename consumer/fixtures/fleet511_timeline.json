@@ -1,0 +1,304 @@
+[
+  {
+    "event": "labeled",
+    "id": 32688334027,
+    "created_at": "2024-10-07T12:22:38Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "ready"
+  },
+  {
+    "event": "commented",
+    "id": 6037809331,
+    "created_at": "2024-10-07T12:22:41Z",
+    "updated_at": "2024-10-07T13:42:49Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body de15e1.\n\n<!-- fleet-record {\"conditions\": [], \"reason\": \"\", \"attempts\": [{\"at\": \"2024-10-07T12:22:41.512421+00:00\", \"agent\": \"implementer\", \"outcome\": \"PR_OPENED\"}, {\"at\": \"2024-10-07T12:36:17.647147+00:00\", \"agent\": \"implementer\", \"outcome\": \"PR_OPENED\"}, {\"at\": \"2024-10-07T13:41:00.498259+00:00\", \"agent\": \"implementer\", \"outcome\": \"PR_OPENED\"}]} -->"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32688340794,
+    "created_at": "2024-10-07T12:22:43Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "ready"
+  },
+  {
+    "event": "labeled",
+    "id": 32688341534,
+    "created_at": "2024-10-07T12:22:44Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "fleet-v2-in-progress"
+  },
+  {
+    "event": "renamed",
+    "id": 32688490182,
+    "created_at": "2024-10-07T12:24:49Z",
+    "actor": "example-owner",
+    "rename": {
+      "from": "Liveness misses stalls behind a wait chain: report each stalled root (needs-human, cycle, dead or missing condition) with its waiters",
+      "to": "Enforce the wait invariant: an item is never left waiting on a condition that can't resolve; it goes to needs-human"
+    }
+  },
+  {
+    "event": "unlabeled",
+    "id": 32688617387,
+    "created_at": "2024-10-07T12:26:25Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "fleet-v2-in-progress"
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T12:26:25Z",
+    "updated_at": "2024-10-07T12:26:25Z",
+    "actor": "example-fleet-bot[bot]",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 512,
+      "title": "Synthetic title c495c5.",
+      "state": "closed",
+      "state_reason": null,
+      "user": "example-fleet-bot[bot]",
+      "labels": [],
+      "body": "Synthetic body fb1b63.",
+      "is_pull_request": true,
+      "merged_at": null
+    }
+  },
+  {
+    "event": "labeled",
+    "id": 32688617692,
+    "created_at": "2024-10-07T12:26:26Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "awaiting-read-verification"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32689358638,
+    "created_at": "2024-10-07T12:36:14Z",
+    "actor": "example-owner",
+    "label": "awaiting-read-verification"
+  },
+  {
+    "event": "labeled",
+    "id": 32689358760,
+    "created_at": "2024-10-07T12:36:14Z",
+    "actor": "example-owner",
+    "label": "ready"
+  },
+  {
+    "event": "labeled",
+    "id": 32689365125,
+    "created_at": "2024-10-07T12:36:19Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "fleet-v2-in-progress"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32689365128,
+    "created_at": "2024-10-07T12:36:19Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "ready"
+  },
+  {
+    "event": "referenced",
+    "id": 32689727731,
+    "created_at": "2024-10-07T12:41:06Z",
+    "actor": "example-fleet-bot[bot]",
+    "commit_id": "7c8a66d8eb09eaa559acf8acaba3770dd7b73156"
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T12:41:09Z",
+    "updated_at": "2024-10-07T12:41:09Z",
+    "actor": "example-fleet-bot[bot]",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 513,
+      "title": "Synthetic title c89d72.",
+      "state": "closed",
+      "state_reason": null,
+      "user": "example-fleet-bot[bot]",
+      "labels": [],
+      "body": "Synthetic body 7d4154.",
+      "is_pull_request": true,
+      "merged_at": "2024-10-07T12:42:41Z"
+    }
+  },
+  {
+    "event": "unlabeled",
+    "id": 32689732507,
+    "created_at": "2024-10-07T12:41:10Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "fleet-v2-in-progress"
+  },
+  {
+    "event": "labeled",
+    "id": 32689732661,
+    "created_at": "2024-10-07T12:41:10Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "awaiting-read-verification"
+  },
+  {
+    "event": "referenced",
+    "id": 32689850828,
+    "created_at": "2024-10-07T12:42:43Z",
+    "actor": "example-fleet-bot[bot]",
+    "commit_id": "1676d40cbc5f11e986b0f00242137cd76e70371b"
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T12:55:57Z",
+    "updated_at": "2024-10-07T12:55:57Z",
+    "actor": "example-owner",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 518,
+      "title": "Synthetic title 09b135.",
+      "state": "closed",
+      "state_reason": "not_planned",
+      "user": "example-owner",
+      "labels": [],
+      "body": "Synthetic body e01b34.",
+      "is_pull_request": false,
+      "merged_at": null
+    }
+  },
+  {
+    "event": "commented",
+    "id": 6038584553,
+    "created_at": "2024-10-07T13:07:23Z",
+    "updated_at": "2024-10-07T13:07:23Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body feab1b.\n\nVERDICT: CLOSE"
+  },
+  {
+    "event": "closed",
+    "id": 32691737282,
+    "created_at": "2024-10-07T13:07:24Z",
+    "actor": "example-fleet-bot[bot]",
+    "state_reason": null
+  },
+  {
+    "event": "unlabeled",
+    "id": 32691739464,
+    "created_at": "2024-10-07T13:07:26Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "awaiting-read-verification"
+  },
+  {
+    "event": "labeled",
+    "id": 32691789008,
+    "created_at": "2024-10-07T13:08:00Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "closed-by-fleet"
+  },
+  {
+    "event": "reopened",
+    "id": 32692084850,
+    "created_at": "2024-10-07T13:11:30Z",
+    "actor": "example-owner",
+    "state_reason": "reopened"
+  },
+  {
+    "event": "commented",
+    "id": 6038662322,
+    "created_at": "2024-10-07T13:11:31Z",
+    "updated_at": "2024-10-07T13:11:31Z",
+    "actor": "example-owner",
+    "user": "example-owner",
+    "author_association": "OWNER",
+    "body": "Synthetic body 178dcc."
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T13:40:45Z",
+    "updated_at": "2024-10-07T13:40:45Z",
+    "actor": "example-owner",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 519,
+      "title": "Synthetic title 5e6381.",
+      "state": "open",
+      "state_reason": null,
+      "user": "example-owner",
+      "labels": [
+        "waiting"
+      ],
+      "body": "Synthetic body c5b659.",
+      "is_pull_request": false,
+      "merged_at": null
+    }
+  },
+  {
+    "event": "labeled",
+    "id": 32694503383,
+    "created_at": "2024-10-07T13:40:57Z",
+    "actor": "example-owner",
+    "label": "ready"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32694503431,
+    "created_at": "2024-10-07T13:40:57Z",
+    "actor": "example-owner",
+    "label": "closed-by-fleet"
+  },
+  {
+    "event": "labeled",
+    "id": 32694511379,
+    "created_at": "2024-10-07T13:41:03Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "fleet-v2-in-progress"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32694511805,
+    "created_at": "2024-10-07T13:41:03Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "ready"
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T13:42:07Z",
+    "updated_at": "2024-10-07T13:42:07Z",
+    "actor": "example-fleet-bot[bot]",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 520,
+      "title": "Synthetic title 1b1ac3.",
+      "state": "open",
+      "state_reason": null,
+      "user": "example-fleet-bot[bot]",
+      "labels": [
+        "waiting"
+      ],
+      "body": "Synthetic body 652508.",
+      "is_pull_request": true,
+      "merged_at": null
+    }
+  },
+  {
+    "event": "labeled",
+    "id": 32694597517,
+    "created_at": "2024-10-07T13:42:08Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "awaiting-read-verification"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32694597546,
+    "created_at": "2024-10-07T13:42:08Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "fleet-v2-in-progress"
+  }
+]

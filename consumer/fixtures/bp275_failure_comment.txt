@@ -1,0 +1,9 @@
+Attempted an automatic implementation, including one self-correction retry; still not resolved, so it needs your decision.
+
+<details><summary>Last attempt's failure</summary>
+
+implementer reported DONE but template-ownership routing failed: the change to `scripts/example-check.sh`, `.github/workflows/example-sync.yml`, `config/example-manifest.json` does not apply to the example-owner/biffo-template `dev` tree (error: patch failed: scripts/example-check.sh:154; error: scripts/example-check.sh: patch does not apply); edit against the template's current content
+
+</details>
+
+No PR opened.

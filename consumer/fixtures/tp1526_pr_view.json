@@ -1,0 +1,262 @@
+{
+  "author": {
+    "is_bot": true,
+    "login": "app/example-fleet-bot"
+  },
+  "baseRefName": "dev",
+  "body": "Synthetic body ab82ab.",
+  "comments": [
+    {
+      "id": "IC_kwSynthetic7ecdc0944e",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body d961f9.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES",
+      "createdAt": "2024-10-06T12:27:15Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6016212364",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_kwSynthetic72bfb9e88b",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body d7c083.",
+      "createdAt": "2024-10-06T12:27:20Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6016213909",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_kwSynthetic77473ec81f",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body 14f6f8.\n\n<!-- fleet-record {\"conditions\": [], \"reason\": \"SURVIVES: merge failed (a required status check is not yet satisfied -\\u002d may resolve once checks complete)\", \"attempts\": [{\"at\": \"2024-10-06T12:27:22.053429+00:00\", \"agent\": \"rebaser\", \"outcome\": \"RESOLVED\"}, {\"at\": \"2024-10-06T13:16:01.607133+00:00\", \"agent\": \"builder\", \"outcome\": null}, {\"at\": \"2024-10-06T18:03:51.375752+00:00\", \"agent\": \"builder\", \"outcome\": \"FIXED\"}]} -->",
+      "createdAt": "2024-10-06T12:27:22Z",
+      "includesCreatedEdit": true,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6016214313",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_kwSynthetic2f7e338eb4",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body ccce5a.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES",
+      "createdAt": "2024-10-06T12:54:45Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6016708938",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_kwSyntheticfc11375157",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body 240f1d.",
+      "createdAt": "2024-10-06T13:16:00Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6017093430",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_kwSynthetic48b414582b",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body 240f1d.",
+      "createdAt": "2024-10-06T18:03:50Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6022372892",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_kwSynthetic5dab9d4a37",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body c3ea96.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES",
+      "createdAt": "2024-10-06T18:18:08Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6022643435",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_kwSynthetica06bdafce2",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body 240f1d.",
+      "createdAt": "2024-10-06T18:46:44Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6023124789",
+      "viewerDidAuthor": false
+    },
+    {
+      "id": "IC_kwSyntheticdd8e862377",
+      "author": {
+        "login": "example-fleet-bot"
+      },
+      "authorAssociation": "NONE",
+      "body": "Synthetic body 452dd9.",
+      "createdAt": "2024-10-06T18:47:07Z",
+      "includesCreatedEdit": false,
+      "isMinimized": false,
+      "minimizedReason": "",
+      "reactionGroups": [],
+      "url": "https://github.com/example-org/example-repo/pull/1526#issuecomment-6023132508",
+      "viewerDidAuthor": false
+    }
+  ],
+  "createdAt": "2024-10-06T12:24:15Z",
+  "headRefName": "fleet/issue-1523",
+  "headRefOid": "9d0203d76115406bd957e9c4daabc889eccf0d88",
+  "isDraft": false,
+  "labels": [
+    {
+      "id": "LA_kwSynthetic7c5440155a",
+      "name": "needs-human",
+      "description": "Synthetic description d289a0.",
+      "color": "fbca04"
+    }
+  ],
+  "mergeStateStatus": "BLOCKED",
+  "mergeable": "MERGEABLE",
+  "number": 1526,
+  "reviewDecision": "",
+  "state": "OPEN",
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:17:04Z",
+      "conclusion": "SKIPPED",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510106719/job/112428731402",
+      "name": "Analyze (${{ matrix.language }})",
+      "startedAt": "2024-10-06T18:17:04Z",
+      "status": "COMPLETED",
+      "workflowName": "CodeQL"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:24:40Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510107097/job/112428735409",
+      "name": "JS (lint, types, test, audit)",
+      "startedAt": "2024-10-06T18:19:07Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:45:04Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510106827/job/112428730469",
+      "name": "RLS (real Postgres)",
+      "startedAt": "2024-10-06T18:17:05Z",
+      "status": "COMPLETED",
+      "workflowName": "RLS Tests"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:18:15Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510106698/job/112428729883",
+      "name": "Release Guards",
+      "startedAt": "2024-10-06T18:17:05Z",
+      "status": "COMPLETED",
+      "workflowName": "Release Guards"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:18:58Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510106757/job/112428730189",
+      "name": "Secret Scan (services/marketing, vendored config)",
+      "startedAt": "2024-10-06T18:18:53Z",
+      "status": "COMPLETED",
+      "workflowName": "Vendored plugin gitleaks (marketing)"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:19:06Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510107097/job/112428735298",
+      "name": "Real Core schema (Postgres + live Core)",
+      "startedAt": "2024-10-06T18:19:00Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:46:27Z",
+      "conclusion": "FAILURE",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510107097/job/112428735334",
+      "name": "Python (lint, types, test, security)",
+      "startedAt": "2024-10-06T18:19:00Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:19:15Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510107097/job/112428735347",
+      "name": "Secret Scan",
+      "startedAt": "2024-10-06T18:19:02Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-06T18:21:06Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37510107097/job/112428734998",
+      "name": "Terraform Validate & Security",
+      "startedAt": "2024-10-06T18:19:00Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "StatusContext",
+      "context": "Error-branch coverage",
+      "startedAt": "2024-10-06T18:45:13Z",
+      "state": "SUCCESS",
+      "targetUrl": "https://github.com/example-org/example-repo/actions/runs/37510107097"
+    }
+  ],
+  "title": "Synthetic title a7a4b1."
+}

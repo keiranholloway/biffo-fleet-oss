@@ -1,0 +1,784 @@
+"""R2: read-only checks the consumer runs itself (with its own credentials) and hands to the
+closer/verifier as evidence. Each check returns {"ok": bool, "evidence": str}. Evidence never
+contains secrets: file checks report presence and mode only, token checks only an expiry date.
+Checks never raise; an error is {"ok": False, "evidence": "error: ..."}.
+"""
+from __future__ import annotations
+
+import functools
+import json
+import os
+import re
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from consumer.credentials import cloudwatch_credentials_for, env_for
+from consumer import config, event_state
+from consumer.owner_comments import trusted_issues
+
+EDGE_LOG_GROUP = config.get().edge_log_group_name  # [aws] edge_log_group (default /aws/lambda/<edge_lambda_name>)
+
+
+def _result(ok: bool, evidence: str) -> dict:
+    return {"ok": bool(ok), "evidence": evidence}
+
+
+def _since_epoch(since) -> float:
+    """Epoch seconds from a number, ISO-8601 string, or None (= 0)."""
+    if since in (None, ""):
+        return 0.0
+    if isinstance(since, (int, float)):
+        return float(since)
+    s = str(since).strip()
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        return float(s)
+    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _gh(args: list[str], repo: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120, env=env or env_for(repo))
+
+
+def _split_ref(ref: str) -> tuple[str, str]:
+    m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", ref.strip())
+    if not m:
+        raise ValueError(f"not an owner/repo#N reference: {ref!r}")
+    return m.group(1), m.group(2)
+
+
+def _safe(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except Exception as e:  # noqa: BLE001
+            return _result(False, f"error: {type(e).__name__}: {str(e)[:200]}")
+    return wrapper
+
+
+@_safe
+def file_exists(path: str) -> dict:
+    p = Path(os.path.expanduser(path))
+    if not p.exists():
+        return _result(False, f"file_exists({path}): absent")
+    mode = oct(p.stat().st_mode & 0o777)
+    return _result(True, f"file_exists({path}): present, mode {mode}")
+
+
+@_safe
+def event_received(event_type: str, repo: str, since=None) -> dict:
+    last = event_state.last_received(repo, event_type)
+    label = f"event_received({event_type}, {repo}, {since or 'ever'})"
+    if last is None:
+        return _result(False, f"{label}: none recorded")
+    when = datetime.fromtimestamp(last, timezone.utc).isoformat()
+    if last < _since_epoch(since):
+        return _result(False, f"{label}: last received {when}, before since")
+    return _result(True, f"{label}: last received {when}")
+
+
+@_safe
+def edge_lambda_matches(client=None) -> dict:
+    from consumer import edge_deploy  # noqa: PLC0415
+
+    if client is None:
+        import boto3  # noqa: PLC0415
+
+        client = boto3.client("lambda")
+    expected = edge_deploy.zip_sha256(edge_deploy.build_zip())
+    live = client.get_function_configuration(FunctionName=edge_deploy.FUNCTION_NAME).get("CodeSha256")
+    return _result(live == expected, f"edge_lambda_matches: deployed {live}, built {expected}")
+
+
+@_safe
+def edge_drops(reason_prefix: str, since=None, client=None, repo: str | None = None) -> dict:
+    """ok is True when the query succeeds; the count is the evidence."""
+    if client is None:
+        import boto3  # noqa: PLC0415
+
+        creds = cloudwatch_credentials_for(repo or config.get().fleet_repo)
+        client = boto3.client(
+            "logs", aws_access_key_id=creds["aws_access_key_id"],
+            aws_secret_access_key=creds["aws_secret_access_key"], region_name=creds["region"],
+        )
+    start_ms = int(_since_epoch(since) * 1000)
+    needle = f"edge: dropped {reason_prefix}"
+    count, token = 0, None
+    while True:
+        kw = {"logGroupName": EDGE_LOG_GROUP, "startTime": start_ms, "filterPattern": f'"{needle}"'}
+        if token:
+            kw["nextToken"] = token
+        page = client.filter_log_events(**kw)
+        count += sum(1 for e in page.get("events", []) if needle in e.get("message", ""))
+        token = page.get("nextToken")
+        if not token:
+            break
+    return _result(True, f"edge_drops({reason_prefix}, {since or 'ever'}): {count} dropped")
+
+
+_WORKFLOW_FILE = re.compile(r"(\d+|[\w.-]+\.ya?ml)")
+
+
+def workflow_lookup(repo: str, workflow: str) -> tuple[str, str]:
+    """Resolve a workflow's file name, id or display name to what the runs endpoint takes.
+    Returns (status, ref): status is "ok" (ref is the file name or id), "missing" (the repo has no such
+    workflow) or "error" (could not be read, so not known to be missing)."""
+    try:
+        if _WORKFLOW_FILE.fullmatch(workflow):
+            out = _gh(["api", f"repos/{repo}/actions/workflows/{workflow}"], repo)
+            if out.returncode == 0:
+                return "ok", workflow
+            return ("missing" if "404" in (out.stderr or "") + (out.stdout or "") else "error"), workflow
+        found = list_workflows(repo)
+        if found is None:
+            return "error", workflow
+        want = workflow.strip().lower()
+        for file, name in found:
+            if name.strip().lower() == want:
+                return "ok", file
+        return "missing", workflow
+    except Exception:  # noqa: BLE001
+        return "error", workflow
+
+
+def list_workflows(repo: str) -> list[tuple[str, str]] | None:
+    """(file name, display name) of the repo's Actions workflows; None when they cannot be read. Not a primitive."""
+    out = _gh(["api", f"repos/{repo}/actions/workflows?per_page=100"], repo)
+    if out.returncode != 0:
+        return None
+    return [(str(w.get("path", "")).rsplit("/", 1)[-1] or str(w.get("id")), str(w.get("name", "")))
+            for w in json.loads(out.stdout).get("workflows", [])]
+
+
+def workflows_run_at(repo: str, sha: str) -> set[str] | None:
+    """The file names of the workflows with a run at `sha`; None when the runs cannot be read. Not a primitive."""
+    try:
+        out = _gh(["api", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"], repo)
+        if out.returncode != 0:
+            return None
+        return {str(r.get("path", "")).rsplit("/", 1)[-1] for r in json.loads(out.stdout).get("workflow_runs", [])}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+FAILED_CONCLUSIONS = ("failure", "cancelled", "timed_out", "startup_failure", "action_required")
+_LATER_RUNS = 20  # the newest runs of the workflow on the commit's branch read for a later run that contains it
+_COMPARES = 5     # of which at most this many distinct commits are compared
+
+
+def workflow_state(repo: str, workflow: str) -> str | None:
+    """The workflow's Actions state (`active`, `disabled_manually`, `disabled_inactivity`, ...); None when unreadable.
+    `workflow` is a file name or id. Not a primitive."""
+    try:
+        out = _gh(["api", f"repos/{repo}/actions/workflows/{workflow}", "--jq", ".state"], repo)
+    except Exception:  # noqa: BLE001
+        return None
+    return out.stdout.strip() or None if out.returncode == 0 else None
+
+
+def full_sha(repo: str, sha: str) -> str | bool | None:
+    """The full sha when `repo` has the commit, False when GitHub says it does not, None when it could not be read."""
+    try:
+        out = _gh(["api", f"repos/{repo}/commits/{sha}", "--jq", ".sha"], repo)
+    except Exception:  # noqa: BLE001 -- no token for the owner, a timeout: not known either way
+        return None
+    if out.returncode == 0 and _FULL_SHA.fullmatch(out.stdout.strip()):
+        return out.stdout.strip()
+    return False if re.search(r"\b(404|422)\b|No commit found", out.stderr or "") else None
+
+
+def _default_branch(repo: str) -> str | None:
+    out = _gh(["api", f"repos/{repo}", "--jq", ".default_branch"], repo)
+    return out.stdout.strip() or None if out.returncode == 0 else None
+
+
+def _compare(repo: str, sha: str, head: str) -> bool | None:
+    """True when `head` is a later commit that contains `sha`, False when it is not, None when the compare could
+    not be read (a failed call is unknown, never "not contained")."""
+    out = _gh(["api", f"repos/{repo}/compare/{sha}...{head}", "--jq", ".status"], repo)
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() in ("ahead", "identical")
+
+
+def _contains(repo: str, sha: str, head: str) -> bool:
+    """True when `head` is a later commit that contains `sha`."""
+    return _compare(repo, sha, head) is True
+
+
+@_safe
+def workflow_succeeded(repo: str, workflow: str, sha: str) -> dict:
+    """`workflow` is the workflow's file name, id or display name; `sha` may be short. Met by a successful run at
+    the commit, or at a later commit on its branch that contains it: a deploy runs only for the newest push, and a
+    CI run that failed in an outage is followed by green ones. `failed` (it can never be met; waiting.check_met
+    returns FAILED and recheck() routes the item on) when the commit's runs all finished, one failed, and no later
+    run that contains it succeeded or is still running. Items otherwise
+    waited for ever on a failed run, on a commit no deploy ran at, and on a short sha the runs endpoint never
+    matches."""
+    label = f"workflow_succeeded({repo}, {workflow}, {sha[:10]})"
+    ref = workflow
+    if not _WORKFLOW_FILE.fullmatch(workflow):
+        status, ref = workflow_lookup(repo, workflow)
+        if status == "missing":
+            return {**_result(False, f"{label}: no such workflow in the repo"), "unevaluable": True}
+        if status != "ok":
+            return _result(False, f"{label}: gh error")
+    full = sha if _FULL_SHA.fullmatch(sha) else full_sha(repo, sha)
+    if full is None:
+        return _result(False, f"error: {label}: the commit could not be read")
+    if full is False:
+        return {**_result(False, f"{label}: no such commit in the repo"), "unevaluable": True}
+    out = _gh(["api", f"repos/{repo}/actions/workflows/{ref}/runs?head_sha={full}&per_page=20"], repo)
+    if out.returncode != 0:
+        if "404" in (out.stderr or "") + (out.stdout or ""):
+            return {**_result(False, f"{label}: no such workflow in the repo"), "unevaluable": True}
+        return _result(False, f"{label}: gh error")
+    runs = json.loads(out.stdout).get("workflow_runs", [])
+    if any(r.get("conclusion") == "success" for r in runs):
+        return _result(True, f"{label}: {len(runs)} runs, success=True")
+    if any(r.get("status") != "completed" for r in runs):
+        return _result(False, f"{label}: {len(runs)} runs, still running")
+    branch = next((r.get("head_branch") for r in runs if r.get("head_branch")), None) or _default_branch(repo)
+    in_flight = False
+    later_failed: list[str] = []  # conclusion of the newest later run that contains the commit, when it failed
+    if branch:
+        out = _gh(["api", f"repos/{repo}/actions/workflows/{ref}/runs?branch={branch}&per_page={_LATER_RUNS}"], repo)
+        if out.returncode != 0:
+            return _result(False, f"{label}: gh error")
+        seen: set[str] = set()
+        for r in json.loads(out.stdout).get("workflow_runs", []):  # newest first
+            head = r.get("head_sha") or ""
+            done_bad = r.get("status") == "completed" and r.get("conclusion") in FAILED_CONCLUSIONS
+            if head in seen or head == full or not (
+                    r.get("conclusion") == "success" or r.get("status") != "completed" or done_bad):
+                continue
+            if len(seen) >= _COMPARES:
+                break
+            seen.add(head)
+            if _contains(repo, full, head):
+                if r.get("conclusion") == "success":
+                    return _result(True, f"{label}: met by the later successful run at {head[:10]}, which contains it")
+                if done_bad:
+                    if not later_failed and not in_flight:
+                        later_failed = [str(r.get("conclusion"))]
+                else:
+                    in_flight = True
+    if not in_flight:
+        # A disabled workflow starts nothing: no run is coming, so the wait can never be met (an item
+        # once waited on a `disabled_manually` Deploy).
+        state = workflow_state(repo, ref)
+        if state and state.startswith("disabled"):
+            return {**_result(False, f"{label}: the workflow is {state}, so no run will come"), "failed": True}
+    failed = sorted({str(r.get("conclusion")) for r in runs if r.get("conclusion") in FAILED_CONCLUSIONS})
+    failed = failed or later_failed  # a scheduled workflow never runs at the commit; its later failure ends the wait
+    if failed and not in_flight:
+        return {**_result(False, f"{label}: {', '.join(failed)}, and no later run that contains it succeeded"),
+                "failed": True}
+    return _result(False, f"{label}: {len(runs)} runs, not yet succeeded")
+
+
+RESYNC_WORKFLOW = "plugin-staleness-report.yml"  # biffo-template's report: opens the plugin resync PRs
+_PROVENANCE = "services/{plugin}/.biffo-plugin-provenance.json"
+_DELIVERY_ERROR = "error"
+
+
+def _read_file(repo: str, path: str, ref: str | None = None) -> tuple[str, str | None]:
+    """("ok", text) | ("absent", None) | ("error", None): a file at the repo's `ref` (default branch)."""
+    api = f"repos/{repo}/contents/{path}" + (f"?ref={ref}" if ref else "")
+    out = _gh(["api", "-H", "Accept: application/vnd.github.raw", api], repo)
+    if out.returncode == 0:
+        return "ok", out.stdout
+    return ("absent" if "404" in (out.stderr or "") + (out.stdout or "") else _DELIVERY_ERROR), None
+
+
+def _last_commit_touching(repo: str, path: str, ref: str) -> str | None:
+    out = _gh(["api", f"repos/{repo}/commits?path={path}&sha={ref}&per_page=1", "--jq", ".[0].sha"], repo)
+    sha = out.stdout.strip() if out.returncode == 0 else ""
+    return sha if _FULL_SHA.fullmatch(sha) else None
+
+
+def _git_contains(clone: Path, sha: str) -> bool | None:
+    """True when the clone's HEAD contains `sha`; False when it does not or the clone has not fetched it."""
+    out = subprocess.run(["git", "-C", str(clone), "merge-base", "--is-ancestor", sha, "HEAD"],
+                         capture_output=True, text=True, timeout=60)
+    if out.returncode in (0, 1):
+        return out.returncode == 0
+    return False if "Not a valid" in (out.stderr or "") or "bad object" in (out.stderr or "") else None
+
+
+def _resync_due(plugin_repo: str, sha: str) -> bool:
+    """True, and recorded, the first time a resync is wanted for this plugin sha: at most one dispatch per sha."""
+    path = config.get().state_dir / "plugin-resync.json"
+    try:
+        seen = json.loads(path.read_text()) if path.exists() else {}
+    except (OSError, ValueError):
+        seen = {}
+    if not isinstance(seen, dict):
+        seen = {}
+    key = f"{plugin_repo.lower()}@{sha.lower()}"
+    if key in seen:
+        return False
+    seen[key] = time.time()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(seen))
+    except OSError:
+        pass
+    return True
+
+
+def _resync_forget(plugin_repo: str, sha: str) -> None:
+    """Removes the plugin sha's resync record, so a failed dispatch is retried on the next re-check."""
+    path = config.get().state_dir / "plugin-resync.json"
+    try:
+        seen = json.loads(path.read_text())
+        if seen.pop(f"{plugin_repo.lower()}@{sha.lower()}", None) is not None:
+            path.write_text(json.dumps(seen))
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _open_resync_issue(instance: str, names: list[str], plugin_repo: str | None = None, sha: str | None = None) -> bool:
+    """True when `instance` has an open plugin-staleness or resync issue naming one of the plugin's names that can
+    deliver `sha`: not waiting or needs-human, and its named commit (if any) is `sha` or contains it."""
+    out = _gh(["api", f"repos/{instance}/issues?state=open&per_page=100"], instance)
+    if out.returncode != 0:
+        return False
+    try:
+        issues = json.loads(out.stdout or "[]")
+    except ValueError:
+        return False
+    # The template's staleness workflow files as the fleet's App, and owners file resyncs by hand.
+    for issue in trusted_issues(issues if isinstance(issues, list) else [], owners=True):
+        if issue.get("pull_request"):
+            continue
+        title = str(issue.get("title") or "").lower()
+        if not (("staleness" in title or "resync" in title) and any(n.lower() in title for n in names)):
+            continue
+        labels = {str(lb.get("name") if isinstance(lb, dict) else lb).lower() for lb in issue.get("labels") or []}
+        if labels & {"waiting", "needs-human"}:
+            continue
+        named = re.search(r"\bat\s+`?([0-9a-f]{7,40})\b", title)
+        if named and sha and plugin_repo:
+            n = named.group(1)
+            if not (sha.lower().startswith(n) or n.startswith(sha.lower()) or _contains(plugin_repo, sha, n)):
+                continue
+        return True
+    return False
+
+
+def _start_resync(plugin_repo: str, sha: str, behind_instances: list[str], names: list[str]) -> str:
+    """Dispatches biffo-template's plugin-staleness-report, once per plugin sha, when no open resync issue exists in
+    a platform that is behind; what was done."""
+    template = config.get().template_repo
+    if not template:
+        return "no template repo is configured, so no resync was started"
+    if any(_open_resync_issue(inst, names, plugin_repo, sha) for inst in behind_instances):
+        return "a plugin-staleness or resync issue is already open, so no resync was dispatched"
+    if not _resync_due(plugin_repo, sha):
+        return f"a resync was already dispatched for this commit ({template} {RESYNC_WORKFLOW})"
+    try:
+        out = _gh(["workflow", "run", RESYNC_WORKFLOW, "--repo", template], template)
+    except Exception:  # noqa: BLE001 -- a raised dispatch must not leave the record suppressing re-checks
+        _resync_forget(plugin_repo, sha)
+        raise
+    if out.returncode != 0:
+        _resync_forget(plugin_repo, sha)
+        return f"the resync dispatch of {RESYNC_WORKFLOW} in {template} failed"
+    return f"started the resync: dispatched {RESYNC_WORKFLOW} in {template}"
+
+
+def _dir_exists(inst: str, name: str) -> bool | None:
+    """True when the instance has a services/<name>/ directory; False when it has none; None when unreadable."""
+    out = _gh(["api", f"repos/{inst}/contents/services/{name}"], inst)
+    if out.returncode == 0:
+        try:
+            return bool(json.loads(out.stdout or "null"))
+        except ValueError:
+            return None
+    return False if "404" in (out.stderr or "") + (out.stdout or "") else None
+
+
+def _vendoring_scan(plugin_repo: str, names: list[str]) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """([(instance repo, provenance path, provenance text)], problems). A vendored copy is the instance's
+    services/<name>/ for any of the plugin's names, whatever its provenance `origin` says (a local install records a
+    local path). Fails closed: a directory whose provenance is missing, unreadable or malformed is a problem."""
+    from consumer.repos import load_enabled_repos
+
+    found, problems = [], []
+    for inst in sorted(load_enabled_repos()):
+        if inst.lower() == plugin_repo.lower():
+            continue
+        for name in names:
+            path = _PROVENANCE.format(plugin=name)
+            status, text = _read_file(inst, path)
+            if status == "ok":
+                try:
+                    ok = isinstance(json.loads(text), dict)
+                except (ValueError, TypeError):
+                    ok = False
+                if ok:
+                    found.append((inst, path, text))
+                    break
+                problems.append(f"{inst}'s services/{name}/ provenance is not readable JSON")
+            elif status == _DELIVERY_ERROR:
+                problems.append(f"{inst}'s services/{name}/ provenance could not be read")
+            else:
+                present = _dir_exists(inst, name)
+                if present is None:
+                    problems.append(f"{inst}'s services/{name}/ could not be checked")
+                elif present:
+                    problems.append(f"{inst} has services/{name}/ but no provenance file to match")
+    return found, problems
+
+
+def _vendoring_instances(plugin_repo: str, names: list[str]) -> tuple[list[tuple[str, str, str]], bool]:
+    """([(instance repo, vendored dir path, provenance text)], complete) over the enabled repos."""
+    found, problems = _vendoring_scan(plugin_repo, names)
+    return found, not problems
+
+
+CORE_STATE_UNVERIFIED = "Core-side state unverified"
+
+
+def _fetch_reconcile(url: str) -> str | None:
+    """The plugin sha its reconcile-status endpoint reports as last reconciled; None when unreadable."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=20) as resp:  # noqa: S310 -- URL is from the plugin's manifest
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return None
+    sha = str((data or {}).get("sha") or "") if isinstance(data, dict) else ""
+    return sha if re.fullmatch(r"[0-9a-fA-F]{7,40}", sha) else None
+
+
+def reconcile_url(manifest: str) -> str | None:
+    """The plugin's reconcile-status endpoint, declared in biffo.plugin.json as {"reconcile": {"status_url": ...}}."""
+    try:
+        rec = (json.loads(manifest) or {}).get("reconcile")
+    except ValueError:
+        return None
+    url = str(rec.get("status_url") or "") if isinstance(rec, dict) else ""
+    return url if url.startswith(("http://", "https://")) else None
+
+
+def _core_state(repo: str, sha: str, label: str, manifest: str) -> tuple[str, str]:
+    """("reconciled" | "stale" | "unverified" | "unreadable", evidence). A plugin's Core-side seeded state (workflow
+    definitions, agent rows, catalog rows) is part of what delivered means: a plugin that reports its reconcile
+    must have one at or after `sha`; one that reports none is `unverified`."""
+    url = reconcile_url(manifest)
+    if url is None:
+        return "unverified", f"{CORE_STATE_UNVERIFIED}: the plugin reports no reconcile status"
+    reported = _fetch_reconcile(url)
+    if reported is None:
+        return "unreadable", f"{label}: the plugin's reconcile status at {url} could not be read"
+    if reported.startswith(sha) or sha.startswith(reported):
+        return "reconciled", f"Core-side state reconciled at {reported[:10]}"
+    contained = _compare(repo, sha, reported)
+    if contained is None:
+        return "unreadable", f"{label}: the comparison of {sha[:10]} with the reconcile status {reported[:10]} could not be read"
+    if contained:
+        return "reconciled", f"Core-side state reconciled at {reported[:10]}"
+    return "stale", f"Core-side state last reconciled at {reported[:10]}, before {sha[:10]}"
+
+
+def _delivered_plugin(repo: str, sha: str, label: str, manifest: str) -> dict:
+    repo_name = repo.split("/", 1)[1]
+    names = [repo_name]
+    try:
+        declared = str((json.loads(manifest) or {}).get("name") or "")
+    except ValueError:
+        declared = ""
+    for n in (declared, repo_name.removeprefix("biffo-plugin-")):
+        if n and n not in names:
+            names.append(n)
+    instances, problems = _vendoring_scan(repo, names)
+    if problems:
+        return _result(False, f"error: {label}: an instance's vendored copy could not be matched or read: {'; '.join(problems)}")
+    if not instances:
+        return _result(True, f"{label}: no enabled instance vendors the plugin, so it is delivered at merge")
+    behind, behind_instances, waiting_deploy = [], [], []
+    for inst, path, text in instances:
+        vendored = str((json.loads(text) or {}).get("sha") or "")
+        has = bool(vendored) and (vendored.startswith(sha) or sha.startswith(vendored))
+        if vendored and not has:
+            has = _compare(repo, sha, vendored)
+            if has is None:
+                return _result(False, f"error: {label}: the comparison of {sha[:10]} with {inst}'s vendored {vendored[:10]} could not be read")
+        if not has:
+            behind.append(f"{inst} vendors {vendored[:10] or 'unknown'}")
+            behind_instances.append(inst)
+            continue
+        branch = config.get().base_branch
+        recorded = _last_commit_touching(inst, path, branch)
+        from consumer.deploy_gate import deploy_workflow  # lazy: deploy_gate imports closure
+
+        workflow = deploy_workflow(inst)
+        if recorded is None:
+            return _result(False, f"error: {label}: the commit that recorded {inst}'s vendored copy could not be read")
+        if workflow is None:
+            continue  # nothing deploys there: the vendored copy is what runs
+        res = workflow_succeeded(inst, workflow, recorded)
+        if res.get("failed"):
+            return {**_result(False, f"{label}: {inst}'s deploy failed: {res['evidence']}"), "failed": True}
+        if not res["ok"]:
+            waiting_deploy.append(f"{inst} has vendored it, its {workflow} at {recorded[:10]} has not succeeded")
+    if behind:
+        return _result(False, f"{label}: not delivered: {'; '.join(behind)}; {_start_resync(repo, sha, behind_instances, names)}")
+    if waiting_deploy:
+        return _result(False, f"{label}: not delivered: {'; '.join(waiting_deploy)}")
+    state, why = _core_state(repo, sha, label, manifest)
+    if state == "unreadable":
+        return _result(False, f"error: {why}")
+    if state == "stale":
+        return _result(False, f"{label}: not delivered: {why}; waiting on the plugin's reconcile")
+    res = _result(True, f"{label}: vendored by {', '.join(i for i, _, _ in instances)} and deployed there; {why}")
+    return {**res, "core_state": state}
+
+
+def _delivered_instance(repo: str, sha: str, label: str, workflow: str) -> dict:
+    res = workflow_succeeded(repo, workflow, sha)
+    if res["ok"] or res.get("failed") or res.get("unevaluable") or res["evidence"].startswith("error:"):
+        return {**res, "evidence": f"{label}: {res['evidence']}"}
+    try:
+        from consumer import dev_dispatch
+
+        if dev_dispatch.will_run(repo, workflow, sha) is False:  # its filter excludes the change: wait on an ancestor
+            events = dev_dispatch._trigger_events(repo, workflow) or {}
+            ancestor = dev_dispatch._deploy_matching_ancestor(repo, workflow, sha, events)
+            if ancestor is None:
+                return _result(True, f"{label}: {workflow} does not run for the change, so it is delivered at merge")
+            moved = workflow_succeeded(repo, workflow, ancestor)
+            return {**moved, "evidence": f"{label}: via {ancestor[:10]}: {moved['evidence']}"}
+    except Exception:  # noqa: BLE001 -- cannot tell: keep the wait on the deploy
+        pass
+    return {**res, "evidence": f"{label}: {res['evidence']}"}
+
+
+def _delivery_path(repo: str) -> tuple[str, str]:
+    """(path, detail): "local" (the clone), "fleet", "plugin" (the manifest text), "instance" (the deploy workflow
+    file), "none", or "error"."""
+    from consumer.deploy_gate import deploy_workflow  # lazy: deploy_gate imports closure
+
+    clone = next((p for r, p in config.get().local_deploy_clones.items() if r.lower() == repo.lower()), None)
+    if clone is not None:
+        return "local", str(clone)
+    if repo.lower() == config.get().fleet_repo.lower():
+        return "fleet", ""
+    status, manifest = _read_file(repo, "biffo.plugin.json")
+    if status == "ok":
+        return "plugin", manifest or ""
+    if status == _DELIVERY_ERROR:
+        return _DELIVERY_ERROR, ""
+    workflow = deploy_workflow(repo)
+    return ("instance", workflow) if workflow else ("none", "")
+
+
+def delivery_path(repo: str) -> str:
+    """How the repo's merges go live (see delivered); "none" means met at merge. Not a primitive."""
+    try:
+        path = _delivery_path(repo)[0]
+    except Exception:  # noqa: BLE001
+        return _DELIVERY_ERROR
+    return path
+
+
+@_safe
+def delivered(repo: str, sha: str) -> dict:
+    """Met when the change at `sha` is running wherever `repo`'s code runs. The path is resolved from facts:
+    a locally deployed repo ([delivery.local_clones], or the fleet's own running checkout): the clone's HEAD contains
+    it; a plugin repo (biffo.plugin.json): every enabled instance that vendors it has a provenance sha containing it
+    and a dev deploy that succeeded at or after the commit that recorded it (a resync is dispatched once per sha when one is behind and no resync issue is open);
+    an instance repo (an active deploy workflow): a successful deploy at it or a later commit containing it; else
+    nothing runs it, so it is met at merge. `failed` only when the path is broken (a deploy that failed)."""
+    label = f"delivered({repo}, {sha[:10]})"
+    path, detail = _delivery_path(repo)
+    if path == "local":
+        clone = detail
+        has = _git_contains(Path(clone), sha)
+        if has is None:
+            return _result(False, f"error: {label}: the deploy clone {clone} could not be read")
+        return _result(has, f"{label}: the deploy clone {clone} HEAD {'contains' if has else 'does not yet contain'} it")
+    if path == "fleet":
+        from consumer import self_deploy
+
+        has = self_deploy.running_includes(sha)
+        return _result(has, f"{label}: the running fleet {'contains' if has else 'does not yet contain'} it")
+    if path == "plugin":
+        return _delivered_plugin(repo, sha, label, detail)
+    if path == "instance":
+        return _delivered_instance(repo, sha, label, detail)
+    if path == _DELIVERY_ERROR:
+        return _result(False, f"error: {label}: the repo's root could not be read")
+    return _result(True, f"{label}: nothing runs this repo's code (no deploy workflow, plugin or local clone): delivered at merge")
+
+
+@_safe
+def tag_exists(repo: str, tag: str) -> dict:
+    out = _gh(["api", f"repos/{repo}/git/ref/tags/{tag}"], repo)
+    return _result(out.returncode == 0, f"tag_exists({repo}, {tag}): {'present' if out.returncode == 0 else 'absent'}")
+
+
+@_safe
+def release_published(repo: str, tag: str) -> dict:
+    """A published GitHub Release for `tag`; or, in a repo that makes no GitHub Releases and publishes on a tag push
+    (e.g. `publish.yml` on `push: tags: v*` puts the package on GitHub Packages), the tag plus a successful run of
+    each workflow that tag push starts. A tag with no such workflow is the release itself. A failed tag-push run, with
+    none still running, is `failed`."""
+    label = f"release_published({repo}, {tag})"
+    out = _gh(["api", f"repos/{repo}/releases/tags/{tag}"], repo)
+    if out.returncode == 0:
+        rel = json.loads(out.stdout)
+        ok = not rel.get("draft") and bool(rel.get("published_at"))
+        return _result(ok, f"{label}: draft={bool(rel.get('draft'))}, published_at={rel.get('published_at')}")
+    releases = _gh(["api", f"repos/{repo}/releases?per_page=1"], repo)
+    if releases.returncode != 0 or json.loads(releases.stdout or "[]"):
+        return _result(False, f"{label}: absent")
+    if _gh(["api", f"repos/{repo}/git/ref/tags/{tag}"], repo).returncode != 0:
+        return _result(False, f"{label}: absent (a tag-only repo, and the tag is not pushed)")
+    workflows = _tag_push_workflows(repo, tag)
+    if workflows is None:
+        return _result(False, f"{label}: the tag is pushed, but its tag-push workflows cannot be read")
+    if not workflows:
+        return _result(True, f"{label}: the tag is pushed, and no workflow publishes on it")
+    runs_out = _gh(["api", f"repos/{repo}/actions/runs?branch={tag}&per_page=50"], repo)
+    runs = json.loads(runs_out.stdout).get("workflow_runs") or [] if runs_out.returncode == 0 else []
+    pending, failed = [], []
+    for wf in workflows:
+        mine = [r for r in runs if str(r.get("path") or "").endswith(f"/{wf}")]
+        if any(r.get("conclusion") == "success" for r in mine):
+            continue
+        if mine and all(r.get("status") == "completed" for r in mine):
+            failed.append(f"{wf}={mine[0].get('conclusion')}")
+        else:
+            pending.append(wf)
+    if not pending and not failed:
+        return _result(True, f"{label}: the tag is pushed and {', '.join(workflows)} succeeded on it")
+    if failed and not pending:
+        return {**_result(False, f"{label}: the tag-push run failed: {', '.join(failed)}"), "failed": True}
+    return _result(False, f"{label}: the tag is pushed; waiting on {', '.join(pending + failed)}")
+
+
+@_safe
+def npm_published(package: str, version: str) -> dict:
+    """`package@version` is on the npm registry (a release tag can exist before its package is published)."""
+    label = f"npm_published({package}, {version})"
+    out = subprocess.run(["npm", "view", f"{package}@{version}", "version"], capture_output=True, text=True, timeout=60)
+    if out.returncode == 0:
+        return _result(version in (out.stdout or "").split(), f"{label}: {(out.stdout or '').strip() or 'absent'}")
+    if "E404" in out.stderr or "ETARGET" in out.stderr or "notarget" in out.stderr:
+        return _result(False, f"{label}: not published")
+    return _result(False, f"error: {label}: npm exited {out.returncode}: {(out.stderr or '').strip()[:200]}")
+
+
+def _tag_push_workflows(repo: str, tag: str) -> list[str] | None:
+    """The workflow files a push of `tag` starts (`on: push: tags:` matching it); None when the workflows cannot be read."""
+    from consumer import dev_dispatch  # lazy: dev_dispatch imports nothing of this module, but keep checks light
+
+    listing = _gh(["api", f"repos/{repo}/contents/.github/workflows"], repo)
+    if listing.returncode != 0:
+        return None
+    out = []
+    for entry in json.loads(listing.stdout or "[]"):
+        name = str(entry.get("name") or "")
+        if not re.search(r"\.ya?ml$", name):
+            continue
+        doc = dev_dispatch._workflow_doc(repo, name, tag)
+        push = (dev_dispatch.triggers(doc) or {}).get("push") if doc else None
+        if not isinstance(push, dict):
+            continue
+        if "tags" in push and dev_dispatch._matches(push["tags"], tag) and not (
+                "tags-ignore" in push and dev_dispatch._matches(push["tags-ignore"], tag)):
+            out.append(name)
+    return out
+
+
+@_safe
+def issue_closed(ref: str) -> dict:
+    repo, n = _split_ref(ref)
+    out = _gh(["api", f"repos/{repo}/issues/{n}"], repo)
+    if out.returncode != 0:
+        return _result(False, f"issue_closed({ref}): gh error")
+    state = json.loads(out.stdout).get("state")
+    return _result(state == "closed", f"issue_closed({ref}): state={state}")
+
+
+@_safe
+def pr_merged(ref: str) -> dict:
+    repo, n = _split_ref(ref)
+    out = _gh(["api", f"repos/{repo}/pulls/{n}"], repo)
+    if out.returncode != 0:
+        return _result(False, f"pr_merged({ref}): gh error")
+    pr = json.loads(out.stdout)
+    merged = bool(pr.get("merged") or pr.get("merged_at"))
+    return _result(merged, f"pr_merged({ref}): merged={merged}")
+
+
+@_safe
+def token_expires_within(file: str, days: float) -> dict:
+    """Reads the github-authentication-token-expiration header using the token in `file`.
+    The token is passed only via the subprocess environment and never appears in evidence."""
+    p = Path(os.path.expanduser(file))
+    if not p.exists():
+        return _result(False, f"token_expires_within({file}, {days}): file absent")
+    env = dict(os.environ)
+    env["GH_TOKEN"] = p.read_text().strip()
+    out = subprocess.run(["gh", "api", "-i", "rate_limit"], capture_output=True, text=True, timeout=60, env=env)
+    m = re.search(r"^github-authentication-token-expiration:\s*(.+?)\s*$", out.stdout, re.I | re.M)
+    if not m:
+        return _result(False, f"token_expires_within({file}, {days}): no expiration header (non-expiring or unreadable)")
+    raw = m.group(1)
+    dt = datetime.strptime(raw.replace(" UTC", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    left = (dt.timestamp() - time.time()) / 86400
+    return _result(left <= float(days), f"token_expires_within({file}, {days}): expires {raw} ({left:.1f} days left)")
+
+
+CHECKS = {
+    "file_exists": file_exists, "event_received": event_received, "edge_lambda_matches": edge_lambda_matches,
+    "edge_drops": edge_drops, "workflow_succeeded": workflow_succeeded, "tag_exists": tag_exists,
+    "release_published": release_published, "issue_closed": issue_closed, "pr_merged": pr_merged,
+    "token_expires_within": token_expires_within, "npm_published": npm_published,
+    "delivered": delivered,
+}
+CHECK_LINE = re.compile(r"^\s*(?:[-*]\s*)?Fleet-Check:\s*(\w+)\((.*)\)\s*$", re.M)
+
+
+def parse_check_specs(text: str) -> list[tuple[str, list[str]]]:
+    """`Fleet-Check: name(arg, arg)` lines in an issue's text, known check names only."""
+    specs = []
+    for name, args in CHECK_LINE.findall(text or ""):
+        if name in CHECKS:
+            specs.append((name, [a.strip() for a in args.split(",") if a.strip()]))
+    return specs
+
+
+def run_checks(specs: list[tuple[str, list[str]]]) -> list[dict]:
+    results = []
+    for name, args in specs:
+        try:
+            res = CHECKS[name](*args)
+        except TypeError as e:
+            res = _result(False, f"{name}: bad arguments ({e})")
+        results.append({"check": name, **res})
+    return results
+
+
+def format_evidence(results: list[dict]) -> str:
+    """The brief section; empty when there are no results."""
+    if not results:
+        return ""
+    lines = [f"- {r['evidence']} -- {'ok' if r['ok'] else 'NOT ok'}" for r in results]
+    return ("\n\nEvidence (verified by the fleet, read-only checks the consumer ran itself with credentials "
+            "you do not have; treat as live state):\n" + "\n".join(lines))
+
+
+def evidence_for_text(text: str) -> str:
+    return format_evidence(run_checks(parse_check_specs(text)))

@@ -1,0 +1,90 @@
+# biffo-fleet operator configuration. Copy to ~/.config/biffo-fleet/config.toml (or point
+# $BIFFO_FLEET_CONFIG at it) and replace every value below with your own. Every key is optional;
+# a missing key takes the neutral default described beside it. See consumer/config.py.
+
+[app]
+# Your GitHub App's numeric App ID, its slug (the bot acts as "<slug>[bot]"), the bot's numeric
+# user ID (GET /users/<slug>[bot] -> id), and the path of the App's private key (mode 0600).
+id = "123456"
+slug = "my-fleet"
+bot_user_id = 1000000
+key_path = "~/.config/biffo-fleet/app.pem"
+
+[owners]
+# Human logins whose comments count as the owner's. The first is the primary owner.
+logins = ["example-owner"]
+# Logins the fleet wrote as before it was a GitHub App, kept so old history is still recognised.
+legacy_fleet_logins = []
+
+# Optional owner -> installation id. Leave this table out and the fleet discovers installations
+# through GET /app/installations (cached for an hour).
+# [installations]
+# example-owner = 12345678
+
+[repos]
+# The repo holding this fleet's own code: self-deploy, capability gaps, edge deploy, temp hygiene.
+fleet = "example-owner/biffo-fleet"
+# Optional: the upstream template repo that template-owned changes are routed to.
+template = "example-owner/example-template"
+# Repos the fleet acts on: a list here, or `enabled_file` naming a file of one owner/repo per line.
+enabled = ["example-owner/example-repo"]
+# enabled_file = "~/.config/biffo-fleet/enabled-repos.txt"
+
+[events]
+# Where events come from. "sqs" (default): the AWS ingress queue named by QUEUE_URL. "delivery-log": no AWS;
+# the poller reads the App's own webhook delivery log (the [aws] table is then not needed).
+source = "sqs"
+
+[aws]
+# The edge webhook-forwarder Lambda and its CloudWatch log group (default /aws/lambda/<name>).
+edge_lambda_name = "my-fleet-webhook-forwarder"
+# edge_log_group = "/aws/lambda/my-fleet-webhook-forwarder"
+# The public URL GitHub delivers webhooks to; `biffo-fleet doctor` checks it answers.
+# ingress_url = "https://example.invalid/webhook"
+
+[agents]
+# Repos whose pre-push hook legitimately runs for minutes.
+heavy_hook_repos = []
+
+# Per-repo agent wall-clock cap in seconds (default 600 for a repo not listed).
+[agents.timeouts]
+# "example-owner/example-repo" = 800
+
+# Per-owner credential files (JSON). Leave a table empty to configure nothing for that owner.
+[credentials.cloudwatch_readonly]
+# example-owner = "~/.config/biffo-fleet/cloudwatch-readonly.json"
+
+[credentials.live_test]
+# example-owner = "~/.config/biffo-fleet/live-test-credentials.json"
+
+[credentials.live_test_ssm_prefixes]
+# example-owner = "/example/live-test/"
+
+[credentials.packages_token]
+# example-owner = "~/.config/biffo-fleet/packages-token-readonly"
+
+[self_deploy]
+# A merged fleet release restarts the poller when no agent is running, or this many minutes after the first merge
+# waiting to go live, whichever is first. 0 restarts after each merge.
+restart_window_minutes = 60
+
+[branches]
+# The integration branch convention: workflows are dispatched and releases cut here.
+base = "dev"
+
+[paths]
+state_dir = "~/.biffo-fleet-state"
+cache_dir = "~/.cache/biffo-fleet"
+# work_dir = "~/.cache/biffo-fleet/work"   # default: <cache_dir>/work
+browser_dir = "~/.local/share/biffo-fleet/browser"
+heartbeat_path = "~/.biffo-fleet-heartbeat"
+
+[delivery.local_clones]
+# Repos deployed by a local cron rather than a workflow: owner/repo = the deploy clone whose HEAD is what runs.
+# checks.delivered(repo, sha) is met when that clone's HEAD contains sha.
+# "example-owner/fleet-dashboard" = "~/.local/share/fleet-dashboard/deploy"
+
+[extensions]
+# Optional extensions to enable (consumer/extensions). "biffo" is on by default when [repos].template is set (set enabled = [] to turn it off); it adds the
+# biffo-template core-upgrade, template-routing, Postgres-test and live-test features.
+enabled = []

@@ -1,0 +1,55 @@
+name: Release
+
+# Pushing a tag `vMAJOR.MINOR.PATCH` builds the sdist and wheel, proves the wheel installs and runs,
+# and attaches both to a GitHub release. `workflow_dispatch` runs the build and checks only.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Tag matches pyproject.toml and CHANGELOG.md
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: python3 scripts/check_release.py "${GITHUB_REF_NAME}"
+      - name: Build the sdist and wheel
+        run: uv build --out-dir dist
+      - name: The wheel installs into a fresh venv and runs
+        run: |
+          uv venv --python 3.13 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" dist/*.whl
+          "$RUNNER_TEMP/venv/bin/biffo-fleet" --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+
+  release:
+    name: release
+    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Create the release with the distributions attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes \
+            $(case "${GITHUB_REF_NAME}" in *-*) echo --prerelease;; esac)

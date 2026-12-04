@@ -1,0 +1,335 @@
+[
+  {
+    "event": "committed",
+    "sha": "de1ecfc80ab7a9421af13715caf36f8bb80443d2",
+    "message": "feat: synthetic change 215eff",
+    "author_date": "2024-10-07T06:54:59Z",
+    "committer_date": "2024-10-07T06:54:59Z",
+    "parents": [
+      "7da76c1d4d1c1f567406ef62e37dbf35582b2978"
+    ]
+  },
+  {
+    "event": "commented",
+    "id": 6032688437,
+    "created_at": "2024-10-07T06:55:58Z",
+    "updated_at": "2024-10-07T06:55:58Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body fd6dcf.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES"
+  },
+  {
+    "event": "commented",
+    "id": 6032690280,
+    "created_at": "2024-10-07T06:56:06Z",
+    "updated_at": "2024-10-07T11:02:08Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body b23004.\n\n<!-- fleet-record {\"conditions\": [], \"reason\": \"SURVIVES: merge failed (a required status check is not yet satisfied -\\u002d may resolve once checks complete)\", \"attempts\": [{\"at\": \"2024-10-07T10:04:14.627736+00:00\", \"agent\": \"builder\", \"outcome\": \"FIXED\"}, {\"at\": \"2024-10-07T10:11:26.537125+00:00\", \"agent\": \"builder\", \"outcome\": \"FIXED\"}]} -->"
+  },
+  {
+    "event": "labeled",
+    "id": 32666203335,
+    "created_at": "2024-10-07T06:56:09Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32666280677,
+    "created_at": "2024-10-07T06:57:30Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32666298971,
+    "created_at": "2024-10-07T06:57:50Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32679019009,
+    "created_at": "2024-10-07T10:04:02Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "commented",
+    "id": 6035642659,
+    "created_at": "2024-10-07T10:04:12Z",
+    "updated_at": "2024-10-07T10:04:12Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 21ae99."
+  },
+  {
+    "event": "committed",
+    "sha": "69eecbd622aed3dda15d839f2c4163e0aa5ab6f5",
+    "message": "feat: synthetic change f6535a",
+    "author_date": "2024-10-07T10:05:30Z",
+    "committer_date": "2024-10-07T10:05:30Z",
+    "parents": [
+      "de1ecfc80ab7a9421af13715caf36f8bb80443d2"
+    ]
+  },
+  {
+    "event": "commented",
+    "id": 6035680655,
+    "created_at": "2024-10-07T10:06:31Z",
+    "updated_at": "2024-10-07T10:06:31Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 604974.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES"
+  },
+  {
+    "event": "labeled",
+    "id": 32679210608,
+    "created_at": "2024-10-07T10:06:47Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32679519125,
+    "created_at": "2024-10-07T10:11:15Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "commented",
+    "id": 6035759140,
+    "created_at": "2024-10-07T10:11:25Z",
+    "updated_at": "2024-10-07T10:11:25Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 21ae99."
+  },
+  {
+    "event": "committed",
+    "sha": "3bac17ccd3eeb763a7d9232cf222f0380986f974",
+    "message": "feat: synthetic change f6535a",
+    "author_date": "2024-10-07T10:12:46Z",
+    "committer_date": "2024-10-07T10:12:46Z",
+    "parents": [
+      "69eecbd622aed3dda15d839f2c4163e0aa5ab6f5"
+    ]
+  },
+  {
+    "event": "commented",
+    "id": 6035787009,
+    "created_at": "2024-10-07T10:13:11Z",
+    "updated_at": "2024-10-07T10:13:11Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 7d1fba.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES"
+  },
+  {
+    "event": "labeled",
+    "id": 32679666422,
+    "created_at": "2024-10-07T10:13:26Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32679977940,
+    "created_at": "2024-10-07T10:18:12Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32679995574,
+    "created_at": "2024-10-07T10:18:28Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32681557543,
+    "created_at": "2024-10-07T10:42:07Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32681572492,
+    "created_at": "2024-10-07T10:42:21Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32682089651,
+    "created_at": "2024-10-07T10:50:24Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "committed",
+    "sha": "ae7ab604ceafa5bdf2646cac0b31a108b0cf2ef3",
+    "message": "Synthetic message 56589d.",
+    "author_date": "2024-10-07T10:50:35Z",
+    "committer_date": "2024-10-07T10:50:35Z",
+    "parents": [
+      "3bac17ccd3eeb763a7d9232cf222f0380986f974",
+      "a8990aeaf9e740ecbf5d583f88fd934b5e260368"
+    ]
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T10:50:40Z",
+    "updated_at": "2024-10-07T10:50:40Z",
+    "actor": "example-fleet-bot[bot]",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 777,
+      "title": "Synthetic title 2131bc.",
+      "state": "closed",
+      "state_reason": null,
+      "user": "example-fleet-bot[bot]",
+      "labels": [],
+      "body": "Synthetic body 672cc3.",
+      "is_pull_request": true,
+      "merged_at": "2024-10-07T11:17:19Z"
+    }
+  },
+  {
+    "event": "labeled",
+    "id": 32682112423,
+    "created_at": "2024-10-07T10:50:44Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32682123211,
+    "created_at": "2024-10-07T10:50:54Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "commented",
+    "id": 6036367716,
+    "created_at": "2024-10-07T10:51:17Z",
+    "updated_at": "2024-10-07T10:51:17Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 0c0435.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES"
+  },
+  {
+    "event": "labeled",
+    "id": 32682164133,
+    "created_at": "2024-10-07T10:51:28Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32682231149,
+    "created_at": "2024-10-07T10:52:30Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32682244599,
+    "created_at": "2024-10-07T10:52:43Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "committed",
+    "sha": "dcf0e35c254ff335f29451a75dddf0ae99e6b5d6",
+    "message": "Synthetic message 56589d.",
+    "author_date": "2024-10-07T10:55:40Z",
+    "committer_date": "2024-10-07T10:55:40Z",
+    "parents": [
+      "ae7ab604ceafa5bdf2646cac0b31a108b0cf2ef3",
+      "44de7da8c87f2c66e8fc005a2de7d914b5bb72e9"
+    ]
+  },
+  {
+    "event": "unlabeled",
+    "id": 32682465912,
+    "created_at": "2024-10-07T10:55:53Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "commented",
+    "id": 6036443605,
+    "created_at": "2024-10-07T10:56:21Z",
+    "updated_at": "2024-10-07T10:56:21Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 03d8a4.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES"
+  },
+  {
+    "event": "labeled",
+    "id": 32682509594,
+    "created_at": "2024-10-07T10:56:30Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32682622785,
+    "created_at": "2024-10-07T10:58:11Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32682634728,
+    "created_at": "2024-10-07T10:58:22Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32682887071,
+    "created_at": "2024-10-07T11:02:11Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "merged",
+    "id": 32682896686,
+    "created_at": "2024-10-07T11:02:20Z",
+    "actor": "example-fleet-bot[bot]",
+    "commit_id": "847fa90f8bfe60064bfa7f190f81922f6c256b87"
+  },
+  {
+    "event": "closed",
+    "id": 32682896823,
+    "created_at": "2024-10-07T11:02:20Z",
+    "actor": "example-fleet-bot[bot]",
+    "state_reason": null
+  },
+  {
+    "event": "head_ref_deleted",
+    "id": 32682899731,
+    "created_at": "2024-10-07T11:02:22Z",
+    "actor": "example-fleet-bot[bot]"
+  }
+]

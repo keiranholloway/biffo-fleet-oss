@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-suite-matrix:
+    name: unit-suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      # setup-uv fetches its own CPython, so this works on the EC2 runner image as well
+      # as on ubuntu-latest (setup-python has no 3.13 build for the runner's OS).
+      - uses: astral-sh/setup-uv@v5
+      - name: Fresh venv with the package installed
+        run: |
+          uv venv --python ${{ matrix.python-version }} .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python .venv .
+      - name: biffo-fleet --help
+        run: biffo-fleet --help
+      - name: Hermetic unit suite (#160/#206 harness)
+        run: scripts/test.sh
+
+  unit-suite:
+    name: unit-suite
+    if: ${{ always() }}
+    needs: [unit-suite-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every matrix job must have succeeded
+        run: |
+          test "${{ needs.unit-suite-matrix.result }}" = "success"
+
+  bounds-guard:
+    name: bounds-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # setup-uv fetches its own CPython, so this works on the EC2 runner image as well
+      # as on ubuntu-latest (setup-python has no 3.13 build for the runner's OS).
+      - uses: astral-sh/setup-uv@v5
+      - name: Python 3.13 venv with dependencies
+        run: |
+          uv venv --python 3.13 .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python .venv boto3 pyyaml
+      - name: Bounds guard
+        run: scripts/test.sh consumer.test_bounds
+
+  release-build:
+    name: release-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Build the sdist and wheel
+        run: uv build --out-dir dist
+      - name: The wheel installs into a fresh venv and runs
+        run: |
+          uv venv --python 3.13 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" dist/*.whl
+          "$RUNNER_TEMP/venv/bin/biffo-fleet" --help
+      - name: The installed wheel imports the poller
+        run: |
+          uv venv --python 3.13 .venv
+          uv pip install --python .venv boto3 pyyaml
+          PATH="$PWD/.venv/bin:$PATH" BIFFO_FLEET_TEST_BUILD=1 scripts/test.sh consumer.test_release.WheelBuildTest
+
+  export:
+    name: export
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gitleaks
+        run: |
+          v=8.30.1
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${v}/gitleaks_${v}_linux_x64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      # The deny-list is kept outside the repo, in a secret. A repo that must have it sets the variable
+      # DENYLIST_REQUIRED=true; elsewhere (forks, the public repo) the guard is skipped without it.
+      - name: Deny-list guard
+        env:
+          BIFFO_FLEET_DENYLIST_CONTENT: ${{ secrets.BIFFO_FLEET_DENYLIST_CONTENT }}
+          DENYLIST_REQUIRED: ${{ vars.DENYLIST_REQUIRED }}
+        run: scripts/ci_denylist.sh
+      # The guard step sets $BIFFO_FLEET_DENYLIST when it ran; the export then scans with the same file.
+      - name: Export the public tree, with the secret and deny-list scans, zero findings
+        run: |
+          skip=
+          [ -n "${BIFFO_FLEET_DENYLIST:-}" ] || skip=--skip-denylist
+          python3 scripts/export_public.py "$RUNNER_TEMP/public-tree" $skip
+
+  quickstart:
+    name: quickstart
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Follow the installation guide's non-interactive steps in a fresh container, against fakes
+        run: |
+          docker run --rm -v "$PWD:/src:ro" python:3.13-slim sh /src/scripts/quickstart_ci.sh
+
+  terraform:
+    name: terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: fmt
+        run: terraform -chdir=deploy/terraform fmt -check -recursive
+      - name: validate
+        run: |
+          terraform -chdir=deploy/terraform init -backend=false -input=false
+          terraform -chdir=deploy/terraform validate
+
+  terraform-alarms:
+    name: terraform-alarms
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: fmt
+        run: terraform -chdir=deploy/alarms fmt -check
+      - name: validate
+        run: |
+          terraform -chdir=deploy/alarms init -backend=false
+          terraform -chdir=deploy/alarms validate
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Python 3.13 venv with mkdocs
+        run: |
+          uv venv --python 3.13 .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          uv pip install --python .venv mkdocs
+      - name: Reference drift check
+        run: python3 scripts/gen_reference.py --check
+      - name: Build the site
+        run: mkdocs build --strict

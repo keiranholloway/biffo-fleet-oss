@@ -1,0 +1,236 @@
+"""A core-staleness issue is resolved by running `biffo core upgrade` deterministically, not by an agent; the
+rebaser runs only when the CLI leaves conflict markers. implement_issue calls run_upgrade() on attempt 1."""
+from __future__ import annotations
+from consumer.branding import PRODUCT_NAME
+
+import json
+import re
+import subprocess
+from pathlib import Path
+
+from consumer import rebase
+from consumer.credentials import env_for
+from consumer.dispatch import cleanup, commit_failure_detail, install_dependencies, run_bounded
+from consumer.open_pr_dependency import depend_on_open_pr, list_open_prs
+from consumer.owner_comments import trusted_issues
+from consumer.extensions.biffo.template_routing import TEMPLATE_REPO
+from consumer.tmp_hygiene import agent_tmp_env, is_npx_rename_fault, make_fleet_dir
+
+
+def is_staleness_issue(repo: str, title: str) -> bool:
+    return title == f"core staleness: {repo.split('/')[-1]} is behind biffo-template"
+
+
+def open_staleness_issue(repo: str) -> int | None:
+    r = run_bounded(["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "100", "--search",
+                     "core staleness in:title", "--json", "number,title,author"], env=env_for(repo))
+    # The template's staleness workflow files as the fleet's App; a stranger's issue with the title never counts.
+    rows = trusted_issues(json.loads(r.stdout or "[]"), owners=True)  # empty when gh failed
+    return min((int(i["number"]) for i in rows if is_staleness_issue(repo, i.get("title") or "")), default=None)
+
+
+UPGRADE_BRANCH_PREFIX = "biffo/core-upgrade-"
+CORE_FIX_REASON = "Waiting on a core release containing a template fix"  # a staleness issue's wait; waiting.py releases it to ready
+_TO_RELEASE = re.compile(r"-to-v?(\d+(?:\.\d+)*)$")
+
+
+def is_upgrade_branch(head_ref: str | None) -> bool:
+    return (head_ref or "").startswith(UPGRADE_BRANCH_PREFIX)
+
+
+def _version_key(version: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", version))
+
+
+def pr_target_release(head_ref: str) -> str | None:
+    """The core version an upgrade PR targets, from its branch `biffo/core-upgrade-<from>-to-<to>`."""
+    m = _TO_RELEASE.search(head_ref or "")
+    return m.group(1) if m else None
+
+
+def latest_core_release() -> str | None:
+    """The newest published `core-v*` version of biffo-template; None when it cannot be read."""
+    r = run_bounded(["gh", "api", "--paginate", f"repos/{TEMPLATE_REPO}/git/matching-refs/tags/core-v", "--jq", ".[].ref"],
+                    env=env_for(TEMPLATE_REPO))
+    if r.returncode != 0:
+        return None
+    versions = [ref.rsplit("/core-v", 1)[-1] for ref in (r.stdout or "").split() if "/core-v" in ref]
+    versions = [v for v in versions if re.fullmatch(r"\d+(\.\d+)*", v)]
+    return max(versions, key=_version_key) if versions else None
+
+
+def _not_on_track(repo: str, pr: dict) -> str | None:
+    """Why the builder cannot move the upgrade PR: it is `needs-human`, or it waits on a template change. A failed
+    check alone is never a reason: the builder gets to fix it. None otherwise."""
+    from consumer import waiting
+    from consumer.extensions.biffo import core_wait
+    from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_WAITING
+    from consumer.transition import Item
+
+    number = int(pr["number"])
+    labels = {(l.get("name") if isinstance(l, dict) else str(l)) for l in pr.get("labels") or []}
+    if STATE_NEEDS_HUMAN in labels:
+        return "it is `needs-human`"
+    if STATE_WAITING in labels:
+        _, rec = waiting.find_record(Item(repo, number, "pr"))
+        if any(core_wait._is_template(t[0]) for t in (rec or {}).get("targets", [])):
+            return "it waits on a template change"
+    return None
+
+
+def supersede_stuck_upgrade(repo: str, only: set[int] | None = None) -> int | None:
+    """Closes the repo's open core-upgrade PR when it targets a release older than the newest `core-v*` and is not on
+    track to merge, saying which release supersedes it. Returns the closed PR number, else None. The caller (or the
+    next staleness-issue run) opens the upgrade to the latest release; the repo's staleness issue is made sure of
+    here. `only` restricts it to those PR numbers. Never raises."""
+    try:
+        prs = [p for p in list_open_prs(repo) if is_upgrade_branch(p.get("headRefName"))
+               and (only is None or int(p["number"]) in only)]
+        if not prs:
+            return None
+        latest = latest_core_release()
+        if latest is None:
+            return None
+        for pr in prs:
+            target = pr_target_release(pr.get("headRefName") or "")
+            if target is None or _version_key(target) >= _version_key(latest):
+                continue
+            why = _not_on_track(repo, pr)
+            if why is None:
+                continue
+            number = int(pr["number"])
+            closed = run_bounded(["gh", "pr", "close", str(number), "--repo", repo, "--delete-branch", "--comment",
+                                  f"Closed as superseded by core-v{latest}: this upgrade targets core-v{target} and "
+                                  f"will not merge by itself ({why}). The fleet runs the core upgrade again to the "
+                                  f"latest release, which opens a new PR.\n\n(via {PRODUCT_NAME})"], env=env_for(repo))
+            if closed.returncode != 0:
+                continue
+            print(f"core_upgrade: {repo}#{number} superseded by core-v{latest} ({why})", flush=True)
+            _ensure_staleness_issue(repo)
+            return number
+    except Exception as e:  # noqa: BLE001 -- a re-check must never fail over this
+        print(f"core_upgrade: supersede check of {repo} failed: {e!r}", flush=True)
+    return None
+
+
+def _ensure_staleness_issue(repo: str) -> None:
+    from consumer import waiting
+    from consumer.extensions.biffo import core_wait
+    from consumer.transition import Item
+
+    stale = open_staleness_issue(repo)
+    if stale is None:
+        stale = core_wait._file_staleness_issue(repo)
+        print(f"core_upgrade: {repo} opened core-staleness issue #{stale} after superseding its upgrade PR", flush=True)
+    else:
+        waiting.recheck(Item(repo, stale))  # releases it if it waited on the PR just closed
+
+
+def wait_on_open_upgrade_pr(repo: str, number: int) -> str | None:
+    pr = next((p["number"] for p in list_open_prs(repo) if is_upgrade_branch(p.get("headRefName"))), None)
+    if pr is not None and supersede_stuck_upgrade(repo, {int(pr)}) == int(pr):
+        return None  # closed as superseded: this run upgrades to the latest release and opens the new PR
+    if pr is not None and depend_on_open_pr(repo, number, pr, "an upgrade PR is already open", references_issue=True):
+        return f"BLOCKED_ON open core-upgrade PR #{pr}: wait recorded"
+    return None
+
+
+def wait_staleness_on_template_fix(repo: str, template_issue: int) -> int | None:
+    """The repo's staleness issue (opened if there is none) waits for a core release containing the fix routed as
+    biffo-template#template_issue. Returns its number, None when it could not be made to wait."""
+    from consumer import waiting
+    from consumer.extensions.biffo import core_wait
+    from consumer.transition import Item
+
+    stale = open_staleness_issue(repo)
+    if stale is None:
+        stale = core_wait._file_staleness_issue(repo)
+    if stale is None:
+        return None
+    ok = waiting.wait_on(Item(repo, stale), [f"{TEMPLATE_REPO}#{template_issue}"], CORE_FIX_REASON)
+    return stale if ok else None
+
+
+_CLI_PACKAGE = "@biffo/cli"
+NPM_WAIT_REASON = "Waiting on the @biffo/cli version to be published to npm"
+_NOTARGET = re.compile(r"No matching version found for @biffo/cli@(\d+(?:\.\d+)*)")
+
+
+def unpublished_cli_version(output: str) -> str | None:
+    """X when a failed `biffo core upgrade` reports npm ETARGET/notarget for @biffo/cli@X (the tag exists, the
+    package is not on npm yet); None for any other failure."""
+    if "ETARGET" not in output and "notarget" not in output:
+        return None
+    m = _NOTARGET.search(output)
+    return m.group(1) if m else None
+
+
+def wait_on_cli_publish(repo: str, number: int, version: str) -> bool:
+    """The issue waits, through the check pass, until @biffo/cli@version is on npm; the upgrade then runs again."""
+    from consumer import waiting
+    from consumer.transition import Item
+
+    return waiting.wait_on(Item(repo, number), [], NPM_WAIT_REASON, checks=[("npm_published", (_CLI_PACKAGE, version))])
+
+
+def wait_if_unpublished(repo: str, number: int, output: str) -> str | None:
+    """A fleet step (a commit hook, a push) that failed with npm ETARGET/notarget for @biffo/cli@X waits on
+    check(npm_published, @biffo/cli, X). Returns the BLOCKED_ON outcome, None when the output is another failure."""
+    version = unpublished_cli_version(output)
+    if version and wait_on_cli_publish(repo, number, version):
+        return f"BLOCKED_ON @biffo/cli@{version} being published to npm: wait recorded"
+    return None
+
+
+_CONFLICT_LINE = re.compile(r"^\s*conflict\s+(\S+)\s*$", re.MULTILINE)
+
+
+def run_upgrade(workdir: Path, repo: str, default_branch: str, to: str = "latest", owner_text: str = "") -> tuple[str | None, str, str]:
+    """(token, text, branch): DONE + the mechanical commit message, ALREADY_DONE, or None + the final output."""
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return run_bounded(["git", *args], cwd=workdir, env=env_for(repo))
+
+    template = make_fleet_dir("core-template-")
+    try:
+        clone = run_bounded(["gh", "repo", "clone", TEMPLATE_REPO, str(template), "--", "--filter=blob:none"], env=env_for(TEMPLATE_REPO))
+        if clone.returncode != 0:
+            return None, f"cloning {TEMPLATE_REPO} failed: {clone.stderr}", ""
+        try:
+            with agent_tmp_env(env_for(repo)) as cli_env:  # its own npx directory: never shared with another run
+                for attempt in (1, 2):
+                    cli = run_bounded(["npx", "--yes", f"@biffo/cli@{to}", "core", "upgrade", "--template-repo", str(template),
+                                       "--apply", "--allow-conflicts", "--no-push", "--base", default_branch],
+                                      cwd=workdir, env=cli_env, timeout=900)
+                    # ENOTEMPTY/EEXIST renaming inside _npx is an infrastructure fault: retried once, never a decision.
+                    if cli.returncode == 0 or attempt == 2 or not is_npx_rename_fault(f"{cli.stdout}\n{cli.stderr}"):
+                        break
+        except subprocess.TimeoutExpired:
+            return None, "`biffo core upgrade` timed out after 900s", ""
+        # The CLI switches HEAD back to the caller's branch when the tree is clean: find the branch by ref.
+        found = git("for-each-ref", "--format=%(refname:short)", "refs/heads/biffo/core-upgrade-*").stdout.split()
+        branch = found[0] if found else ""
+        reported = _CONFLICT_LINE.findall(cli.stdout) if cli.returncode != 0 else []
+        if cli.returncode != 0 and not (reported and branch):
+            return None, f"`biffo core upgrade` exited {cli.returncode}:\n{cli.stdout}\n{cli.stderr}", ""
+        if not branch:
+            return "ALREADY_DONE", cli.stdout, ""
+        if git("checkout", branch).returncode != 0:
+            return None, f"checking out {branch} failed", branch
+        message = git("log", "-1", "--format=%B").stdout.strip()
+        files = reported or git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").stdout.splitlines()
+        if marked := rebase.find_remaining_conflict_markers(workdir, files):
+            install_status = install_dependencies(workdir, env_for(repo), repo_full_name=repo)
+            token, text = rebase.run_rebase(
+                workdir, rebase.build_rebase_brief("Core upgrade", marked, workdir, install_status, owner_comments_text=owner_text), repo)
+            if still := rebase.find_remaining_conflict_markers(workdir, marked):
+                return None, f"conflict markers remain in {', '.join(still)} (rebaser: {token}):\n{text}", branch
+            # COULD_NOT_RESOLVE with no marker left: the textual conflict is resolved but the tree is broken (a failing
+            # test). Commit it so the PR opens and the builder fixes it, as rebase.resolve_conflict does for PRs.
+            if token not in ("RESOLVED", "COULD_NOT_RESOLVE"):
+                return None, f"rebaser verdict {token}; no conflict markers remain in {', '.join(marked)}:\n{text}", branch
+            if (commit := git("commit", "-a", "-m", "chore(core): resolve core upgrade conflicts")).returncode != 0:
+                return None, f"committing the resolution failed: {commit_failure_detail(commit)}", branch
+            message += f"\n\n{text}"
+        return "DONE", message, branch
+    finally:
+        cleanup(template)

@@ -1,0 +1,106 @@
+{
+  "status": "diverged",
+  "ahead_by": 4,
+  "behind_by": 9,
+  "total_commits": 4,
+  "base_commit": "9258f9a9311545031b38a6923c8412d5c7fcebbb",
+  "merge_base_commit": "13f725a7cfdc867b39e914564ca5cb97071a3397",
+  "commits": [
+    {
+      "sha": "983bd651efc59e154fd6ba0914617551c44eac32",
+      "message": "feat: synthetic change b796c2",
+      "author_date": "2024-10-06T12:01:17Z",
+      "committer_date": "2024-10-06T12:01:17Z",
+      "parents": [
+        "faa0a3f9480bba3463d7658f233ab0a005ff7b04"
+      ]
+    },
+    {
+      "sha": "8a88f2f03940eee8d1abd08029696ba7fcafaaa5",
+      "message": "feat: synthetic change b796c2",
+      "author_date": "2024-10-06T12:13:53Z",
+      "committer_date": "2024-10-06T12:13:53Z",
+      "parents": [
+        "983bd651efc59e154fd6ba0914617551c44eac32"
+      ]
+    },
+    {
+      "sha": "42e3f61b327b5b36c57cc64043f6fa312b33b60a",
+      "message": "feat: synthetic change e5585e",
+      "author_date": "2024-10-06T12:27:58Z",
+      "committer_date": "2024-10-06T12:27:58Z",
+      "parents": [
+        "8a88f2f03940eee8d1abd08029696ba7fcafaaa5",
+        "13f725a7cfdc867b39e914564ca5cb97071a3397"
+      ]
+    },
+    {
+      "sha": "9d0203d76115406bd957e9c4daabc889eccf0d88",
+      "message": "feat: synthetic change f6535a",
+      "author_date": "2024-10-06T18:05:13Z",
+      "committer_date": "2024-10-06T18:05:13Z",
+      "parents": [
+        "42e3f61b327b5b36c57cc64043f6fa312b33b60a"
+      ]
+    }
+  ],
+  "files": [
+    {
+      "filename": "src/example/module_02cece.py",
+      "status": "added",
+      "additions": 124,
+      "deletions": 0,
+      "changes": 124
+    },
+    {
+      "filename": "src/example/module_ab4625.py",
+      "status": "renamed",
+      "additions": 7,
+      "deletions": 7,
+      "changes": 14,
+      "previous_filename": "db/imports/example/210_direct_message_display_names.sql"
+    },
+    {
+      "filename": "src/example/module_ef8423.py",
+      "status": "modified",
+      "additions": 36,
+      "deletions": 2,
+      "changes": 38
+    },
+    {
+      "filename": "src/example/module_e8a62d.py",
+      "status": "modified",
+      "additions": 45,
+      "deletions": 1,
+      "changes": 46
+    },
+    {
+      "filename": "src/example/module_aa621f.py",
+      "status": "added",
+      "additions": 299,
+      "deletions": 0,
+      "changes": 299
+    },
+    {
+      "filename": "src/example/module_033505.py",
+      "status": "modified",
+      "additions": 4,
+      "deletions": 4,
+      "changes": 8
+    },
+    {
+      "filename": "src/example/module_9eccf6.py",
+      "status": "modified",
+      "additions": 20,
+      "deletions": 4,
+      "changes": 24
+    },
+    {
+      "filename": "src/example/module_7bdd04.py",
+      "status": "modified",
+      "additions": 10,
+      "deletions": 0,
+      "changes": 10
+    }
+  ]
+}

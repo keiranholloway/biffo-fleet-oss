@@ -1,0 +1,102 @@
+# Synthetic deploy workflow. It models the shape of a multi-environment deploy-app.yml: dev, staging
+# and prod jobs in one file, the target picked by the `environment` dispatch input.
+name: Deploy Application
+
+on:
+  push:
+    branches: [dev, staging, main]
+    paths:
+      - "apps/**"
+      - "services/**"
+      - "infra/environments/*/main.tf"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  build-dev:
+    name: Build (dev)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: dev
+    if: vars.EXAMPLE_DEPLOY_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev'))
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "build dev"
+
+  deploy-dev:
+    name: Deploy to dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: build-dev
+    environment: dev
+    if: vars.EXAMPLE_DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/dev'
+    steps:
+      - run: echo "deploy dev"
+
+  build-staging:
+    name: Build (staging)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: staging
+    if: vars.EXAMPLE_DEPLOY_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/staging') || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging'))
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "build staging"
+
+  deploy-staging:
+    name: Deploy to staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: build-staging
+    environment: staging
+    if: vars.EXAMPLE_DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/staging'
+    steps:
+      - run: echo "deploy staging"
+
+  build-prod:
+    name: Build (prod)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: prod
+    if: vars.EXAMPLE_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "build prod"
+
+  deploy-prod:
+    name: Deploy to prod
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: build-prod
+    environment: prod
+    if: vars.EXAMPLE_DEPLOY_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    steps:
+      - run: echo "deploy prod"
+
+  report-deploy-failure:
+    name: Report a failed deploy
+    runs-on: ubuntu-latest
+    needs: [build-dev, deploy-dev, build-staging, deploy-staging, build-prod, deploy-prod]
+    if: ${{ always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - run: echo "report"

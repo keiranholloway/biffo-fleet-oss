@@ -1,0 +1,132 @@
+# fleet-bounds.yml -- the single source of what may exist (ADR-0020).
+# Every member of every vocabulary the fleet's code can express. consumer/test_bounds.py fails on
+# any code item missing here and on any entry here no longer in the code.
+# GROWING this file needs a bounds-change PR with owner sign-off (CODEOWNERS); shrinking is free.
+# Regenerate from the code with: python3 -m consumer.bounds --write
+
+issue_states:
+  - "fleet-in-progress"
+  - "needs-human"
+  - "ready"
+  - "waiting"
+labels:
+  - "closed-by-fleet"
+  - "deploy-failure"
+  - "epic"
+  - "fleet-in-progress"
+  - "needs-human"
+  - "ready"
+  - "waiting"
+state_markers:
+  - "biffo-verification-record"
+  - "biffo-verifier"
+  - "fleet-closure-gaps"
+  - "fleet-record"
+dedup_markers:
+  - "fleet-merged-red-check"
+  - "fleet-template-routing"
+  - "prosecutor-defects:filed"
+  - "prosecutor-remaining-scope:filed"
+  - "remaining-scope-fork"
+  - "remaining-scope-pending"
+agent_types:
+  - "builder"
+  - "closer"
+  - "decider"
+  - "implementer"
+  - "planner"
+  - "prosecutor"
+  - "rebaser"
+  - "triage"
+  - "verifier"
+event_handlers:
+  - "check_suite/completed"
+  - "issue_comment/created"
+  - "issues/closed"
+  - "issues/edited"
+  - "issues/labeled"
+  - "issues/opened"
+  - "pull_request/closed"
+  - "pull_request/opened"
+  - "pull_request/synchronize"
+  - "push/*"
+  - "workflow_run/completed"
+triggers:
+  - "entrypoint:bin.extract_verdict"
+  - "entrypoint:consumer.poll"
+  - "handoff:consumer.decide->waiting.release_merge_retry"
+  - "handoff:consumer.poll->claim_next_ready"
+  - "handoff:consumer.waiting->_recheck_one"
+  - "startup:_check_pass_loop"
+  - "startup:_startup_backstop_job"
+  - "startup:_startup_waiting_job"
+  - "startup:edge_deploy.reconcile"
+  - "startup:tmp_hygiene.reap_stale"
+env_knobs:
+  - "FLEET_BOT_LOGINS"
+  - "FLEET_EVENT_STATE_PATH"
+  - "FLEET_HEARTBEAT_PATH"
+  - "FLEET_MAX_CONCURRENCY"
+  - "FLEET_MAX_IN_PROGRESS_PER_REPO"
+  - "FLEET_PREFIXES"
+  - "FLEET_REAL_GH"
+  - "FLEET_REPO"
+  - "FLEET_STATE_DIR"
+  - "FLEET_TEST_HARNESS"
+  - "FLEET_VISIBILITY_EXTEND_SECONDS"
+check_primitives:
+  - "delivered"
+  - "edge_drops"
+  - "edge_lambda_matches"
+  - "event_received"
+  - "file_exists"
+  - "issue_closed"
+  - "npm_published"
+  - "pr_merged"
+  - "release_published"
+  - "tag_exists"
+  - "token_expires_within"
+  - "workflow_succeeded"
+verdict_tokens:
+  build:
+    - "BOUNDS_EXTENSION_NEEDED"
+    - "COULD_NOT_FIX"
+    - "FIXED"
+  closure:
+    - "CLOSE"
+    - "NOT_CLOSE"
+    - "UNVERIFIED"
+  decider:
+    - "OPTIONS"
+  implementer:
+    - "BOUNDS_EXTENSION_NEEDED"
+    - "ALREADY_DONE"
+    - "COULD_NOT_COMPLETE"
+    - "DONE"
+    - "DONE_PENDING_POST_MERGE"
+  planner:
+    - "BOUNDS_EXTENSION_NEEDED"
+    - "NEEDS_DECISION"
+    - "PLAN"
+  prosecutor:
+    - "BROKEN"
+    - "INERT"
+    - "SURVIVES"
+    - "SURVIVES-INCOMPLETE"
+    - "UNVERIFIED"
+  rebase:
+    - "BOUNDS_EXTENSION_NEEDED"
+    - "COULD_NOT_RESOLVE"
+    - "RESOLVED"
+  triage:
+    - "BLOCKED_ON"
+    - "CROSS_REPO"
+    - "EPIC"
+    - "LOOKS_DONE"
+    - "NOT_READY"
+    - "READY"
+    - "VERIFY"
+max_recheck_attempts: 3
+STALL_ESCALATE_SECONDS: 172800
+USAGE_LIMIT_DECISION_DAYS: 3
+USAGE_LIMIT_LONG_PAUSE_SECONDS: 21600

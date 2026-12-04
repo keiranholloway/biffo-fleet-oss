@@ -1,0 +1,751 @@
+"""A failure verdict waits on its precondition, never a bare needs-human (ADR-0020 §1, §3).
+
+Every agent that can fail returns its precondition in one shared block:
+
+    ### Blocked by
+    Condition: item(owner/repo#N) | event(check_suite, <sha>) | check(<primitive>, <args>) | gap: <title>
+
+(the older form, a bare `owner/repo#N` under the heading, is still read as `item(...)`; an
+`### Out-of-scope blocker` block maps onto `gap: <its title>`).
+
+`resolve()` is the order routes.apply_route() runs for each `human=FAILURE` route:
+
+1. the named condition  -> WAITING on it;
+2. a missing capability -> WAITING(item: <fleet-gap issue>), filed or reused through
+   capability_gap.file_capability_gap(): a gap the agent named, or a refusal whose evidence repeats;
+3. a still-running check suite on the PR head -> WAITING(event: check_suite, <head>);
+4. none applies -> None: the caller writes `needs-human` as a DECISION (escalate.fail).
+
+A retry is allowed only with evidence the failed attempt lacked: `fingerprint()` of each attempt's evidence is
+kept in the item's record (`evidence`), and `is_repeat()` is true for a matching one. `reroute_needs_human()`
+runs once at startup over the open `needs-human` items that carry no DECISION options.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import NamedTuple
+
+from consumer import pool
+from consumer.branding import PRODUCT_NAME
+from consumer.owner_comments import trusted_comments, with_comments
+from consumer.transition import Item
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+class Condition(NamedTuple):
+    kind: str  # "item" | "event" | "check" | "gap"
+    value: object  # (repo, number) | (type, match) | (primitive, args) | the gap's title
+
+
+BRIEF = (
+    "\n\nIf you cannot finish because of something that is not met yet, name it in one block, so the fleet waits on "
+    "it instead of stopping:\n\n"
+    "### Blocked by\n"
+    "Condition: item(<owner/repo#N>) | event(check_suite, <sha>) | check(<primitive>, <args>) | gap: <title>\n\n"
+    "`item` is another open issue or PR, `event` a check suite still running on a commit, `check` a bounded check "
+    "from the fleet's list, `gap: <title>` a capability the fleet lacks."
+)
+
+_BLOCK = re.compile(r"^#{2,4}[ \t]*Blocked by[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_OOS_BLOCK = re.compile(r"^#{2,4}[ \t]*Out-of-scope blocker[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_CONDITION_LINE = re.compile(r"^[ \t]*[-*]?[ \t]*Condition:[ \t]*`?(.+?)`?[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_BARE_ITEM = re.compile(r"^[ \t]*`?([\w.-]+/[\w.-]+)#(\d+)`?[ \t]*$", re.MULTILINE)
+_ITEM = re.compile(r"^item\(\s*([\w.-]+/[\w.-]+)#(\d+)\s*\)$", re.IGNORECASE)
+_EVENT = re.compile(r"^event\(\s*(\w+)\s*,\s*([0-9a-fA-F]{7,40})\s*\)$")
+_CHECK = re.compile(r"^check\(\s*(\w+)((?:\s*,\s*[^,()]+)*)\s*\)$")
+_GAP = re.compile(r"^gap:\s*(\S.*)$", re.IGNORECASE)
+_NEXT_HEADING = re.compile(r"^#{1,4}[ \t]+\S", re.MULTILINE)
+
+
+def parse_condition_text(text: str) -> Condition | None:
+    text = (text or "").strip()
+    if m := _ITEM.match(text):
+        return Condition("item", (m.group(1), int(m.group(2))))
+    if m := _EVENT.match(text):
+        return Condition("event", (m.group(1).lower(), m.group(2).lower()))
+    if m := _CHECK.match(text):
+        args = tuple(a.strip() for a in m.group(2).split(",") if a.strip())
+        return Condition("check", (m.group(1), args))
+    if m := _GAP.match(text):
+        return Condition("gap", m.group(1).strip()[:200])
+    return None
+
+
+def parse(text: str | None) -> Condition | None:
+    """The condition an agent's message names, or None. The last `### Blocked by` block counts; failing that, the
+    first `### Out-of-scope blocker` block maps to `gap: <its title line>`."""
+    text = text or ""
+    blocks = list(_BLOCK.finditer(text))
+    for header in reversed(blocks):
+        rest = text[header.end():]
+        nxt = _NEXT_HEADING.search(rest)
+        body = rest[:nxt.start()] if nxt else rest
+        if m := _CONDITION_LINE.search(body):
+            cond = parse_condition_text(m.group(1))
+            if cond:
+                return cond
+        if m := _BARE_ITEM.search(body):
+            return Condition("item", (m.group(1), int(m.group(2))))
+    oos = _OOS_BLOCK.search(text)
+    if oos:
+        title = next((ln.strip() for ln in text[oos.end():].splitlines() if ln.strip()), "")
+        title = re.sub(r"^[<`]+|[>`]+$", "", title).strip()
+        if title:
+            return Condition("gap", title[:200])
+    return None
+
+
+# ------------------------------------------------------------------ evidence
+
+_IDENT = re.compile(r"(?:^|\s)(?:FAILED|ERROR|✗|✖|×|\[FAILED\])\s+([\w./\\-]+(?:::[\w\[\].-]+)+|[\w./-]+\.py)", re.MULTILINE)
+_VITEST_FAIL = re.compile(
+    r"^[ \t]*FAIL[ \t]+([\w@.\\/-]+\.(?:test|spec)\.[cm]?[jt]sx?(?:[ \t]+>[ \t]+[^\n]+?)*)(?:[ \t]+\d+m?s)?[ \t]*$",
+    re.MULTILINE)
+_VITEST_CROSS = re.compile(r"^[ \t]*×[ \t]+([^\n]+?)[ \t]+\d+m?s[ \t]*$", re.MULTILINE)
+_HASH = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b", re.IGNORECASE)
+_DIGITS = re.compile(r"\d+")
+
+
+def failing_identifiers(text: str | None, limit: int = 12) -> list[str]:
+    """The failing test identifiers a pre-push refusal's output names (pytest `FAILED path::test`, unittest
+    `FAIL: test (module.Class)`), in order, de-duplicated."""
+    out: list[str] = []
+    for m in _IDENT.finditer(text or ""):
+        out.append(m.group(1).strip())
+    for m in _VITEST_FAIL.finditer(text or ""):  # vitest `FAIL  a.test.ts > suite > test`
+        out.append(re.sub(r"\s+", " ", m.group(1)).strip())
+    block = re.search(r"^Failing tests[^\n]*:[ \t]*\n((?:[ \t]*- [^\n]+\n?)+)", text or "", re.MULTILINE)
+    if block:  # the identifiers a re-run of the failed check named (consumer/refused_work.py)
+        out.extend(ln.strip()[2:].strip() for ln in block.group(1).splitlines() if ln.strip().startswith("- "))
+    for m in _VITEST_CROSS.finditer(text or ""):  # vitest `× suite > test 3ms`
+        out.append(re.sub(r"\s+", " ", m.group(1)).strip())
+    for line in (text or "").splitlines():
+        if re.match(r"^\s*(FAIL|ERROR):\s", line):
+            if m := re.search(r"(test\w*) \(([\w.]+)\)", line):
+                out.append(f"{m.group(2)}.{m.group(1)}")
+    seen: list[str] = []
+    for ident in out:
+        if ident not in seen:
+            seen.append(ident)
+    return seen[:limit]
+
+
+def fingerprint(evidence: str | None) -> str:
+    """A stable digest of an attempt's evidence: its failing identifiers when it names any, else its text with
+    hashes, numbers and whitespace removed (a changed run id, a timestamp or a line count is not new evidence)."""
+    ids = failing_identifiers(evidence)
+    basis = "ids:" + "\n".join(sorted(ids)) if ids else "text:" + re.sub(
+        r"\s+", " ", _DIGITS.sub("", _HASH.sub("", (evidence or "").strip().lower())))
+    return hashlib.sha256(basis.encode()).hexdigest()[:16]
+
+
+def is_repeat(item: Item, agent: str, evidence: str) -> bool:
+    """True when the item's record holds the same agent's failed attempt with this evidence fingerprint: a retry
+    now carries nothing the failed attempt lacked."""
+    try:
+        from consumer import waiting
+
+        rec = waiting.find_record(item)[1] or {}
+        prior = rec.get("evidence") or {}
+        return prior.get("agent") == agent and prior.get("fingerprint") == fingerprint(evidence)
+    except Exception:  # noqa: BLE001 -- an unreadable record is not a known repeat
+        return False
+
+
+def record_evidence(item: Item, agent: str, evidence: str) -> None:
+    try:
+        from consumer import waiting
+        from consumer.escalate import _now
+
+        waiting.update_record(item, evidence={"agent": agent, "fingerprint": fingerprint(evidence), "at": _now()})
+    except Exception as e:  # noqa: BLE001
+        log(f"precondition: could not record the evidence of {item.repo}#{item.number}: {e!r}")
+
+
+# ------------------------------------------------------------------ resolution
+
+def _suite_running(repo: str, sha: str) -> bool:
+    """True only when the commit's check suites are readable and one with check runs has not completed."""
+    from consumer import waiting
+
+    data = waiting._gh_json(repo, ["api", f"repos/{repo}/commits/{sha}/check-suites"])
+    if not isinstance(data, dict) or not isinstance(data.get("check_suites"), list):
+        return False
+    return any(str(s.get("status") or "").lower() != "completed"
+               for s in data["check_suites"] if isinstance(s, dict) and s.get("latest_check_runs_count") != 0)
+
+
+def gap_title(agent: str, outcome: str, detail: str) -> str:
+    ids = failing_identifiers(detail)
+    if ids:
+        what = ", ".join(sorted(ids)[:5])
+    else:
+        what = re.sub(r"\s+", " ", _DIGITS.sub("", _HASH.sub("", next(
+            (ln.strip() for ln in (detail or "").splitlines() if ln.strip()), f"{agent} {outcome}"))))[:80].strip(" :-")
+    return f"CAPABILITY: {agent} {outcome} twice on the same evidence: {what}"[:200]
+
+
+def _file_gap(item: Item, title: str, detail: str) -> int | None:
+    from consumer import capability_gap
+    from consumer.capability_gap import CAPABILITY_MARKER, FLEET_REPO
+    from consumer.issue_state import STATE_READY
+    from consumer.transition import transition
+
+    body = (f"{CAPABILITY_MARKER}\n\nThe fleet cannot take this step and the same evidence came back twice, so "
+            "running it again changes nothing. This is a gap in the fleet, not a choice for the owner; items "
+            "hitting it wait on this issue and are released when it closes.\n\n"
+            f"### Evidence\n```\n{(detail or '').strip()[:4000] or '(none)'}\n```\n\n"
+            "### Done-when\n- [ ] The step that failed completes on the evidence above")
+    created: list[int] = []
+    gap = capability_gap.file_capability_gap(
+        title, body, instance=f"{item.repo}#{item.number}", prediction="waits on this until it closes", filed=created)
+    if gap is not None and created:
+        transition(Item(FLEET_REPO, gap), STATE_READY)
+    return gap
+
+
+def _wait(item: Item, reason: str, **kw) -> bool:
+    from consumer import waiting
+
+    refusals: list[str] = []
+    ok = waiting.wait_on(item, kw.pop("targets", []), reason, on_refusal=refusals.append, **kw)
+    if refusals:
+        log(f"precondition: {item.repo}#{item.number} wait refused: {refusals[0]}")
+    return bool(ok) and not refusals
+
+
+def resolve(item: Item, agent: str, outcome: str, cause: str = "", detail: str = "", *,
+            repeated: bool = False) -> str | None:
+    """Steps 1-3 of the order above. Returns a one-line description of the wait recorded, or None when none
+    applies (the caller then writes the DECISION). `repeated`: the caller knows this attempt's evidence matches
+    the previous attempt's (a retry was refused for it). Never raises."""
+    try:
+        return _resolve(item, agent, outcome, cause, detail, repeated)
+    except Exception as e:  # noqa: BLE001 -- a failure path must not raise over its own bookkeeping
+        log(f"precondition: could not resolve {item.repo}#{item.number} ({agent} {outcome}): {e!r}")
+        return None
+
+
+_PROSE_REF = re.compile(r"(?<![\w/.-])(?:([\w.-]+/[\w.-]+))?#(\d+)\b")
+_PROSE_CUE = re.compile(r"still\s+open|is\s+open|re-?dispatched\s+once|once\s+\S*\s*(?:#\d+\s+)?clos|"
+                        r"blocked\s+by|waiting\s+(?:on|for)|until\s+\S*\s*(?:#\d+\s+)?clos", re.I)
+
+
+def prose_blocker(item: Item, text: str | None):
+    """The single issue/PR a failure's prose names as the open thing to wait for, or None. `#N` is in the item's
+    repo; `owner/repo#N` is as written. Two or more distinct candidates, or no waiting wording, yield None."""
+    if not text or not _PROSE_CUE.search(text):
+        return None
+    refs = {((m.group(1) or item.repo), int(m.group(2))) for m in _PROSE_REF.finditer(text)}
+    refs.discard((item.repo, item.number))
+    return next(iter(refs)) if len(refs) == 1 else None
+
+
+def _named_blocker(item: Item, cond, cause: str, detail: str, reason: str = ""):
+    """The one item a failure names as its blocker, in a `### Blocked by` block or in prose (or in the record's
+    own wait reason), or None."""
+    if cond is not None:
+        return cond.value if cond.kind == "item" and cond.value != (item.repo, item.number) else None
+    return prose_blocker(item, detail) or prose_blocker(item, cause) or prose_blocker(item, reason)
+
+
+def release_closed_blocker(item: Item, why: str, cond, cause: str, detail: str, reason: str = "") -> str | None:
+    """ADR-0020 A1.1 / A5: the blocker the failure names has closed. That is the changed input a retry needs, so
+    the item goes back through its normal path with no decision and no owner reply. Each blocker releases an
+    item once (`stall.released_blockers` in its record), so an unchanged failure cannot loop. None when no
+    named blocker is closed. Never raises."""
+    try:
+        from consumer import waiting
+
+        target = _named_blocker(item, cond, cause, detail, reason)
+        if target is None:
+            return None
+        ref = f"{target[0]}#{target[1]}"
+        info = waiting.read_target(target)
+        if not (isinstance(info, dict) and info.get("state") == "closed" and waiting.is_met(target, item.repo)):
+            return None
+        rec = waiting.find_record(item)[1]
+        rec = {} if rec is waiting.RECORD_UNKNOWN else (rec or {})
+        stall = dict(rec.get("stall") or {})
+        done = list(stall.get("released_blockers") or [])
+        if ref.lower() in [d.lower() for d in done]:
+            return None
+        stall["released_blockers"] = done + [ref]
+        waiting.update_record(item, stall=stall)
+        if item.kind == "pr":
+            return _return_to_flow(item, why, f"Its blocker {ref} closed, which is the changed input the "
+                                              "fleet needed")
+        from consumer.issue_state import STATE_READY
+        from consumer.transition import transition
+
+        if transition(item, STATE_READY):
+            log(f"precondition: {item.repo}#{item.number} blocker {ref} is closed: dispatched, no decision")
+            return f"blocker {ref} closed: re-dispatched"
+    except Exception as e:  # noqa: BLE001
+        log(f"precondition: could not release {item.repo}#{item.number} for a closed blocker: {e!r}")
+    return None
+
+
+def _resolve(item: Item, agent: str, outcome: str, cause: str, detail: str, repeated: bool) -> str | None:
+    from consumer import waiting
+
+    why = f"{agent} {outcome}"
+    cond = parse(detail) or parse(cause)
+    released = release_closed_blocker(item, why, cond, cause, detail)
+    if released:
+        return released
+    if cond and cond.kind == "item":
+        target = cond.value
+        if target != (item.repo, item.number):
+            state = waiting.read_target(target)
+            if isinstance(state, dict) and (state.get("state") == "open" or waiting.fleet_fix_pending(target)) \
+                    and _wait(item, f"{why}: blocked by {target[0]}#{target[1]}", targets=[target],
+                              until_closed=True):
+                return f"waiting on {target[0]}#{target[1]}"
+    elif cond and cond.kind == "event" and item.kind == "pr":
+        etype, sha = cond.value
+        if etype == "check_suite" and _wait(item, f"{why}: waiting for the check suite on {sha}",
+                                            events=[(etype, sha)]):
+            return f"waiting on event(check_suite, {sha})"
+    elif cond and cond.kind == "check":
+        primitive, args = cond.value
+        if _wait(item, f"{why}: waiting on check({primitive})", checks=[(primitive, args)]):
+            return f"waiting on check({primitive})"
+    if cond is None:
+        target = prose_blocker(item, detail) or prose_blocker(item, cause)
+        if target:
+            state = waiting.read_target(target)
+            if isinstance(state, dict) and (state.get("state") == "open" or waiting.fleet_fix_pending(target)) \
+                    and _wait(item, f"{why}: blocked by {target[0]}#{target[1]}", targets=[target],
+                              until_closed=True):
+                return f"waiting on {target[0]}#{target[1]}"
+    gap_title_ = cond.value if cond and cond.kind == "gap" else None
+    if gap_title_ is None and (repeated or _repeats_recorded(item, agent, outcome, detail)):
+        gap_title_ = gap_title(agent, outcome, detail)
+    if gap_title_:
+        gap = _file_gap(item, gap_title_ if gap_title_.startswith("CAPABILITY:") else f"CAPABILITY: {gap_title_}",
+                        detail)
+        from consumer.capability_gap import FLEET_REPO
+
+        if gap is not None and (FLEET_REPO, gap) != (item.repo, item.number) \
+                and _wait(item, f"{why}: waiting on fleet gap {FLEET_REPO}#{gap}", targets=[(FLEET_REPO, gap)],
+                          until_closed=True):
+            return f"waiting on gap {FLEET_REPO}#{gap}"
+    if item.kind == "pr":
+        head = waiting._pr_head_sha(item)
+        if head and _suite_running(item.repo, head) \
+                and _wait(item, f"{why}: check suite still running on {head}", events=[("check_suite", head)]):
+            return f"waiting on event(check_suite, {head})"
+        if head and _unverified(agent, outcome) and cond is None and gap_title_ is None:
+            return _recheck_ci(item, head, why)
+    return None
+
+
+def _unverified(agent: str, outcome: str) -> bool:
+    """The failure is that verification could not be run (no defect named): its precondition may be met by now."""
+    return (agent, outcome) in {("builder", "COULD_NOT_FIX"), ("rebaser", "COULD_NOT_RESOLVE")}
+
+
+def checks_conclusion(item: Item, head: str) -> str | None:
+    """'green' | 'red' | 'running' for the required checks on `head` (all checks when the required set is
+    unreadable); None when nothing is readable or no check ran."""
+    from consumer import waiting
+
+    data = waiting._gh_json(item.repo, ["api", f"repos/{item.repo}/commits/{head}/check-runs?per_page=100"])
+    runs = data.get("check_runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list) or not runs:
+        return None
+    required = None
+    try:
+        from consumer import poll
+        from consumer.decide import required_check_contexts
+
+        base = (poll.fetch_pr(item.repo, item.number) or {}).get("baseRefName")
+        required = required_check_contexts(item.repo, base) if base else None
+    except Exception:  # noqa: BLE001
+        required = None
+    if required:
+        runs = [r for r in runs if isinstance(r, dict) and r.get("name") in required]
+        if not runs:
+            return None
+    if any(str((r or {}).get("status") or "").lower() != "completed" for r in runs):
+        return "running"
+    ok = {"success", "neutral", "skipped"}
+    return "green" if all(str((r or {}).get("conclusion") or "").lower() in ok for r in runs) else "red"
+
+
+def _return_to_flow(item: Item, why: str, evidence: str) -> str | None:
+    """Clears the PR's state and sends it back through dispatch (prosecutor, merge; or the red-check path)."""
+    from consumer import escalate, poll
+    from consumer.transition import transition
+
+    if not transition(item, None):
+        return None
+    try:
+        escalate._post(item, f"{evidence}. The fleet re-checked the precondition behind `{why}` before asking "
+                             "for a decision: it changed, so the PR is back on its normal path.")
+    except Exception as e:  # noqa: BLE001
+        log(f"precondition: could not record the evidence on {item.repo}#{item.number}: {e!r}")
+    poll.redispatch_pr(item.repo, item.number, evidence)
+    return evidence
+
+
+def _recheck_ci(item: Item, head: str, why: str) -> str | None:
+    state = checks_conclusion(item, head)
+    if state == "green":
+        done = _return_to_flow(item, why, f"Required checks concluded green on {head}")
+        return f"returned to the prosecutor and merge path: {done}" if done else None
+    if state == "red":
+        done = _return_to_flow(item, why, f"Required checks concluded red on {head}")
+        return f"returned to the red-check path: {done}" if done else None
+    if state == "running" and _wait(item, f"{why}: check suite still running on {head}",
+                                    events=[("check_suite", head)]):
+        return f"waiting on event(check_suite, {head})"
+    return None
+
+
+_CI_ACTION = re.compile(r"\b(re-?run|rely on|trust|wait for|wait on|wait until)\b.*\b(ci|checks?|pipeline|suite|workflow)\b",
+                        re.IGNORECASE | re.DOTALL)
+_RETRY_ACTION = re.compile(r"^\W*(retry|re-?try|try again|re-?dispatch|run (it )?again)\b", re.IGNORECASE)
+
+
+def recommended_fleet_action(proposal: str | None) -> str | None:
+    """'ci' | 'retry' when the decider's recommended option is something the fleet carries out itself."""
+    from consumer.decision_options import option_action, parse_decision_options
+
+    parsed = parse_decision_options(proposal or "")
+    rec = next((o for o in parsed.options if o.recommended), None) if parsed else None
+    if rec is None or option_action(rec.body) is not None:
+        return None
+    if _RETRY_ACTION.search(rec.name):
+        return "retry"
+    if _CI_ACTION.search(rec.name):
+        return "ci"
+    return None
+
+
+def take_recommended(item: Item, proposal: str | None, agent: str, outcome: str) -> str | None:
+    """The decider's recommended option names a fleet action: take it (or record its wait) and return what was
+    done; None when it is a real owner choice (the proposal is then posted). Never raises."""
+    try:
+        action = recommended_fleet_action(proposal)
+        if action is None:
+            return None
+        why = f"{agent} {outcome}"
+        if action == "ci" and item.kind == "pr":
+            from consumer import waiting
+
+            head = waiting._pr_head_sha(item)
+            return _recheck_ci(item, head, why) if head else None
+        if action == "retry":
+            from consumer.issue_state import STATE_READY
+            from consumer.transition import transition
+
+            if item.kind == "pr":
+                return _return_to_flow(item, why, "The decider's recommended option was a retry, which the fleet "
+                                                  "carries out itself")
+            return "re-queued" if transition(item, STATE_READY) else None
+    except Exception as e:  # noqa: BLE001
+        log(f"precondition: could not act on the recommended option of {item.repo}#{item.number}: {e!r}")
+    return None
+
+
+def _repeats_recorded(item: Item, agent: str, outcome: str, detail: str) -> bool:
+    """The item's last recorded failure is the same agent and outcome with the same evidence fingerprint."""
+    if not failing_identifiers(detail):
+        return False  # without failing identifiers a text match alone is not "identical evidence"
+    from consumer import waiting
+
+    prior = (waiting.find_record(item)[1] or {}).get("failure") or {}
+    return (prior.get("agent") == agent and prior.get("outcome") == outcome
+            and fingerprint(prior.get("detail")) == fingerprint(detail))
+
+
+# ------------------------------------------------------------------ startup re-route
+
+def _label_time(repo: str, number: int) -> str | None:
+    """When `needs-human` was last applied to the item, or None when unreadable."""
+    from consumer import waiting
+    from consumer.issue_state import STATE_NEEDS_HUMAN
+
+    events = waiting._gh_json(repo, ["api", f"repos/{repo}/issues/{number}/events", "--paginate"])
+    times = [e.get("created_at") for e in events if isinstance(e, dict) and e.get("event") == "labeled"
+             and ((e.get("label") or {}).get("name") == STATE_NEEDS_HUMAN)] if isinstance(events, list) else []
+    return max((t for t in times if t), default=None)
+
+
+def _has_options(comments, since: str | None = None) -> bool:
+    """Only the parking comment that accompanied the current `needs-human` label counts: the newest comment at
+    or after the label event (the newest overall when the label time is unknown). Older decisions do not."""
+    from consumer.decision import DECISION_COMMENT_MARKER
+
+    rows = trusted_comments(comments, owners=True)  # a stranger's comment is never the newest one
+    if since:
+        rows = [c for c in rows if (c.get("createdAt") or "") >= since]
+    if not trusted_comments(rows[-1:]):
+        return False
+    body = rows[-1].get("body") or ""
+    return (DECISION_COMMENT_MARKER in body or "### Option:" in body) and _NO_CAUSE not in body
+
+
+_NO_CAUSE = "parked without a recorded cause"
+_NEEDS_PERSON_RE = re.compile(r"Needs a person:\s*\*\*(.+?)\*\*")
+
+
+def _failure_from_comments(item: Item, comments=None) -> dict | None:
+    """The failure (agent, outcome, cause, detail) rebuilt from the item's newest "Needs a person:" comment, or None."""
+    from consumer import escalate, waiting
+
+    if comments is None:
+        rows = waiting._gh_json(item.repo, ["api", "--paginate", f"repos/{item.repo}/issues/{item.number}/comments"])
+        comments = rows if isinstance(rows, list) else []
+    for c in reversed(trusted_comments(comments)):
+        body = c.get("body") or ""
+        m = _NEEDS_PERSON_RE.search(body)
+        if not m:
+            continue
+        key = " ".join(m.group(1).split())
+        if _NO_CAUSE in key:
+            continue  # a decision written without a cause is not the cause
+        km = re.match(r"(\S+)\s+(\S+?)(?::\s*(.*))?$", key, re.DOTALL)
+        if not km:
+            continue
+        detail = body[m.end():]
+        dm = re.search(r"<details><summary>What failed</summary>\s*(.*?)\s*</details>", detail, re.DOTALL)
+        if dm:
+            detail = dm.group(1)
+        else:
+            # the detail follows the options block; the failure text is whatever follows the last option
+            detail = re.split(r"\n\n(?=[^\n]*)", detail.split("### Option:")[-1], maxsplit=1)[-1] if "### Option:" in detail else detail
+        detail = re.sub(r"\n*\(via [^)]*\)\s*$", "", waiting.sanitize_text(detail)).strip()
+        return {"agent": km.group(1), "outcome": km.group(2), "cause": (km.group(3) or "")[:200],
+                "at": escalate._now(), "detail": detail[:3000]}
+    return None
+
+
+_PUSH_REFUSAL = re.compile(r"git push failed:|push was rejected|pre-push (?:hook|gate)", re.IGNORECASE)
+
+
+def is_push_refusal(failure: dict | None) -> bool:
+    """The recorded failure is an implementer's push refused by the repo's pre-push gate."""
+    f = failure or {}
+    return f.get("agent") == "implementer" and bool(
+        _PUSH_REFUSAL.search(f"{f.get('cause') or ''}\n{f.get('detail') or ''}"))
+
+
+def parked_by_push_refusal(item: Item, comments=None) -> bool:
+    """The item's current parking decision came from an implementer push refusal (recorded failure, else the
+    newest "Needs a person:" comment). Never raises."""
+    try:
+        from consumer import waiting
+
+        _, found = waiting.find_record(item)
+        failure = ((found or {}) if found is not waiting.RECORD_UNKNOWN else {}).get("failure") \
+            or _failure_from_comments(item, comments) or {}
+        return item.kind == "issue" and is_push_refusal(failure)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+ROUTING_FILES = ("consumer/precondition.py", "consumer/escalate.py", "consumer/routes.py")
+
+
+def _deployed_sha() -> str:
+    from consumer import self_deploy
+
+    return self_deploy.current_sha()
+
+
+def reroute_due(rec: dict | None, sha: str | None = None) -> bool:
+    """False when the record's re-route already ran under routing code equal to the deployed one. A record never
+    re-routed is due; a legacy `rerouted: true` with no revision ran under an unknown revision, so it is due again
+    (unless the deployed revision is itself unknown). A recorded revision differing from the deployed one is due
+    only when a routing file changed between the two (an unplaceable revision counts as changed)."""
+    rec = rec or {}
+    if not rec.get("rerouted") and not rec.get("rerouted_at_sha"):
+        return True
+    sha = _deployed_sha() if sha is None else sha
+    if not sha or sha == "unknown":
+        return False
+    old = rec.get("rerouted_at_sha")
+    if not old or old == "unknown":
+        return True
+    if old == sha:
+        return False
+    from consumer import self_deploy
+
+    try:
+        out = self_deploy._git("diff", "--name-only", old, sha, "--", *ROUTING_FILES)
+    except Exception:  # noqa: BLE001
+        return True
+    return out.returncode != 0 or bool(out.stdout.strip())
+
+
+def _owner_answered(item: Item, comments=None) -> bool:
+    """The owner answered the item's current decision (an answer newer than the newest decision comment). Never raises."""
+    try:
+        from consumer.owner_comments import item_answers
+
+        given = item_answers(item.repo, item.number)
+        if not given:
+            return False
+        stamps = [c.get("createdAt") or "" for c in trusted_comments(comments)
+                  if "### Option:" in (c.get("body") or "")]
+        newest = max(a.get("at") or "" for a in given)
+        return not stamps or not max(stamps) or newest >= max(stamps)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _carries_decision(comments, key: str) -> bool:
+    """The item's newest "Needs a person:" comment already holds a decision with options under this same key."""
+    for c in reversed(trusted_comments(comments)):
+        body = c.get("body") or ""
+        m = _NEEDS_PERSON_RE.search(body)
+        if m:
+            return " ".join(m.group(1).split()) == key and "### Option:" in body
+    return False
+
+
+def reroute_item(item: Item, comments=None) -> str:
+    """Re-route one `needs-human` item through the resolution. Returns what was done. An item already re-routed is
+    re-routed again only when the deployed revision differs from the recorded one and a routing file changed."""
+    from consumer import escalate, waiting
+
+    _, found = waiting.find_record(item)
+    if found is waiting.RECORD_UNKNOWN:
+        log(f"precondition: {item.repo}#{item.number}: fleet record unreadable (UNKNOWN); left alone")
+        return "record unreadable: left alone"
+    rec = found or {}
+    failure = rec.get("failure") or {}
+    sha = _deployed_sha()
+    if rec.get("rerouted") or rec.get("rerouted_at_sha"):
+        if not reroute_due(rec, sha):
+            return "already re-routed"
+        if _owner_answered(item, comments):
+            return "owner answer stands: left alone"
+    if not failure:
+        failure = _failure_from_comments(item, comments) or {}
+    if not failure and (rec.get("rerouted") or rec.get("rerouted_at_sha")):
+        waiting.update_record(item, rerouted=True, rerouted_at_sha=sha)
+        return "already re-routed"
+    if not failure:
+        waiting.update_record(item, rerouted=True, rerouted_at_sha=sha,
+                              failure={"agent": "fleet", "outcome": "UNKNOWN", "at": escalate._now(),
+                                       "cause": "parked with no recorded cause and no 'Needs a person:' comment to rebuild it from"})
+        log(f"precondition: {item.repo}#{item.number}: no recorded cause, recorded as UNKNOWN; liveness alarm reports it")
+        return "cause UNKNOWN: left to the liveness alarm"
+    waiting.update_record(item, rerouted=True, rerouted_at_sha=sha, failure=failure)
+    agent, outcome = failure.get("agent") or "fleet", failure.get("outcome") or "parked"
+    detail = failure.get("detail") or ""
+    resolved = resolve(item, agent, outcome, failure.get("cause") or "", detail)
+    if resolved:
+        return resolved
+    if item.kind == "issue" and agent == "implementer" and is_push_refusal(failure) and not failing_identifiers(detail):
+        # A push refusal is never a decision: no failing test to retry with, so it waits on a fleet gap.
+        waited = resolve(item, agent, outcome, failure.get("cause") or "", detail, repeated=True)
+        if waited:
+            return waited
+    if item.kind == "issue" and agent == "implementer" and failing_identifiers(detail):
+        from consumer.issue_state import STATE_READY
+        from consumer.transition import transition
+
+        ids = ", ".join(failing_identifiers(detail))
+        if any(_NO_CAUSE in (c.get("body") or "") or "### Option:" in (c.get("body") or "")
+               for c in trusted_comments(comments)):
+            escalate._post(item, "The earlier decision on this item is withdrawn: it was written without the real "
+                           "failure, or offered work only the fleet can do. The failure was the implementer's push refused by "
+                           f"the pre-push gate ({ids}). The implementer runs again carrying those failing tests as new "
+                           f"evidence.\n\n(via {PRODUCT_NAME})")
+        if transition(item, STATE_READY):
+            return f"retry with the failing tests as evidence: {ids}"
+    key = escalate._entry_key(failure) or f"{agent} {outcome}: parked without a recorded cause"
+    if _carries_decision(comments, key):
+        return "unchanged: the item already carries this decision"  # A5: nothing new to say, nothing posted
+    try:
+        proposal = escalate._decider_proposal(item, key, detail)
+    except pool.UsageLimited:  # the re-route never finished: unmarked, so it runs again on resume
+        waiting.update_record(item, rerouted=(found or {}).get("rerouted"),
+                              rerouted_at_sha=(found or {}).get("rerouted_at_sha"))
+        raise
+    acted = take_recommended(item, proposal, agent, outcome)
+    if acted:
+        return acted
+    escalate._post(item, escalate.format_failure_comment(key, detail, proposal))
+    return "decision options posted"
+
+
+_LEGACY_OPTIONS = ("### Option: Run the step again", "### Option: Re-run", "### Option: Keep waiting 48h")
+
+
+def _legacy_options(comments) -> bool:
+    """The newest comment still carries one of the withdrawn option sets (Amendment 1, A1/A4)."""
+    rows = trusted_comments(comments, owners=True)
+    body = (rows[-1].get("body") or "") if trusted_comments(rows[-1:]) else ""
+    return any(o in body for o in _LEGACY_OPTIONS)
+
+
+def _release_legacy(item: Item, comments) -> str | None:
+    """A parked item carrying the withdrawn generic options whose named blocker has closed: released, no reply."""
+    from consumer import waiting
+
+    rec = waiting.find_record(item)[1]
+    rec = {} if rec is waiting.RECORD_UNKNOWN else (rec or {})
+    failure = rec.get("failure") or _failure_from_comments(item, comments) or {}
+    reasons = " ".join([rec.get("reason") or ""] + [str(a.get("outcome") or "") for a in rec.get("attempts") or []
+                                                    if isinstance(a, dict)])
+    return release_closed_blocker(item, f"{failure.get('agent', 'fleet')} {failure.get('outcome', 'parked')}",
+                                  parse(failure.get("detail")) or parse(failure.get("cause")),
+                                  failure.get("cause") or "", failure.get("detail") or "", reasons)
+
+
+def _stale_reroute(item: Item) -> bool:
+    """The item was re-routed before and the routing code changed since (or the revision is unknown). Never raises."""
+    try:
+        from consumer import waiting
+
+        rec = waiting.find_record(item)[1]
+        if rec is waiting.RECORD_UNKNOWN or not rec or not (rec.get("rerouted") or rec.get("rerouted_at_sha")):
+            return False
+        return reroute_due(rec)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def reroute_needs_human(repos) -> dict[str, list[str]]:
+    """Once at startup: every open `needs-human` issue and PR with no DECISION options is re-routed through the
+    resolution (a named condition, a gap, a running suite, else a DECISION with options). One re-route per item
+    per routing revision: the record's `rerouted_at_sha`. Never raises."""
+    from consumer import waiting
+    from consumer.issue_state import STATE_NEEDS_HUMAN
+
+    out: dict[str, list[str]] = {}
+    for repo in sorted(repos):
+        for kind, sub in (("issue", "issue"), ("pr", "pr")):
+            rows = waiting._gh_json(repo, [sub, "list", "--repo", repo, "--state", "open", "--label",
+                                           STATE_NEEDS_HUMAN, "--limit", "200", "--json", "number"])
+            for row in with_comments(repo, rows):
+                if row["comments"] is None:
+                    continue  # unreadable: never re-routed on comments that were not seen
+                try:
+                    item = Item(repo, int(row["number"]), kind)
+                    if _legacy_options(row.get("comments")):
+                        freed = _release_legacy(item, row.get("comments"))
+                        if freed:
+                            log(f"precondition: re-routed {repo}#{item.number}: {freed}")
+                            out.setdefault(repo, []).append(f"#{item.number}: {freed}")
+                            continue
+                    if _has_options(row.get("comments"), _label_time(repo, int(row["number"]))) \
+                            and not parked_by_push_refusal(item, row.get("comments")) \
+                            and not _stale_reroute(item):
+                        continue
+                    result = reroute_item(item, row.get("comments"))
+                    log(f"precondition: re-routed {repo}#{item.number}: {result}")
+                    out.setdefault(repo, []).append(f"#{item.number}: {result}")
+                except Exception as e:  # noqa: BLE001
+                    log(f"precondition: could not re-route {repo}#{row.get('number')}: {e!r}")
+    return out

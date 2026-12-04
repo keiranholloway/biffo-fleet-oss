@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "biffo-fleet"
+version = "0.1.0"
+description = "Event-driven fleet of Claude agents that works GitHub issues and pull requests."
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "boto3",
+    "pyyaml",
+]
+
+[project.scripts]
+biffo-fleet = "consumer.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["consumer", "verdict", "webhook"]
+
+# The agent briefs, their permission settings and the agent `gh` wrapper live at the
+# repo root so a clone runs as it always has. A wheel carries them under consumer/_data, where
+# consumer.runner.agent_home() finds them.
+[tool.hatch.build.targets.wheel.force-include]
+".claude/agents" = "consumer/_data/.claude/agents"
+".claude/settings" = "consumer/_data/.claude/settings"
+"bin/agent-gh" = "consumer/_data/bin/agent-gh"
+"bin/tmp_guard.py" = "consumer/_data/bin/tmp_guard.py"

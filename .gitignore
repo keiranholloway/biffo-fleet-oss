@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+webhook-venv/
+implementer-transcripts/
+.local/
+site/

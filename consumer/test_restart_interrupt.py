@@ -1,0 +1,42 @@
+import signal
+import unittest
+from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
+
+from consumer import implement, poll, self_deploy
+
+
+class RestartDuringPushTests(unittest.TestCase):
+    def test_killed_push_is_reported_as_interrupted(self):
+        killed = CompletedProcess([], -15, "", "")
+        ok = CompletedProcess([], 0, "1", "")
+        with patch.object(implement, "_run", side_effect=[ok, CompletedProcess([], 0, '', ''), CompletedProcess([], 0, '3', ''), CompletedProcess([], 1, '', ''), killed]), \
+             patch.object(implement, "push_env", return_value=({}, None)), \
+             patch.object(implement, "env_for", return_value={}):
+            url, reason = implement.commit_push_and_open_pr(
+                Path("/tmp"), "b", "o/r", 1, "t", "main", "body")
+        self.assertIsNone(url)
+        self.assertTrue(reason.startswith(f"git push {implement.INTERRUPTED_PREFIX}"))
+
+    def test_interruption_requeues_ready_with_comment(self):
+        with patch("consumer.issue_state.current_issue_labels", return_value=["fleet-in-progress"]), \
+             patch.object(implement, "post_comment_on_issue") as comment, \
+             patch("consumer.transition.transition") as tr:
+            out = implement.requeue_interrupted("o/r", 5, "the push")
+        self.assertIn("re-queued as ready", out)
+        self.assertIn("interrupted", comment.call_args[0][2])
+        self.assertEqual(tr.call_args[0][1], "ready")
+
+    def test_sigterm_handler_requests_drain(self):
+        self_deploy._stop.clear()
+        self.addCleanup(self_deploy._stop.clear)
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        poll._install_drain_signal_handlers()
+        signal.raise_signal(signal.SIGTERM)
+        self.assertTrue(self_deploy.restart_requested())
+
+
+if __name__ == "__main__":
+    unittest.main()

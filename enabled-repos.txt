@@ -1,0 +1,8 @@
+# The allow-list of repos biffo-fleet acts on, used when your config names neither `[repos] enabled`
+# nor `[repos] enabled_file`. See consumer/repos.py -- poll.py refuses to dispatch anything for a repo
+# not listed. One owner/repo per line; # starts a comment. As shipped, nothing is enabled.
+#
+# Enabling a repo here is only half the work: it also needs a GitHub webhook pointing at your ingress
+# endpoint -- see webhook/README.md.
+#
+# owner/repo

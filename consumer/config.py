@@ -1,0 +1,259 @@
+"""Operator configuration: every estate-specific value the fleet needs, read from one TOML file.
+
+The file is `$BIFFO_FLEET_CONFIG`, default `~/.config/biffo-fleet/config.toml`. A missing file
+is not an error: every value then takes the neutral default below (no owner, repo, App or
+account is built into the code). A file that exists but is not valid TOML, or holds a value of
+the wrong type, raises ConfigError, so a typo never silently falls back to defaults.
+
+`config.example.toml` at the repo root documents every key. Modules read the values through
+`get()`; the module-level constants other modules expose (FLEET_REPO, KEY_PATH, ...) are just
+those values bound once at import.
+"""
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ENV_VAR = "BIFFO_FLEET_CONFIG"
+DEFAULT_CONFIG_PATH = "~/.config/biffo-fleet/config.toml"
+# The shipped allow-list, used only when the config names neither `repos.enabled` nor `repos.enabled_file`.
+BUNDLED_ENABLED_REPOS = Path(__file__).resolve().parent.parent / "enabled-repos.txt"
+EVENT_SOURCES = ("sqs", "delivery-log")  # [events] source; consumer/event_source.py
+
+
+class ConfigError(ValueError):
+    """The config file is unreadable, not valid TOML, or has a value of the wrong type."""
+
+
+def config_path() -> Path:
+    return Path(os.path.expanduser(os.environ.get(ENV_VAR) or DEFAULT_CONFIG_PATH))
+
+
+def _path(value: str) -> Path:
+    return Path(os.path.expanduser(value))
+
+
+@dataclass(frozen=True)
+class Config:
+    # [app]
+    app_id: str = ""
+    app_slug: str = "biffo-fleet"
+    bot_user_id: int = 0
+    key_path: Path = field(default_factory=lambda: _path("~/.config/biffo-fleet-app.pem"))
+    # [owners]
+    owner_logins: tuple[str, ...] = ()
+    legacy_fleet_logins: tuple[str, ...] = ()
+    # [installations] -- optional static owner -> installation id; otherwise discovered via GET /app/installations
+    installations: dict = field(default_factory=dict)
+    # [repos]
+    fleet_repo: str = ""
+    template_repo: str = ""
+    enabled_repos: tuple[str, ...] | None = None
+    enabled_repos_file: Path | None = None
+    # [events]
+    event_source: str = "sqs"  # one of EVENT_SOURCES
+    # [aws]
+    edge_lambda_name: str = ""
+    edge_log_group: str = ""
+    ingress_url: str = ""  # the public webhook URL; `biffo-fleet doctor` probes it
+    # [agents]
+    agent_timeouts: dict = field(default_factory=dict)
+    heavy_hook_repos: tuple[str, ...] = ()
+    # [credentials.*]
+    cloudwatch_credential_files: dict = field(default_factory=dict)
+    live_test_credential_files: dict = field(default_factory=dict)
+    live_test_ssm_prefixes: dict = field(default_factory=dict)
+    packages_token_files: dict = field(default_factory=dict)
+    # [self_deploy] -- how long a merged fleet release may wait for an idle moment before the restart; 0 = restart
+    # after each merge
+    restart_window_minutes: int = 60
+    # [branches]
+    base_branch: str = "dev"
+    # [extensions] -- names of the optional extensions to enable (consumer/extensions); "biffo" when [repos].template is set, else none
+    extensions: tuple[str, ...] = ()
+    # [delivery.local_clones] -- repo -> the local deploy clone whose HEAD is what runs (checks.delivered)
+    local_deploy_clones: dict = field(default_factory=dict)
+    # [paths]
+    state_dir: Path = field(default_factory=lambda: _path("~/.biffo-fleet-state"))
+    cache_dir: Path = field(default_factory=lambda: _path("~/.cache/biffo-fleet"))
+    work_dir: Path | None = None  # default: <cache_dir>/work
+    browser_dir: Path = field(default_factory=lambda: _path("~/.local/share/biffo-fleet/browser"))
+    heartbeat_path: Path = field(default_factory=lambda: _path("~/.biffo-fleet-heartbeat"))
+
+    @property
+    def bot_login(self) -> str:
+        return f"{self.app_slug}[bot]"
+
+    @property
+    def bot_email(self) -> str:
+        return f"{self.bot_user_id}+{self.bot_login}@users.noreply.github.com"
+
+    @property
+    def owner_login(self) -> str:
+        return self.owner_logins[0] if self.owner_logins else ""
+
+    @property
+    def edge_log_group_name(self) -> str:
+        return self.edge_log_group or f"/aws/lambda/{self.edge_lambda_name}"
+
+    @property
+    def template_repo_name(self) -> str:
+        return self.template_repo.split("/", 1)[-1] if self.template_repo else ""
+
+    @property
+    def work_root(self) -> Path:
+        return self.work_dir or self.cache_dir / "work"
+
+    def enabled_repo_list(self) -> frozenset[str]:
+        """The configured allow-list, read fresh when it is a file. Empty when nothing is configured and
+        the bundled enabled-repos.txt is absent: nothing enabled, never "everything"."""
+        if self.enabled_repos is not None:
+            return frozenset(self.enabled_repos)
+        path = self.enabled_repos_file or BUNDLED_ENABLED_REPOS
+        return parse_repo_file(path)
+
+    def known_owners(self) -> frozenset[str]:
+        """Owners the fleet may hold a token for without a network call: configured installations, the owner
+        logins, and the owners of the enabled repos."""
+        owners = {*self.installations, *self.owner_logins}
+        owners.update(r.split("/", 1)[0] for r in self.enabled_repo_list() if "/" in r)
+        return frozenset(o for o in owners if o)
+
+
+def parse_repo_file(path: Path) -> frozenset[str]:
+    if not path.exists():
+        return frozenset()
+    repos = set()
+    for line in path.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            repos.add(line)
+    return frozenset(repos)
+
+
+def _table(doc: dict, *keys: str) -> dict:
+    cur = doc
+    for k in keys:
+        cur = cur.get(k, {})
+        if not isinstance(cur, dict):
+            raise ConfigError(f"config: [{'.'.join(keys)}] must be a table")
+    return cur
+
+
+def _typed(table: dict, key: str, kind, default, where: str):
+    if key not in table:
+        return default
+    value = table[key]
+    if isinstance(value, bool) or not isinstance(value, kind):
+        name = kind.__name__ if isinstance(kind, type) else " or ".join(k.__name__ for k in kind)
+        raise ConfigError(f"config: {where}{key} must be {name}, got {type(value).__name__}")
+    return value
+
+
+def _str_list(table: dict, key: str, default, where: str):
+    if key not in table:
+        return default
+    value = table[key]
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ConfigError(f"config: {where}{key} must be a list of strings")
+    return tuple(value)
+
+
+def _map(doc: dict, keys: tuple[str, ...], value_kind, convert=lambda v: v) -> dict:
+    out = {}
+    for k, v in _table(doc, *keys).items():
+        if isinstance(v, bool) or not isinstance(v, value_kind):
+            raise ConfigError(f"config: [{'.'.join(keys)}] {k!r} must be {value_kind.__name__}")
+        out[k] = convert(v)
+    return out
+
+
+def from_dict(doc: dict) -> Config:
+    base = Config()
+    app, owners, repos, aws = _table(doc, "app"), _table(doc, "owners"), _table(doc, "repos"), _table(doc, "aws")
+    agents, branches, paths = _table(doc, "agents"), _table(doc, "branches"), _table(doc, "paths")
+    extensions = _table(doc, "extensions")
+    events = _table(doc, "events")
+    deploys = _table(doc, "self_deploy")
+    window = _typed(deploys, "restart_window_minutes", int, base.restart_window_minutes, "[self_deploy] ")
+    if window < 0:
+        raise ConfigError(f"config: [self_deploy] restart_window_minutes must be 0 or more, got {window}")
+    source = _typed(events, "source", str, base.event_source, "[events] ")
+    if source not in EVENT_SOURCES:
+        raise ConfigError(f"config: [events] source must be one of {', '.join(EVENT_SOURCES)}, got {source!r}")
+    enabled = _str_list(repos, "enabled", None, "[repos] ")
+    enabled_file = _typed(repos, "enabled_file", str, None, "[repos] ")
+    key_path = _typed(app, "key_path", str, None, "[app] ")
+    work = _typed(paths, "work_dir", str, None, "[paths] ")
+    timeouts = _map(doc, ("agents", "timeouts"), int)
+    installations = _map(doc, ("installations",), int)
+    state = _typed(paths, "state_dir", str, None, "[paths] ")
+    cache = _typed(paths, "cache_dir", str, None, "[paths] ")
+    browser = _typed(paths, "browser_dir", str, None, "[paths] ")
+    heartbeat = _typed(paths, "heartbeat_path", str, None, "[paths] ")
+    template_repo = _typed(repos, "template", str, base.template_repo, "[repos] ")
+    # The biffo extension is on whenever a template repo is configured; an explicit [extensions] enabled overrides.
+    default_extensions = ("biffo",) if template_repo else base.extensions
+    return Config(
+        app_id=str(_typed(app, "id", (str, int), base.app_id, "[app] ")),
+        app_slug=_typed(app, "slug", str, base.app_slug, "[app] "),
+        bot_user_id=_typed(app, "bot_user_id", int, base.bot_user_id, "[app] "),
+        key_path=_path(key_path) if key_path else base.key_path,
+        owner_logins=_str_list(owners, "logins", base.owner_logins, "[owners] "),
+        legacy_fleet_logins=_str_list(owners, "legacy_fleet_logins", base.legacy_fleet_logins, "[owners] "),
+        installations=installations,
+        fleet_repo=_typed(repos, "fleet", str, base.fleet_repo, "[repos] "),
+        template_repo=template_repo,
+        enabled_repos=enabled,
+        enabled_repos_file=_path(enabled_file) if enabled_file else None,
+        event_source=source,
+        edge_lambda_name=_typed(aws, "edge_lambda_name", str, base.edge_lambda_name, "[aws] "),
+        edge_log_group=_typed(aws, "edge_log_group", str, base.edge_log_group, "[aws] "),
+        ingress_url=_typed(aws, "ingress_url", str, base.ingress_url, "[aws] "),
+        agent_timeouts=timeouts,
+        heavy_hook_repos=_str_list(agents, "heavy_hook_repos", base.heavy_hook_repos, "[agents] "),
+        cloudwatch_credential_files=_map(doc, ("credentials", "cloudwatch_readonly"), str, _path),
+        live_test_credential_files=_map(doc, ("credentials", "live_test"), str, _path),
+        live_test_ssm_prefixes=_map(doc, ("credentials", "live_test_ssm_prefixes"), str),
+        packages_token_files=_map(doc, ("credentials", "packages_token"), str, _path),
+        restart_window_minutes=window,
+        base_branch=_typed(branches, "base", str, base.base_branch, "[branches] "),
+        extensions=_str_list(extensions, "enabled", default_extensions, "[extensions] "),
+        local_deploy_clones=_map(doc, ("delivery", "local_clones"), str, _path),
+        state_dir=_path(state) if state else base.state_dir,
+        cache_dir=_path(cache) if cache else base.cache_dir,
+        work_dir=_path(work) if work else None,
+        browser_dir=_path(browser) if browser else base.browser_dir,
+        heartbeat_path=_path(heartbeat) if heartbeat else base.heartbeat_path,
+    )
+
+
+def load(path: Path | str | None = None) -> Config:
+    """Parse the config file at `path` (default: config_path()). A missing file yields the defaults."""
+    p = Path(path) if path is not None else config_path()
+    if not p.exists():
+        return Config()
+    try:
+        doc = tomllib.loads(p.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise ConfigError(f"config: cannot read {p}: {e}") from e
+    return from_dict(doc)
+
+
+_cached: tuple[tuple, Config] | None = None
+
+
+def get() -> Config:
+    """The process's config, re-read when the file (or $BIFFO_FLEET_CONFIG) changes."""
+    global _cached
+    p = config_path()
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (str(p), None, None)
+    if _cached is None or _cached[0] != key:
+        _cached = (key, load(p))
+    return _cached[1]

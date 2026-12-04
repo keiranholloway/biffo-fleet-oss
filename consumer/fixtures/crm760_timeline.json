@@ -1,0 +1,251 @@
+[
+  {
+    "event": "committed",
+    "sha": "38b4bfc05fa478064e86eb26713c2b37d8a76151",
+    "message": "feat: synthetic change 52e2a4",
+    "author_date": "2024-10-07T06:21:19Z",
+    "committer_date": "2024-10-07T06:21:19Z",
+    "parents": [
+      "49bb41434db06f8bfe57788d622bf136d542b650"
+    ]
+  },
+  {
+    "event": "commented",
+    "id": 6032258282,
+    "created_at": "2024-10-07T06:22:10Z",
+    "updated_at": "2024-10-07T06:22:10Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 2ca137.\n\nProsecutor verdict: **SURVIVES**\n\nVERDICT: SURVIVES"
+  },
+  {
+    "event": "commented",
+    "id": 6032259766,
+    "created_at": "2024-10-07T06:22:18Z",
+    "updated_at": "2024-10-07T10:03:02Z",
+    "actor": "example-fleet-bot[bot]",
+    "performed_via_github_app": "example-fleet-bot",
+    "user": "example-fleet-bot[bot]",
+    "author_association": "NONE",
+    "body": "Synthetic body 12afac.\n\n<!-- fleet-record {\"conditions\": [], \"reason\": \"first in the merge order: was behind base, updated from it -\\u002d a fresh check will follow\"} -->"
+  },
+  {
+    "event": "labeled",
+    "id": 32664285058,
+    "created_at": "2024-10-07T06:22:20Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32664319788,
+    "created_at": "2024-10-07T06:22:59Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32664331621,
+    "created_at": "2024-10-07T06:23:12Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32664738043,
+    "created_at": "2024-10-07T06:30:34Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32664750671,
+    "created_at": "2024-10-07T06:30:47Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32665165700,
+    "created_at": "2024-10-07T06:38:17Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32665178819,
+    "created_at": "2024-10-07T06:38:32Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32665510588,
+    "created_at": "2024-10-07T06:44:20Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32665525195,
+    "created_at": "2024-10-07T06:44:36Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "unlabeled",
+    "id": 32665972509,
+    "created_at": "2024-10-07T06:52:07Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32665989690,
+    "created_at": "2024-10-07T06:52:26Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T06:57:48Z",
+    "updated_at": "2024-10-07T06:57:48Z",
+    "actor": "example-fleet-bot[bot]",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 774,
+      "title": "Synthetic title b36b7f.",
+      "state": "closed",
+      "state_reason": null,
+      "user": "example-fleet-bot[bot]",
+      "labels": [],
+      "body": "Synthetic body 8ece88.",
+      "is_pull_request": true,
+      "merged_at": "2024-10-07T11:02:20Z"
+    }
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T06:57:48Z",
+    "updated_at": "2024-10-07T06:57:48Z",
+    "actor": "example-fleet-bot[bot]",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 775,
+      "title": "Synthetic title ce1a92.",
+      "state": "closed",
+      "state_reason": null,
+      "user": "example-fleet-bot[bot]",
+      "labels": [],
+      "body": "Synthetic body a4cf2a.",
+      "is_pull_request": true,
+      "merged_at": "2024-10-07T11:09:29Z"
+    }
+  },
+  {
+    "event": "unlabeled",
+    "id": 32666374754,
+    "created_at": "2024-10-07T06:59:08Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "labeled",
+    "id": 32666390553,
+    "created_at": "2024-10-07T06:59:22Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "committed",
+    "sha": "07294772aac99a2d51eb3aec0fcd9e09d5c77b4b",
+    "message": "Synthetic message 1e609f.",
+    "author_date": "2024-10-07T07:06:15Z",
+    "committer_date": "2024-10-07T07:06:15Z",
+    "parents": [
+      "38b4bfc05fa478064e86eb26713c2b37d8a76151",
+      "c97bd87b612a9013cd0b1eb5e9c129ffdff0ba33"
+    ]
+  },
+  {
+    "event": "commented",
+    "id": 6035621708,
+    "created_at": "2024-10-07T10:02:57Z",
+    "updated_at": "2024-10-07T10:02:57Z",
+    "actor": "example-owner",
+    "user": "example-owner",
+    "author_association": "MEMBER",
+    "body": "Synthetic body d341ff."
+  },
+  {
+    "event": "unlabeled",
+    "id": 32678952856,
+    "created_at": "2024-10-07T10:03:05Z",
+    "actor": "example-fleet-bot[bot]",
+    "label": "waiting"
+  },
+  {
+    "event": "merged",
+    "id": 32678962839,
+    "created_at": "2024-10-07T10:03:14Z",
+    "actor": "example-fleet-bot[bot]",
+    "commit_id": "7668cab5f415cee0331da9895fa121a2cb910fbc"
+  },
+  {
+    "event": "closed",
+    "id": 32678962964,
+    "created_at": "2024-10-07T10:03:14Z",
+    "actor": "example-fleet-bot[bot]",
+    "state_reason": null
+  },
+  {
+    "event": "head_ref_deleted",
+    "id": 32678965468,
+    "created_at": "2024-10-07T10:03:16Z",
+    "actor": "example-fleet-bot[bot]"
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T12:55:57Z",
+    "updated_at": "2024-10-07T12:55:57Z",
+    "actor": "example-owner",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 518,
+      "title": "Synthetic title 09b135.",
+      "state": "closed",
+      "state_reason": "not_planned",
+      "user": "example-owner",
+      "labels": [],
+      "body": "Synthetic body e01b34.",
+      "is_pull_request": false,
+      "merged_at": null
+    }
+  },
+  {
+    "event": "cross-referenced",
+    "created_at": "2024-10-07T13:40:45Z",
+    "updated_at": "2024-10-07T13:40:45Z",
+    "actor": "example-owner",
+    "source": {
+      "type": "issue",
+      "repository": "example-org/example-repo",
+      "number": 519,
+      "title": "Synthetic title 5e6381.",
+      "state": "open",
+      "state_reason": null,
+      "user": "example-owner",
+      "labels": [
+        "waiting"
+      ],
+      "body": "Synthetic body c5b659.",
+      "is_pull_request": false,
+      "merged_at": null
+    }
+  }
+]

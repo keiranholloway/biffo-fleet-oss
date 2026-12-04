@@ -1,0 +1,98 @@
+{
+  "baseRefName": "dev",
+  "headRefOid": "07294772aac99a2d51eb3aec0fcd9e09d5c77b4b",
+  "labels": [],
+  "state": "MERGED",
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:06:26Z",
+      "conclusion": "SKIPPED",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312764/job/112673985226",
+      "name": "Analyze (${{ matrix.language }})",
+      "startedAt": "2024-10-07T07:06:26Z",
+      "status": "COMPLETED",
+      "workflowName": "CodeQL"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:14:56Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312456/job/112673984586",
+      "name": "JS (lint, types, test, audit)",
+      "startedAt": "2024-10-07T07:10:31Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:08:09Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312481/job/112673983629",
+      "name": "Release Guards",
+      "startedAt": "2024-10-07T07:07:54Z",
+      "status": "COMPLETED",
+      "workflowName": "Release Guards"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:12:55Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312456/job/112673984797",
+      "name": "E2E (Playwright)",
+      "startedAt": "2024-10-07T07:10:20Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:10:48Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312456/job/112673984724",
+      "name": "JS Dependency Audit (non-blocking,",
+      "startedAt": "2024-10-07T07:10:21Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:08:54Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312456/job/112673984676",
+      "name": "Python (lint, types, test, security)",
+      "startedAt": "2024-10-07T07:08:05Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:08:21Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312456/job/112673984642",
+      "name": "Python Dependency Audit (non-blocking,",
+      "startedAt": "2024-10-07T07:08:05Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:10:31Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312456/job/112673984765",
+      "name": "Secret Scan",
+      "startedAt": "2024-10-07T07:10:23Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    },
+    {
+      "__typename": "CheckRun",
+      "completedAt": "2024-10-07T07:08:45Z",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/example-org/example-repo/actions/runs/37585312456/job/112673984381",
+      "name": "Terraform Validate & Security",
+      "startedAt": "2024-10-07T07:08:02Z",
+      "status": "COMPLETED",
+      "workflowName": "CI"
+    }
+  ]
+}

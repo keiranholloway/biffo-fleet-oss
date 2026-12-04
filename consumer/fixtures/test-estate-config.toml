@@ -1,0 +1,67 @@
+# The config the hermetic test harness (consumer/_testing.py) points BIFFO_FLEET_CONFIG at: synthetic values
+# (example-owner, example-org, example-fleet-bot), so the suite exercises the same behaviour without naming
+# any real estate.
+# Paths use ~ so they resolve under the harness's temporary HOME.
+
+[app]
+id = "1000001"
+slug = "biffo-fleet"
+bot_user_id = 1000002
+key_path = "~/.config/biffo-fleet-app.pem"
+
+[owners]
+logins = ["example-owner"]
+legacy_fleet_logins = ["example-fleet-bot", "example-legacy-bot"]
+
+[installations]
+example-owner = 1000003
+example-org = 1000004
+
+[repos]
+# Synthetic allow-list: the suite never reads the real enabled-repos.txt.
+enabled = [
+    "example-owner/biffo-fleet",
+    "example-owner/biffo-template",
+    "example-owner/biffo-platform",
+    "example-owner/biffo-platform-app",
+    "example-owner/fleet-dashboard",
+    "example-org/example-platform",
+    "example-org/example-crm",
+    "example-org/example-ui",
+]
+fleet = "example-owner/biffo-fleet"
+template = "example-owner/biffo-template"
+
+[aws]
+edge_lambda_name = "example-fleet-webhook-forwarder"
+edge_log_group = "/aws/lambda/example-fleet-webhook-forwarder"
+
+[agents]
+heavy_hook_repos = ["example-owner/biffo-template", "example-org/example-platform"]
+
+[agents.timeouts]
+"example-org/example-platform" = 800
+"example-owner/biffo-template" = 800
+
+[credentials.cloudwatch_readonly]
+example-owner = "~/.config/biffo-cloudwatch-readonly-credentials.json"
+example-org = "~/.config/example-cloudwatch-readonly-credentials.json"
+
+[credentials.live_test]
+example-org = "~/.config/example-live-test-credentials.json"
+example-owner = "~/.config/biffo-live-test-credentials.json"
+
+[credentials.packages_token]
+example-org = "~/.config/example-packages-token-readonly"
+
+[branches]
+base = "dev"
+
+[paths]
+state_dir = "~/.biffo-fleet-state"
+cache_dir = "~/.cache/biffo-fleet-v2"
+browser_dir = "~/.local/share/biffo-fleet-v2/browser"
+heartbeat_path = "~/.biffo-fleet-heartbeat"
+
+[extensions]
+enabled = ["biffo"]

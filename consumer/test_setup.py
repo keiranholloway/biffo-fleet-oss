@@ -1,0 +1,456 @@
+"""`biffo-fleet setup` against fakes: a full run, an interruption after each step, a second run, no browser."""
+import contextlib
+import io
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from consumer import (
+    app_spec,
+    cli,
+    config,
+    doctor,
+    init_app,
+    onboard,
+    service_install,
+    setup,
+)
+
+REPO = Path(__file__).resolve().parent.parent
+QUEUE = "https://sqs.eu-west-1.amazonaws.com/000000000000/events"
+HOOK = "https://hook.example/webhook"
+
+
+class World:
+    """GitHub, the operator and the machine, as far as setup can see them."""
+
+    def __init__(self, tmp: Path):
+        self.units = tmp / "units"
+        self.apps = []  # the manifests an App was created from
+        self.installed = False
+        self.installs_after = 2  # the operator installs the App after this many polls
+        self.repos = [("acme/private", True), ("acme/public", False), ("acme/other", True)]
+        self.labels: dict[str, set] = {}
+        self.label_writes = []
+        self.answers = {"your GitHub login": "acme", "Repos to enable": "1 2", "Enable the public": "yes",
+                        "Install the systemd": "y"}
+        self.asked = []
+        self.said = []
+        self.systemd = True
+        self.claude = True
+        self.interrupt = None  # the name of the external step at which Ctrl-C arrives, once
+        self.now = 0.0
+
+    def hit(self, name):
+        if self.interrupt == name:
+            self.interrupt = None
+            raise KeyboardInterrupt
+
+    def ask(self, prompt):
+        self.asked.append(prompt)
+        key = next(k for k in self.answers if prompt.startswith(k))
+        if key == "Install the systemd":
+            self.hit("service-offer")
+        return self.answers[key]
+
+    def flow(self, args, env):
+        def wait(manifest, url, state, port):
+            self.hit("approval")
+            self.apps.append(manifest)
+            return "code1234"
+
+        return init_app.Flow(
+            wait_for_code=wait, bot_user_id=lambda slug: 777,
+            convert=lambda code: {"id": 42, "slug": "acme-fleet", "pem": "PEM", "webhook_secret": "s3cret"})
+
+    def installation_permissions(self):
+        self.hit("install-wait")
+        if not self.installed:
+            self.installs_after -= 1
+            self.installed = self.installs_after < 0
+        return {"acme": dict(app_spec.PERMISSIONS)} if self.installed else {}
+
+    def visible_repos(self):
+        self.hit("list-repos")
+        return list(self.repos)
+
+    def create_label(self, repo, name, color, description):
+        if len(self.label_writes) == 3:
+            self.hit("mid-labels")
+        if repo == "acme/public":
+            self.hit("second-repo-labels")
+        self.labels.setdefault(repo, set()).add(name)
+        self.label_writes.append((repo, name))
+
+    def delivery_log(self):
+        self.hit("doctor")
+
+    def probes(self):
+        return doctor.Probes(
+            which=lambda t: f"/usr/bin/{t}", version=lambda t: f"{t} 1.0", claude_logged_in=lambda: self.claude,
+            installation_permissions=self.installation_permissions, http_status=lambda url: 200,
+            sqs_attributes=lambda q: {}, delivery_log=self.delivery_log,
+            repo_labels=lambda repo: self.labels.get(repo, set()), environ={})
+
+    def env(self):
+        def sleep(seconds):
+            self.now += seconds
+
+        return setup.Env(
+            ask=self.ask, say=self.said.append, headless=lambda: False, flow=self.flow, probes=self.probes,
+            visible_repos=self.visible_repos, existing_labels=lambda r: set(self.labels.get(r, set())),
+            create_label=self.create_label, systemd_available=lambda: self.systemd, unit_dir=lambda: self.units,
+            sleep=sleep, clock=lambda: self.now)
+
+
+class _Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.cfg_path = self.tmp / "cfg" / "config.toml"
+        env = mock.patch.dict(os.environ, {config.ENV_VAR: str(self.cfg_path)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("QUEUE_URL", None)
+        self.world = World(self.tmp)
+
+    def setup_run(self, *argv, world=None):
+        world = world or self.world
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = setup.run(cli.build_parser().parse_args(["setup", *argv]), world.env())
+        return rc, "\n".join(world.said) + out.getvalue(), err.getvalue()
+
+    def snapshot(self):
+        return {str(p.relative_to(self.tmp)): (p.read_text(), p.stat().st_mtime_ns)
+                for p in sorted(self.tmp.rglob("*")) if p.is_file()}
+
+    def assert_complete(self):
+        cfg = config.load(self.cfg_path)
+        self.assertEqual((cfg.app_id, cfg.event_source, cfg.owner_logins), ("42", "delivery-log", ("acme",)))
+        self.assertEqual(cfg.enabled_repo_list(), frozenset({"acme/private", "acme/public"}))
+        wanted = set(onboard.canonical_labels())
+        self.assertEqual(self.world.labels, {"acme/private": wanted, "acme/public": wanted})
+        self.assertEqual(len(self.world.label_writes), 2 * len(wanted))  # none created twice
+        self.assertEqual(len(self.world.apps), 1)
+        self.assertEqual(sorted(p.name for p in self.world.units.iterdir()),
+                         sorted([service_install.UNIT_NAME, service_install.SLICE_NAME]))
+        self.assertEqual(sorted(p.name for p in self.cfg_path.parent.iterdir()),
+                         ["app.pem", "config.toml", "webhook-secret"])
+
+
+class FullRunTest(_Case):
+    def test_full_run_with_the_default_source(self):
+        rc, out, err = self.setup_run()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assert_complete()
+        self.assertEqual(self.world.apps[0]["hook_attributes"], {"url": setup.PLACEHOLDER_WEBHOOK, "active": True})
+        self.assertIn("https://github.com/apps/acme-fleet/installations/new", out)
+        self.assertIn("WARNING: acme/public is PUBLIC", out)
+        self.assertNotIn("WARNING: acme/private", out)
+        self.assertIn("[OK  ] delivery-log", out)
+        self.assertNotIn("sqs:", out)
+        unit = (self.world.units / service_install.UNIT_NAME).read_text()
+        for absent in ("QUEUE_URL", "AWS", "WEBHOOK_SECRET", "{{"):
+            self.assertNotIn(absent, unit)
+        self.assertIn("-m consumer.poll", unit)
+
+    def test_second_run_changes_nothing(self):
+        self.assertEqual(self.setup_run()[0], 0)
+        before, writes = self.snapshot(), list(self.world.label_writes)
+        self.world.asked.clear()
+        rc, out, err = self.setup_run()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.world.label_writes, writes)
+        self.assertEqual(self.world.asked, [])
+        self.assertEqual(len(self.world.apps), 1)
+
+    def test_interrupted_after_each_step_then_resumed(self):
+        # each names the external step Ctrl-C arrives in, so every earlier step has finished
+        for point in ("approval", "install-wait", "list-repos", "mid-labels", "second-repo-labels", "doctor",
+                      "service-offer"):
+            with self.subTest(point):
+                self.setUp()
+                self.world.interrupt = point
+                rc, out, err = self.setup_run()
+                self.assertEqual(rc, 130, out)
+                self.assertIn("resume", err)
+                self.assertIsNone(self.world.interrupt, "the interruption never happened")
+                rc, out, err = self.setup_run()
+                self.assertEqual((rc, err), (0, ""), out)
+                self.assert_complete()
+
+    def test_interrupted_while_writing_the_app_files(self):
+        real = init_app.write_secret_file
+
+        def stop_after_key(path, data, force):
+            real(path, data, force)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(init_app, "write_secret_file", stop_after_key):
+            self.assertEqual(self.setup_run()[0], 130)
+        self.assertFalse(self.cfg_path.exists())
+        rc, out, err = self.setup_run()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual((self.cfg_path.parent / "app.pem.orphaned").read_text(), "PEM")
+        self.assertIn("delete it", out)
+        self.assertEqual(config.load(self.cfg_path).app_id, "42")
+
+    def test_the_leftover_message_links_to_where_the_app_is_listed(self):
+        for argv, url in (((), "https://github.com/settings/apps"),
+                          (("--org", "acme"), "https://github.com/organizations/acme/settings/apps")):
+            with self.subTest(url):
+                self.setUp()
+                self.cfg_path.parent.mkdir(parents=True)
+                (self.cfg_path.parent / "app.pem").write_text("PEM")
+                rc, out, err = self.setup_run(*argv)
+                self.assertEqual((rc, err), (0, ""), out)
+                said = [line for line in self.world.said if "left by an unfinished run" in line]
+                self.assertEqual(len(said), 1, out)
+                self.assertTrue(said[0].endswith(f"delete it at {url}"), said[0])
+
+    def test_a_failed_bot_user_id_lookup_keeps_the_key_and_resumes(self):
+        def fails(slug):
+            raise init_app.InitError("GET /users failed: timeout")
+
+        real = self.world.flow
+
+        def flow(args, env):
+            built = real(args, env)
+            built.bot_user_id = fails
+            return built
+
+        with mock.patch.object(self.world, "flow", flow):
+            rc, _, err = self.setup_run()
+        self.assertEqual(rc, 1)
+        self.assertEqual((self.cfg_path.parent / "app.pem").read_text(), "PEM")
+        self.assertIn("delete that App at https://github.com/settings/apps/acme-fleet", err)
+        self.assertNotIn("the App was not created", err)
+        rc, out, err = self.setup_run()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual((self.cfg_path.parent / "app.pem.orphaned").read_text(), "PEM")
+        self.assertEqual(config.load(self.cfg_path).app_id, "42")
+
+    def test_interrupted_between_the_two_unit_files(self):
+        self.assertEqual(self.setup_run()[0], 0)
+        (self.world.units / service_install.SLICE_NAME).unlink()
+        unit = self.world.units / service_install.UNIT_NAME
+        unit.write_text("# edited\n")
+        rc, out, err = self.setup_run()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual(unit.read_text(), "# edited\n")
+        self.assertTrue((self.world.units / service_install.SLICE_NAME).is_file())
+
+    def test_a_failed_doctor_stops_before_the_service_and_resumes(self):
+        self.world.claude = False
+        rc, _, err = self.setup_run()
+        self.assertEqual(rc, 1)
+        self.assertIn("doctor found problems", err)
+        self.assertFalse(self.world.units.exists())
+        self.world.claude = True
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assert_complete()
+
+    def test_app_never_installed_times_out_and_resumes(self):
+        self.world.installs_after = 10 ** 6
+        rc, _, err = self.setup_run("--wait", "30")
+        self.assertEqual(rc, 1)
+        self.assertIn("not installed", err)
+        self.world.installed = True
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assert_complete()
+
+
+class ReposAndServiceTest(_Case):
+    def test_declined_public_repo_is_not_enabled_or_labelled(self):
+        self.world.answers["Enable the public"] = "n"
+        rc, _, err = self.setup_run()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(config.load(self.cfg_path).enabled_repo_list(), frozenset({"acme/private"}))
+        self.assertNotIn("acme/public", self.world.labels)
+
+    def test_without_input_a_public_repo_needs_allow_public(self):
+        self.world.answers["Enable the public"] = None
+        rc, _, err = self.setup_run("--repo", "acme/public")
+        self.assertEqual(rc, 1)
+        self.assertIn("no repo enabled", err)
+        self.assertEqual(self.world.label_writes, [])
+        rc, _, err = self.setup_run("--repo", "ACME/Public", "--allow-public")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(config.load(self.cfg_path).enabled_repo_list(), frozenset({"acme/public"}))
+
+    def test_repo_flag_adds_to_a_finished_install_and_rejects_unseen_repos(self):
+        self.assertEqual(self.setup_run()[0], 0)
+        rc, _, err = self.setup_run("--repo", "acme/nope")
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot see acme/nope", err)
+        self.assertEqual(self.setup_run("--repo", "acme/other")[0], 0)
+        self.assertIn("acme/other", config.load(self.cfg_path).enabled_repo_list())
+
+    def test_service_is_offered_only_with_systemd(self):
+        self.world.systemd = False
+        rc, out, err = self.setup_run()
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(any(p.startswith("Install the systemd") for p in self.world.asked))
+        self.assertFalse(self.world.units.exists())
+        self.assertIn("biffo-fleet run", out)
+        rc, _, err = self.setup_run("--service")
+        self.assertEqual(rc, 1)
+        self.assertIn("not available", err)
+
+    def test_declined_or_skipped_service(self):
+        self.world.answers["Install the systemd"] = ""
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assertEqual(self.setup_run("--no-service")[0], 0)
+        self.assertFalse(self.world.units.exists())
+
+
+class SqsTest(_Case):
+    def test_sqs_run_and_second_run(self):
+        rc, out, err = self.setup_run("--source", "sqs", "--webhook-url", HOOK, "--queue-url", QUEUE)
+        self.assertEqual((rc, err), (0, ""), out)
+        cfg = config.load(self.cfg_path)
+        self.assertEqual((cfg.event_source, cfg.ingress_url), ("sqs", HOOK))
+        self.assertEqual(self.world.apps[0]["hook_attributes"]["url"], HOOK)
+        self.assertIn(f"Environment=QUEUE_URL={QUEUE}", (self.world.units / service_install.UNIT_NAME).read_text())
+        before = self.snapshot()
+        rc, out, err = self.setup_run()  # the queue URL comes from the installed unit
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_urls_stop_before_an_app_is_created(self):
+        self.world.answers["the ingress webhook URL"] = None
+        rc, _, err = self.setup_run("--source", "sqs")
+        self.assertEqual(rc, 1)
+        self.assertIn("--webhook-url", err)
+        self.assertEqual(self.world.apps, [])
+
+    def test_an_existing_config_keeps_its_source(self):
+        self.assertEqual(self.setup_run()[0], 0)
+        rc, _, err = self.setup_run("--source", "sqs")
+        self.assertEqual(rc, 1)
+        self.assertIn("delivery-log event source", err)
+
+    def test_service_install_still_needs_a_queue_url_for_sqs(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = cli.main(["service", "install", "--dest", str(self.world.units)])
+        self.assertEqual(rc, 2)
+        self.assertIn("--queue-url", err.getvalue())
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class NoBrowserTest(_Case):
+    """The real wait for the manifest code, on a machine where no browser can open."""
+
+    def run_headless(self, read_paste, *argv):
+        env = self.world.env()
+        env.flow = None
+        env.headless = lambda: True
+        env.read_paste = read_paste
+        real = setup._real_flow
+
+        def flow(args, e):
+            f = real(args, e)
+            f.convert = lambda code: (self.codes.append(code) or {"id": 42, "slug": "acme-fleet", "pem": "PEM"})
+            f.bot_user_id = lambda slug: 777
+            return f
+
+        self.codes = []
+        env.flow = flow
+        out, err = io.StringIO(), io.StringIO()
+        opened = mock.Mock()
+        with (contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+              mock.patch.object(init_app.webbrowser, "open", opened)):
+            rc = setup.run(cli.build_parser().parse_args(["setup", "--port", str(_free_port()), *argv]), env)
+        opened.assert_not_called()
+        return rc, "\n".join(self.world.said), err.getvalue()
+
+    def state(self):
+        page = (self.cfg_path.parent / setup.PAGE_FILE).read_text()
+        return page.split("?state=")[1].split('"')[0]
+
+    def test_pasted_redirect_address(self):
+        lines = [None, "http://127.0.0.1:1/callback?code=stale123456&state=old", "nonsense", ""]
+
+        def paste(timeout):
+            if lines:
+                return lines.pop(0)
+            return f"http://127.0.0.1:1/callback?code=abcdef123456&state={self.state()}\n"
+
+        rc, out, err = self.run_headless(paste)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.codes, ["abcdef123456"])
+        self.assertIn("state mismatch", out)
+        self.assertIn("ssh -L", out)
+        self.assertIn("--bind 0.0.0.0", out)
+        self.assertIn('name="manifest"', out)
+        self.assertFalse((self.cfg_path.parent / setup.PAGE_FILE).exists())
+
+    def test_pasted_bare_code_with_the_browser_flag(self):
+        rc, _, err = self.run_headless(lambda timeout: "abcdef123456\n", "--no-browser")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.codes, ["abcdef123456"])
+
+    def test_published_port_without_any_input(self):
+        """No stdin at all (EOF): the redirect through the published or forwarded port completes the step."""
+        threads = []
+
+        def paste(timeout):
+            state = self.state()
+            port = int(next(w for w in "\n".join(self.world.said).split() if w.startswith("127.0.0.1:")
+                            and w.split(":")[1].isdigit()).split(":")[1])
+
+            def browser():
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/callback?code=viaport1234&state={state}",
+                                       timeout=10).read()
+
+            threads.append(threading.Thread(target=browser))
+            threads[-1].start()
+            raise EOFError
+
+        rc, _, err = self.run_headless(paste, "--bind", "0.0.0.0")
+        for t in threads:
+            t.join(10)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.codes, ["viaport1234"])
+
+    def test_parse_pasted(self):
+        self.assertEqual(init_app.parse_pasted(" http://127.0.0.1:8765/callback?code=abcdefgh&state=s ", "s"),
+                         "abcdefgh")
+        for bad in ("yes", "http://127.0.0.1/callback?code=abcdefgh&state=x", "two words here"):
+            with self.assertRaises(init_app.InitError):
+                init_app.parse_pasted(bad, "s")
+
+    def test_headless_detection(self):
+        with (mock.patch.object(setup, "in_container", lambda: False),
+              mock.patch.dict(os.environ, {"SSH_CONNECTION": "x", "DISPLAY": ":0"})):
+            self.assertTrue(setup.headless())
+        with mock.patch.object(setup, "in_container", lambda: True):
+            self.assertTrue(setup.headless())
+
+
+class ImportOrderTest(unittest.TestCase):
+    def test_setup_does_not_bind_the_app_before_the_config_exists(self):
+        """consumer.gh_app reads the App id and key path at import: setup must not import it up front."""
+        code = ("import sys; from consumer import cli, setup; cli.build_parser().parse_args(['setup']); "
+                "sys.exit('consumer.gh_app' in sys.modules)")
+        self.assertEqual(subprocess.run([sys.executable, "-c", code], cwd=REPO, check=False).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

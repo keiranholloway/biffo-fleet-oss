@@ -1,0 +1,25 @@
+[Unit]
+Description=biffo-fleet SQS poller (consumer/poll.py)
+After=network-online.target
+Wants=network-online.target
+# Never give up restarting: no StartLimit burst cap.
+StartLimitIntervalSec=0
+
+[Service]
+OOMPolicy=continue
+Type=simple
+WorkingDirectory=/opt/biffo-fleet/deploy
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=BIFFO_FLEET_CONFIG={{config}}
+Environment=FLEET_MAX_CONCURRENCY=8
+Environment=AWS_DEFAULT_REGION=eu-west-1
+Environment=QUEUE_URL=https://sqs.eu-west-1.amazonaws.com/000000000000/events
+# The secret stays in its own 0600 file; it is read at start rather than copied into this unit.
+ExecStart=/bin/sh -c 'GITHUB_WEBHOOK_SECRET=$(cat /home/op/.config/biffo-fleet/webhook-secret) exec /opt/biffo-fleet/venv/bin/python -m consumer.poll'
+Restart=always
+RestartSec=10
+TimeoutStopSec=1800
+
+[Install]
+WantedBy=default.target

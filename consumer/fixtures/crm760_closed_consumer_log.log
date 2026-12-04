@@ -1,0 +1,1 @@
+poll: delivery 122d4933-4308-1111-e189-561d6c5803e8 -- example-org/example-repo#760 closed, re-checked waiters: ['example-org/example-repo#775: re-dispatched: SURVIVES', 'example-org/example-repo#774: re-dispatched: SURVIVES']

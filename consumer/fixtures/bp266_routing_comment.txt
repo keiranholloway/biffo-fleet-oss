@@ -1,0 +1,3 @@
+Part of this fix touches template-owned paths, which an instance must not edit. Routed upstream as example-owner/biffo-template#2418; the fleet records a wait on it. The remainder needs adoption via `biffo core upgrade` once that merges.
+
+(via biffo-fleet-v2)

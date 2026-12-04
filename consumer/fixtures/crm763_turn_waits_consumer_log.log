@@ -1,0 +1,352 @@
+waiting: example-org/example-repo#763 waits on example-org/example-repo#748
+issue_state: example-org/example-repo#748 -> waiting (removed: [], ok: True)
+poll: delivery a83574ab-5b60-1111-0881-f3afbc42f51f -- decision: SURVIVES: merge failed (a required status check is not yet satisfied -- may resolve once checks complete): waiting on its check suite, not merged
+waiting: example-org/example-repo#748 wait met, re-dispatched (delivery a83574ab-5b60-1111-0881-f3afbc42f51f): SURVIVES
+poll: delivery a83574ab-5b60-1111-0881-f3afbc42f51f -- check_suite at 0b50bf9399fcabc7c840022e1472ca3c8061868c: re-checked waiting PRs: ['example-org/example-repo#748: re-dispatched: SURVIVES']
+issue_state: example-org/example-repo#763 -> waiting (removed: [], ok: True)
+poll: delivery 256bddf9-474c-1111-ecdd-e15322ff61bc -- decision: SURVIVES: behind base: waiting for #748's merge, not merged
+poll: delivery a596bd00-ae63-1111-fc81-18a66e62c1df -- deploy watch: workflow 'Release Guards' is not a deploy workflow: skipped
+poll: delivery 8d11d881-ec21-1111-2433-8cb293ee3941 -- check_suite at a40ec1fd774b405f5dc79591c7aa0c50edef7409: re-checked waiting PRs: none
+poll: delivery 704463a0-66cc-1111-5448-aee1a0d6e219 -- example-org/example-repo#747 closed, re-checked waiters: ['example-org/example-repo#751: re-dispatched: SURVIVES']
+poll: delivery 704463a0-66cc-1111-5448-aee1a0d6e219 -- merged-pr check: no completed failed checks
+poll: delivery 6fd3a4b9-0a27-1111-c44f-3d847d800b0c -- deploy watch: workflow 'Release Guards' is not a deploy workflow: skipped
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+transition: example-org/example-repo#748 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 313fbe48-c1a6-1111-81bf-642ac8e10d62 -- deploy watch: no open deploy-failure issue for this workflow and branch: nothing to do
+poll: delivery 7e3789de-4576-1111-6ec6-b3fe8763630c -- check_suite at 49bb41434db06f8bfe57788d622bf136d542b650: re-checked waiting PRs: none
+poll: delivery b7557597-2870-1111-8de5-f8144d8773e5 -- example-org/example-repo#748 at 0b50bf9399fcabc7c840022e1472ca3c8061868c: diff unchanged since ec4153d2, reusing verdict SURVIVES
+waiting: example-org/example-repo#748 waits on event(check_suite, 0b50bf9399fcabc7c840022e1472ca3c8061868c)
+issue_state: example-org/example-repo#748 -> waiting (removed: [], ok: True)
+poll: delivery b7557597-2870-1111-8de5-f8144d8773e5 -- decision: SURVIVES: merge failed (a required status check is not yet satisfied -- may resolve once checks complete): waiting on its check suite, not merged
+waiting: example-org/example-repo#748 wait met, re-dispatched (delivery b7557597-2870-1111-8de5-f8144d8773e5): SURVIVES
+poll: delivery b7557597-2870-1111-8de5-f8144d8773e5 -- check_suite at 0b50bf9399fcabc7c840022e1472ca3c8061868c: re-checked waiting PRs: ['example-org/example-repo#748: re-dispatched: SURVIVES']
+waiting: example-org/example-repo#738 waits on check(workflow_succeeded, example-org/example-repo, Deploy, 20b05941e918ee9acccc2cc4775be492eba51318)
+issue_state: example-org/example-repo#738 -> waiting (removed: ['awaiting-read-verification'], ok: True)
+poll: delivery 704463a0-66cc-1111-5448-aee1a0d6e219 -- closure check: issue #738: UNVERIFIED: pending (1 item(s)), waiting on workflow_succeeded(example-org/example-repo, Deploy, 20b05941e918ee9acccc2cc4775be492eba51318)
+poll: delivery fd8be202-5b55-1111-bb2b-e555c0228950 -- deploy watch: workflow 'Release Guards' is not a deploy workflow: skipped
+transition: example-org/example-repo#762 state cleared (removed: ['waiting'], ok: True)
+poll: delivery a2eedc93-d2e0-1111-9c24-a1988a7e7ae7 -- example-org/example-repo#762 at 53a5c300ed8c4b6d0a86203aebf22a588d3b95dd: diff unchanged since e1c502db, reusing verdict SURVIVES
+waiting: example-org/example-repo#762 waits on example-org/example-repo#748
+issue_state: example-org/example-repo#762 -> waiting (removed: [], ok: True)
+poll: delivery a2eedc93-d2e0-1111-9c24-a1988a7e7ae7 -- decision: SURVIVES: behind base: waiting for #748's merge, not merged
+waiting: example-org/example-repo#762 wait met, re-dispatched (delivery a2eedc93-d2e0-1111-9c24-a1988a7e7ae7): SURVIVES
+poll: delivery a2eedc93-d2e0-1111-9c24-a1988a7e7ae7 -- check_suite at 53a5c300ed8c4b6d0a86203aebf22a588d3b95dd: re-checked waiting PRs: ['example-org/example-repo#762: re-dispatched: SURVIVES']
+poll: delivery a6132cdf-e15e-1111-f295-2f4bc10f37e7 -- owner comment on held PR #1518, re-prosecuting
+poll: delivery a6132cdf-e15e-1111-f295-2f4bc10f37e7 -- prosecuting example-org/example-repo#1518 at bc8afaa51fc092c503f3dac53b4b2e72ae3dc9d1
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery c48c4bca-5b70-1111-3be3-e148f0896074 -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+transition: example-org/example-repo#758 state cleared (removed: ['waiting'], ok: True)
+poll: delivery cdd6f96c-f901-1111-81dd-c0b0d1bc330d -- example-org/example-repo#758 at 4cb706791cdae2318391eec3d48da6b72759d72e: diff unchanged since f7bcdf69, reusing verdict SURVIVES
+waiting: example-org/example-repo#758 waits on example-org/example-repo#748
+issue_state: example-org/example-repo#758 -> waiting (removed: [], ok: True)
+poll: delivery cdd6f96c-f901-1111-81dd-c0b0d1bc330d -- decision: SURVIVES: behind base: waiting for #748's merge, not merged
+waiting: example-org/example-repo#758 wait met, re-dispatched (delivery cdd6f96c-f901-1111-81dd-c0b0d1bc330d): SURVIVES
+poll: delivery cdd6f96c-f901-1111-81dd-c0b0d1bc330d -- check_suite at 4cb706791cdae2318391eec3d48da6b72759d72e: re-checked waiting PRs: ['example-org/example-repo#758: re-dispatched: SURVIVES']
+poll: delivery e468bc4c-27ce-1111-6baf-da84922ceb25 -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+transition: example-org/example-repo#761 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 866b7d91-90d5-1111-de3a-007d7c10fd8e -- example-org/example-repo#761 at ef4267adb03acaa2ebd19e94877bb679d7550574: diff unchanged since 146bd0ec, reusing verdict SURVIVES
+poll: delivery 4925108a-8860-1111-422f-2b4040d336e6 -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+transition: example-org/example-repo#759 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 866b7d91-90d5-1111-de3a-007d7c10fd8e -- decision: SURVIVES: merge failed (required check(s) already completed and failed: Python (lint, types, test, security) -- will not resolve on its own, needs a fix): fix under the PR's lease, not merged
+poll: delivery 0b965bbe-9ce4-1111-ba69-4e71832a8262 -- example-org/example-repo#759 at 6441cc20feb0f20b003025e1d332a05d793ccf40: diff unchanged since 26fb7983, reusing verdict SURVIVES
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+waiting: example-org/example-repo#759 waits on example-org/example-repo#748
+issue_state: example-org/example-repo#759 -> waiting (removed: [], ok: True)
+poll: delivery 0b965bbe-9ce4-1111-ba69-4e71832a8262 -- decision: SURVIVES: behind base: waiting for #748's merge, not merged
+waiting: example-org/example-repo#759 wait met, re-dispatched (delivery 0b965bbe-9ce4-1111-ba69-4e71832a8262): SURVIVES
+poll: delivery 0b965bbe-9ce4-1111-ba69-4e71832a8262 -- check_suite at 6441cc20feb0f20b003025e1d332a05d793ccf40: re-checked waiting PRs: ['example-org/example-repo#759: re-dispatched: SURVIVES']
+poll: delivery 866b7d91-90d5-1111-de3a-007d7c10fd8e -- auto-fix: FIXED: pushed, awaiting re-check
+waiting: example-org/example-repo#761 wait met, re-dispatched (delivery 866b7d91-90d5-1111-de3a-007d7c10fd8e): SURVIVES
+poll: delivery 866b7d91-90d5-1111-de3a-007d7c10fd8e -- check_suite at ef4267adb03acaa2ebd19e94877bb679d7550574: re-checked waiting PRs: ['example-org/example-repo#761: re-dispatched: SURVIVES']
+poll: delivery 15800dd5-c89c-1111-3c75-576bfa2dbac4 -- prosecuting example-org/example-repo#761 at 3790b4b6fd1c6eb061b2833612cdea6f57db00be
+poll: delivery a9497cdb-f680-1111-9fe0-4491086ab2ca -- check_suite at 3790b4b6fd1c6eb061b2833612cdea6f57db00be: re-checked waiting PRs: none
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery 458c604e-ca12-1111-be0d-23fa5332e6c9 -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+poll: delivery 15800dd5-c89c-1111-3c75-576bfa2dbac4 -- verdict: SURVIVES
+transition: example-org/example-repo#760 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 32f5194d-f73d-1111-3885-1354c1777136 -- example-org/example-repo#760 at 38b4bfc05fa478064e86eb26713c2b37d8a76151: diff unchanged since f73dba46, reusing verdict SURVIVES
+waiting: example-org/example-repo#761 waits on example-org/example-repo#748
+waiting: example-org/example-repo#760 waits on example-org/example-repo#748
+issue_state: example-org/example-repo#761 -> waiting (removed: [], ok: True)
+poll: delivery 15800dd5-c89c-1111-3c75-576bfa2dbac4 -- decision: SURVIVES: behind base: waiting for #748's merge, not merged
+poll: delivery 76b298bc-edbd-1111-c99d-939af8b1024c -- deploy watch: workflow 'Release Guards' is not a deploy workflow: skipped
+poll: delivery 301205ed-bff5-1111-75f3-4bc618587c16 -- check_suite at 3790b4b6fd1c6eb061b2833612cdea6f57db00be: re-checked waiting PRs: none
+issue_state: example-org/example-repo#760 -> waiting (removed: [], ok: True)
+poll: delivery 32f5194d-f73d-1111-3885-1354c1777136 -- decision: SURVIVES: behind base: waiting for #748's merge, not merged
+waiting: example-org/example-repo#760 wait met, re-dispatched (delivery 32f5194d-f73d-1111-3885-1354c1777136): SURVIVES
+poll: delivery 32f5194d-f73d-1111-3885-1354c1777136 -- check_suite at 38b4bfc05fa478064e86eb26713c2b37d8a76151: re-checked waiting PRs: ['example-org/example-repo#760: re-dispatched: SURVIVES']
+poll: delivery 45d74d00-d150-1111-e1e7-7b82a616e7bd -- issue #1549 opened, checking whether it's already done
+poll: delivery 00cf24e4-2020-1111-931d-dafcf938ff11 -- issue #1550 opened, checking whether it's already done
+poll: delivery d19c6ca8-20ed-1111-bbc3-869f39e36690 -- issue #1551 opened, checking whether it's already done
+poll: delivery 106b5db6-587b-1111-d000-3c95f76294a4 -- issue #1552 opened, checking whether it's already done
+poll: delivery a8069520-f423-1111-1736-43d17d0ffc18 -- issue #1553 opened, checking whether it's already done
+poll: delivery da487523-59cf-1111-99d3-25c6a0e5a971 -- issue #764 opened, checking whether it's already done
+poll: delivery 1b3e6b7a-4ac2-1111-5a65-e8f11c533dd8 -- issue #1554 opened, checking whether it's already done
+poll: delivery 2b40c896-72b7-1111-4e3c-4f841f1fa5fe -- issue #1555 opened, checking whether it's already done
+poll: delivery e032c4d3-7ea3-1111-49db-a9a582be45c8 -- issue #765 opened, checking whether it's already done
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery a3ea8a3f-9c8d-1111-c790-d6b858fde44e -- issue #766 opened, checking whether it's already done
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+tmp-reap: removed 2 entries (2187.4 MB)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+tmp-reap: removed 0 entries (0.0 MB)
+tmp-headroom: deferring dispatch, /tmp space 44%, inodes 87% (threshold 85%)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+tmp-reap: removed 0 entries (0.0 MB)
+tmp-headroom: deferring dispatch, /tmp space 44%, inodes 89% (threshold 85%)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+tmp-reap: removed 0 entries (0.0 MB)
+tmp-headroom: deferring dispatch, /tmp space 44%, inodes 93% (threshold 85%)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+tmp-reap: removed 0 entries (0.0 MB)
+tmp-headroom: deferring dispatch, /tmp space 44%, inodes 93% (threshold 85%)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+tmp-reap: removed 0 entries (0.0 MB)
+tmp-headroom: deferring dispatch, /tmp space 44%, inodes 93% (threshold 85%)
+issue_state: example-org/example-repo#498 -> ready (removed: [], ok: True)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+tmp-reap: removed 0 entries (0.0 MB)
+tmp-headroom: deferring dispatch, /tmp space 44%, inodes 93% (threshold 85%)
+poll: delivery a8c974bd-a7d8-1111-a3a4-4edbead6a824 -- issue #498 opened -- SKIPPED: fleet CAPABILITY issue is already specified; routed to the gap flow, not triage
+poll: unhandled error processing message bbab9127-e15e-1111-1528-4d701b943e53: tmp headroom
+poll: delivery 7bbe07f8-4de8-1111-b0bb-207af03b0827 -- label applied by the fleet bot/non-human, ignoring
+poll: delivery b11990dd-cd31-1111-8d14-3144394098e6 -- issue #499 opened -- SKIPPED: fleet CAPABILITY issue is already specified; routed to the gap flow, not triage
+issue_state: example-org/example-repo#499 -> ready (removed: [], ok: True)
+poll: delivery 45d74d00-d150-1111-e1e7-7b82a616e7bd -- secretly-done check: NOT_CLOSE: left untouched
+poll: delivery 45d74d00-d150-1111-e1e7-7b82a616e7bd -- issue #1549 opened, dispatching triage
+poll: delivery 27971f49-b73a-1111-fb91-b10475dd657b -- issue #500 opened -- SKIPPED: fleet CAPABILITY issue is already specified; routed to the gap flow, not triage
+poll: unhandled error processing message e217ac3b-b950-1111-469c-4ba9831522f4: tmp headroom
+poll: delivery 94407e91-e6ba-1111-e479-49d4ba3e7f90 -- label applied by the fleet bot/non-human, ignoring
+issue_state: example-org/example-repo#500 -> ready (removed: [], ok: True)
+poll: unhandled error processing message 689aa0cc-5047-1111-705e-2d0dd8b4f919: tmp headroom
+poll: delivery 31f6c669-725e-1111-a37d-02d9a4438f20 -- label applied by the fleet bot/non-human, ignoring
+poll: delivery 4a1a3bac-1c57-1111-1976-a64c4004a6d3 -- issue #501 opened -- SKIPPED: fleet CAPABILITY issue is already specified; routed to the gap flow, not triage
+issue_state: example-org/example-repo#501 -> ready (removed: [], ok: True)
+poll: unhandled error processing message 333a0b31-0159-1111-c5a9-cfdfa192350c: tmp headroom
+poll: delivery 00cf24e4-2020-1111-931d-dafcf938ff11 -- secretly-done check: NOT_CLOSE: left untouched
+poll: delivery 00cf24e4-2020-1111-931d-dafcf938ff11 -- issue #1550 opened, dispatching triage
+poll: delivery d19c6ca8-20ed-1111-bbc3-869f39e36690 -- secretly-done check: NOT_CLOSE: left untouched
+poll: delivery d19c6ca8-20ed-1111-bbc3-869f39e36690 -- issue #1551 opened, dispatching triage
+poll: unhandled error processing message 25518004-b49d-1111-0a1a-ee824cbf7d83: tmp headroom
+poll: delivery 389a79c7-099c-1111-262d-df808889623b -- label applied by the fleet bot/non-human, ignoring
+issue_state: example-org/example-repo#498 -> fleet-v2-in-progress (removed: ['ready'], ok: True)
+poll: unhandled error processing message bd0cebbe-cf66-1111-bc61-25c6f40fe3cd: tmp headroom
+poll: transition example-org/example-repo#498 -- claimed issue #498, dispatching implementer
+poll: delivery 106b5db6-587b-1111-d000-3c95f76294a4 -- secretly-done check: NOT_CLOSE: left untouched
+poll: delivery 106b5db6-587b-1111-d000-3c95f76294a4 -- issue #1552 opened, dispatching triage
+issue_state: example-org/example-repo#499 -> fleet-v2-in-progress (removed: ['ready'], ok: True)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: transition example-org/example-repo#499 -- claimed issue #499, dispatching implementer
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery c7654516-9833-1111-24a6-0c8943499c14 -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+issue_state: example-org/example-repo#500 -> fleet-v2-in-progress (removed: ['ready'], ok: True)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery 33b4f28e-db9d-1111-ebd7-771c32b1469b -- check_suite at 20b05941e918ee9acccc2cc4775be492eba51318: re-checked waiting PRs: none
+poll: transition example-org/example-repo#500 -- claimed issue #500, dispatching implementer
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+issue_state: example-org/example-repo#501 -> fleet-v2-in-progress (removed: ['ready'], ok: True)
+poll: transition example-org/example-repo#501 -- claimed issue #501, dispatching implementer
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery 468ad983-a386-1111-4678-0195afe79a34 -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+poll: delivery 446b99bf-aade-1111-c74c-2e2a8e4d1365 -- check_suite at 20b05941e918ee9acccc2cc4775be492eba51318: re-checked waiting PRs: none
+poll: delivery 9ae6bf85-ab86-1111-4d08-96bf9d73812f -- check_suite at 53a5c300ed8c4b6d0a86203aebf22a588d3b95dd: re-checked waiting PRs: none
+poll: delivery e0467ef3-91d0-1111-98ae-f251d219cbcd -- deploy watch: no open deploy-failure issue for this workflow and branch: nothing to do
+poll: delivery a304a25c-ea9f-1111-716e-4bd1d1875dde -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery 5270b294-fd28-1111-7786-d4938b5a34fe -- check_suite at a40ec1fd774b405f5dc79591c7aa0c50edef7409: re-checked waiting PRs: none
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+issue_state: example-org/example-repo#1551 -> ready (removed: [], ok: True)
+issue_state: example-org/example-repo#1549 -> ready (removed: [], ok: True)
+poll: delivery 7a6fb9b3-88dd-1111-9da6-e7e47d034430 -- label applied by the fleet bot/non-human, ignoring
+poll: delivery bbbf35d5-8600-1111-8cec-8481082b7618 -- label applied by the fleet bot/non-human, ignoring
+poll: delivery d19c6ca8-20ed-1111-bbc3-869f39e36690 -- triage: READY: labelled ready
+poll: delivery 45d74d00-d150-1111-e1e7-7b82a616e7bd -- triage: READY: labelled ready
+epic_state: example-org/example-repo#1550 -> epic (caller: check_ready_for_triage, ok: True)
+issue_state: example-org/example-repo#1552 -> ready (removed: [], ok: True)
+claim_ready_issue: example-org/example-repo#1551 not claimed, repo at in-progress cap (3) or count unreadable
+poll: transition example-org/example-repo#1551 -- issue #1551 not claimed (no longer ready, repo at cap, or claim failed)
+poll: transition -- claim_next_ready example-org/example-repo#1551: not claimed (repo at its in-progress cap or no longer ready), left for the next hand-off
+poll: delivery bf1c1e35-cc60-1111-d9b2-f6668b1ec347 -- label applied by the fleet bot/non-human, ignoring
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+claim_ready_issue: example-org/example-repo#1549 not claimed, repo at in-progress cap (3) or count unreadable
+poll: transition example-org/example-repo#1549 -- issue #1549 not claimed (no longer ready, repo at cap, or claim failed)
+poll: transition -- claim_next_ready example-org/example-repo#1549: not claimed (repo at its in-progress cap or no longer ready), left for the next hand-off
+poll: delivery 106b5db6-587b-1111-d000-3c95f76294a4 -- triage: READY: labelled ready
+claim_ready_issue: example-org/example-repo#1552 not claimed, repo at in-progress cap (3) or count unreadable
+poll: transition example-org/example-repo#1552 -- issue #1552 not claimed (no longer ready, repo at cap, or claim failed)
+poll: transition -- claim_next_ready example-org/example-repo#1552: not claimed (repo at its in-progress cap or no longer ready), left for the next hand-off
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+issue_state: example-org/example-repo#498 closed, cleared ['fleet-v2-in-progress']
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+issue_state: example-org/example-repo#499 closed, cleared ['fleet-v2-in-progress']
+poll: delivery eb9ccc9d-6311-1111-ec72-ba667b4a4d33 -- deploy watch: workflow 'RLS Tests' is not a deploy workflow: skipped
+issue_state: example-org/example-repo#501 closed, cleared ['fleet-v2-in-progress']
+issue_state: example-org/example-repo#500 closed, cleared ['fleet-v2-in-progress']
+poll: delivery 42393b75-f3e2-1111-d814-d30877dbc6bd -- check_suite at e46c1e98f8357294e3c20a5a92c26048bb092d08: re-checked waiting PRs: none
+transition: example-org/example-repo#1544 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 8cf0a054-d155-1111-e3a1-7c677ccf53ab -- example-org/example-repo#1544 at 9299e85329f17e7e5d52ed8f0b94334310fe6e08: diff unchanged since 7295d806, reusing verdict SURVIVES
+waiting: example-org/example-repo#1544 waits on event(check_suite, 9299e85329f17e7e5d52ed8f0b94334310fe6e08)
+issue_state: example-org/example-repo#1544 -> waiting (removed: [], ok: True)
+poll: delivery 5ee3bb8b-37e4-1111-f597-2de2a224a82f -- example-org/example-repo#498 closed, re-checked waiters: none
+poll: delivery 8cf0a054-d155-1111-e3a1-7c677ccf53ab -- decision: SURVIVES: merge failed (a required status check is not yet satisfied -- may resolve once checks complete): waiting on its check suite, not merged
+waiting: example-org/example-repo#1544 wait met, re-dispatched (delivery 8cf0a054-d155-1111-e3a1-7c677ccf53ab): SURVIVES
+poll: delivery 8cf0a054-d155-1111-e3a1-7c677ccf53ab -- check_suite at 9299e85329f17e7e5d52ed8f0b94334310fe6e08: re-checked waiting PRs: ['example-org/example-repo#1544: re-dispatched: SURVIVES']
+poll: transition example-org/example-repo#498 -- implement: ALREADY_DONE: closure check dispatched: CLOSE: closed, labelled closed-by-fleet
+poll: handoff -- claim_next_ready example-org/example-repo: no ready issues
+poll: delivery 1daa8540-ccb4-1111-928e-a3d34e75826f -- example-org/example-repo#499 closed, re-checked waiters: none
+issue_state: example-org/example-repo#1550 -> needs-human (removed: [], ok: True)
+poll: delivery 00cf24e4-2020-1111-931d-dafcf938ff11 -- triage: EPIC: marked as epic, planner: PLAN: posted, labelled needs-human
+poll: delivery 2217d90c-4a73-1111-59ae-da1d4dfbcb0c -- example-org/example-repo#501 closed, re-checked waiters: none
+poll: delivery 6eaff5ea-b90c-1111-5234-29b8c86a73c6 -- example-org/example-repo#500 closed, re-checked waiters: none
+poll: transition example-org/example-repo#499 -- implement: ALREADY_DONE: closure check dispatched: CLOSE: closed, labelled closed-by-fleet
+poll: handoff -- claim_next_ready example-org/example-repo: no ready issues
+poll: transition example-org/example-repo#501 -- implement: ALREADY_DONE: closure check dispatched: CLOSE: closed, labelled closed-by-fleet
+poll: transition example-org/example-repo#500 -- implement: ALREADY_DONE: closure check dispatched: CLOSE: closed, labelled closed-by-fleet
+poll: handoff -- claim_next_ready example-org/example-repo: no ready issues
+poll: handoff -- claim_next_ready example-org/example-repo: no ready issues
+poll: delivery 39440ee7-a26e-1111-6528-c95af65749fe -- deploy watch: workflow 'Re-run on stuck queue' is not a deploy workflow: skipped
+poll: delivery 3b51f649-c255-1111-75a1-9685b72a3063 -- check_suite at e46c1e98f8357294e3c20a5a92c26048bb092d08: re-checked waiting PRs: none
+poll: delivery 3c71679e-cc97-1111-9628-78859c64fa64 -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+transition: example-org/example-repo#1544 state cleared (removed: ['waiting'], ok: True)
+poll: delivery d59482fc-96ab-1111-4461-f4d11c87ee85 -- example-org/example-repo#1544 at 9299e85329f17e7e5d52ed8f0b94334310fe6e08: diff unchanged since 7295d806, reusing verdict SURVIVES
+poll: delivery 79a18a33-ff51-1111-48a9-5edb2c3a73ad -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+poll: delivery d59482fc-96ab-1111-4461-f4d11c87ee85 -- decision: SURVIVES: merge failed (required check(s) already completed and failed: Python (lint, types, test, security) -- will not resolve on its own, needs a fix): fix under the PR's lease, not merged
+transition: example-org/example-repo#748 state cleared (removed: ['waiting'], ok: True)
+poll: delivery e35253d0-6d92-1111-c427-dde3265e98ea -- example-org/example-repo#748 at 0b50bf9399fcabc7c840022e1472ca3c8061868c: diff unchanged since ec4153d2, reusing verdict SURVIVES
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery e35253d0-6d92-1111-c427-dde3265e98ea -- decision: SURVIVES: merged
+waiting: example-org/example-repo#748 wait met, re-dispatched (delivery e35253d0-6d92-1111-c427-dde3265e98ea): SURVIVES
+poll: delivery e35253d0-6d92-1111-c427-dde3265e98ea -- check_suite at 0b50bf9399fcabc7c840022e1472ca3c8061868c: re-checked waiting PRs: ['example-org/example-repo#748: re-dispatched: SURVIVES']
+poll: delivery c60744fe-89da-1111-0fd7-4749f26b8699 -- check_suite at 0d67fc0298f43da6ca4e4234d8c71d03e3052ef4: re-checked waiting PRs: none
+poll: delivery f34317fb-044c-1111-a37d-35d3f10c2e05 -- example-org/example-repo#749 is already being processed, recording a re-check for when it finishes
+waiting: example-org/example-repo#749 waits on event(check_suite, 9080cb653efee1adce228aaa58a9affb959cd42e)
+issue_state: example-org/example-repo#749 -> waiting (removed: [], ok: True)
+merge_order: delivery 6f46adc8-c11b-1111-8cb8-f02255d34445 -- example-org/example-repo#749 updated from base, the others wait for it
+poll: delivery 6f46adc8-c11b-1111-8cb8-f02255d34445 -- push to dev: re-checked 8 open PRs of example-org/example-repo; merge order: #749: updated from base
+transition: example-org/example-repo#763 state cleared (removed: ['waiting'], ok: True)
+poll: wait re-check -- example-org/example-repo#763 at a40ec1fd774b405f5dc79591c7aa0c50edef7409: diff unchanged since d06450c6, reusing verdict SURVIVES
+transition: example-org/example-repo#749 state cleared (removed: ['waiting'], ok: True)
+poll: wait re-check -- decision: SURVIVES: merge failed (required check(s) already completed and failed: JS (lint, types, test, audit) -- will not resolve on its own, needs a fix): fix under the PR's lease, not merged
+poll: delivery a79eec53-8270-1111-5f83-c4103f37be0f -- example-org/example-repo#749 at 9080cb653efee1adce228aaa58a9affb959cd42e: diff unchanged since 5718316f, reusing verdict SURVIVES
+waiting: example-org/example-repo#749 waits on event(check_suite, 9080cb653efee1adce228aaa58a9affb959cd42e)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+issue_state: example-org/example-repo#749 -> waiting (removed: [], ok: True)
+poll: delivery a79eec53-8270-1111-5f83-c4103f37be0f -- decision: SURVIVES: merge failed (a required status check is not yet satisfied -- may resolve once checks complete): waiting on its check suite, not merged
+waiting: example-org/example-repo#749 wait met, re-dispatched (delivery a79eec53-8270-1111-5f83-c4103f37be0f): SURVIVES
+poll: delivery a79eec53-8270-1111-5f83-c4103f37be0f -- check_suite at 9080cb653efee1adce228aaa58a9affb959cd42e: re-checked waiting PRs: ['example-org/example-repo#749: re-dispatched: SURVIVES']
+waiting: example-org/example-repo#1548 waits on example-org/example-repo#448
+issue_state: example-org/example-repo#1548 -> waiting (removed: ['fleet-v2-in-progress'], ok: True)
+poll: transition example-org/example-repo#1548 -- implement: implementer reported DONE_PENDING_POST_MERGE but committing/pushing/opening the PR failed: git push timed out after 900s (pre-push hook or network hung; process group killed): waiting on a fleet gap after 1 attempts, no PR opened
+poll: delivery 596a24f9-d4ce-1111-68a5-3cabea2228c6 -- deploy watch: workflow 'CI' is not a deploy workflow: skipped
+poll: delivery 39692ad2-4487-1111-fe8a-cee817d2d84f -- check_suite at 3790b4b6fd1c6eb061b2833612cdea6f57db00be: re-checked waiting PRs: none
+issue_state: example-org/example-repo#1549 -> fleet-v2-in-progress (removed: ['ready'], ok: True)
+poll: handoff example-org/example-repo#1549 -- claimed issue #1549, dispatching implementer
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+gh_token_for: refusing write to unknown: no GitHub App installation configured for owner 'unknown'
+issue_state: example-org/example-repo#1545 -> awaiting-read-verification (removed: ['fleet-v2-in-progress'], ok: True)
+poll: delivery f477c878-1428-1111-7414-c6cdd4a56929 -- prosecuting example-org/example-repo#1556 at 254a941daccaebfe839dc430a5f169267ae99d7f
+issue_state: example-org/example-repo#738 -> awaiting-read-verification (removed: ['waiting'], ok: True)
+poll: delivery f2a6ea67-58ec-1111-f10c-b3f522f9dca5 -- check_suite at 254a941daccaebfe839dc430a5f169267ae99d7f: re-checked waiting PRs: none
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: transition example-org/example-repo#1545 -- implement: DONE_PENDING_POST_MERGE: opened https://github.com/example-org/example-repo/pull/1556
+poll: delivery f477c878-1428-1111-7414-c6cdd4a56929 -- verdict: SURVIVES
+issue_state: example-org/example-repo#1551 -> fleet-v2-in-progress (removed: ['ready'], ok: True)
+poll: handoff example-org/example-repo#1551 -- claimed issue #1551, dispatching implementer
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+waiting: example-org/example-repo#1556 waits on event(check_suite, 254a941daccaebfe839dc430a5f169267ae99d7f)
+poll: wait re-check -- auto-fix: FIXED: pushed, awaiting re-check
+waiting: example-org/example-repo#763 wait met, re-dispatched (wait re-check): SURVIVES
+poll: delivery aa9981ff-09d4-1111-ff86-bad7405f78e6 -- deploy watch: workflow 'Release Guards' is not a deploy workflow: skipped
+poll: delivery 84882c09-1154-1111-6aa1-07bfdefc48aa -- prosecuting example-org/example-repo#763 at 28fc83d742d170b8656d57371f00d91fa6f847ff
+issue_state: example-org/example-repo#1556 -> waiting (removed: [], ok: True)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery f477c878-1428-1111-7414-c6cdd4a56929 -- decision: SURVIVES: merge failed (a required status check is not yet satisfied -- may resolve once checks complete): waiting on its check suite, not merged
+poll: delivery e4fcebad-78c4-1111-1325-9ead7952cfd4 -- deploy watch: workflow 'Re-run on runner loss' is not a deploy workflow: skipped
+transition: example-org/example-repo#749 state cleared (removed: ['waiting'], ok: True)
+transition: example-org/example-repo#762 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 72fa704c-3b6d-1111-355b-e33eed8f98c9 -- check_suite at e46c1e98f8357294e3c20a5a92c26048bb092d08: re-checked waiting PRs: none
+poll: delivery b47888e7-3590-1111-0cfb-af2066f1fa54 -- example-org/example-repo#749 at 9080cb653efee1adce228aaa58a9affb959cd42e: diff unchanged since 5718316f, reusing verdict SURVIVES
+poll: delivery 5a142689-093d-1111-f7f6-5d0c01370a2d -- deploy watch: workflow 'Vendored plugin gitleaks (marketing)' is not a deploy workflow: skipped
+poll: wait re-check -- example-org/example-repo#762 at 53a5c300ed8c4b6d0a86203aebf22a588d3b95dd: diff unchanged since e1c502db, reusing verdict SURVIVES
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+transition: example-org/example-repo#1556 state cleared (removed: ['waiting'], ok: True)
+waiting: example-org/example-repo#749 waits on event(check_suite, 9080cb653efee1adce228aaa58a9affb959cd42e)
+poll: delivery 9b304ea9-0b5b-1111-0844-40c05074ea9a -- example-org/example-repo#1556 at 254a941daccaebfe839dc430a5f169267ae99d7f: diff unchanged since 622fb8c8, reusing verdict SURVIVES
+poll: delivery 4826de2c-d211-1111-b9dd-4b6eb5569e93 -- check_suite at 28fc83d742d170b8656d57371f00d91fa6f847ff: re-checked waiting PRs: none
+issue_state: example-org/example-repo#749 -> waiting (removed: [], ok: True)
+poll: delivery b47888e7-3590-1111-0cfb-af2066f1fa54 -- decision: SURVIVES: merge failed (a required status check is not yet satisfied -- may resolve once checks complete): waiting on its check suite, not merged
+waiting: example-org/example-repo#762 waits on example-org/example-repo#749
+waiting: example-org/example-repo#749 wait met, re-dispatched (delivery b47888e7-3590-1111-0cfb-af2066f1fa54): SURVIVES
+poll: delivery b47888e7-3590-1111-0cfb-af2066f1fa54 -- check_suite at 9080cb653efee1adce228aaa58a9affb959cd42e: re-checked waiting PRs: ['example-org/example-repo#749: re-dispatched: SURVIVES']
+issue_state: example-org/example-repo#762 -> waiting (removed: [], ok: True)
+poll: wait re-check -- decision: SURVIVES: behind base: waiting for #749's merge, not merged
+waiting: example-org/example-repo#1556 waits on event(check_suite, 254a941daccaebfe839dc430a5f169267ae99d7f)
+waiting: example-org/example-repo#762 wait met, re-dispatched (wait re-check): SURVIVES
+issue_state: example-org/example-repo#1556 -> waiting (removed: [], ok: True)
+poll: delivery 9b304ea9-0b5b-1111-0844-40c05074ea9a -- decision: SURVIVES: merge failed (a required status check is not yet satisfied -- may resolve once checks complete): waiting on its check suite, not merged
+waiting: example-org/example-repo#1556 wait met, re-dispatched (delivery 9b304ea9-0b5b-1111-0844-40c05074ea9a): SURVIVES
+poll: delivery 9b304ea9-0b5b-1111-0844-40c05074ea9a -- check_suite at 254a941daccaebfe839dc430a5f169267ae99d7f: re-checked waiting PRs: ['example-org/example-repo#1556: re-dispatched: SURVIVES']
+transition: example-org/example-repo#761 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 2daf8437-c3ec-1111-ef0a-b1e8df85f0ad -- deploy watch: workflow 'Release Guards' is not a deploy workflow: skipped
+poll: wait re-check -- example-org/example-repo#761 at 3790b4b6fd1c6eb061b2833612cdea6f57db00be: diff unchanged since 4674d6b6, reusing verdict SURVIVES
+poll: delivery c5c1c670-6b23-1111-6bbe-285de9ccc41d -- check_suite at 28fc83d742d170b8656d57371f00d91fa6f847ff: re-checked waiting PRs: none
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+waiting: example-org/example-repo#761 waits on example-org/example-repo#749
+issue_state: example-org/example-repo#761 -> waiting (removed: [], ok: True)
+poll: wait re-check -- decision: SURVIVES: behind base: waiting for #749's merge, not merged
+waiting: example-org/example-repo#761 wait met, re-dispatched (wait re-check): SURVIVES
+transition: example-org/example-repo#760 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 84882c09-1154-1111-6aa1-07bfdefc48aa -- verdict: SURVIVES
+poll: wait re-check -- example-org/example-repo#760 at 38b4bfc05fa478064e86eb26713c2b37d8a76151: diff unchanged since f73dba46, reusing verdict SURVIVES
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+waiting: example-org/example-repo#760 waits on example-org/example-repo#749
+waiting: example-org/example-repo#763 waits on example-org/example-repo#749
+issue_state: example-org/example-repo#760 -> waiting (removed: [], ok: True)
+poll: wait re-check -- decision: SURVIVES: behind base: waiting for #749's merge, not merged
+issue_state: example-org/example-repo#763 -> waiting (removed: [], ok: True)
+poll: delivery 84882c09-1154-1111-6aa1-07bfdefc48aa -- decision: SURVIVES: behind base: waiting for #749's merge, not merged
+waiting: example-org/example-repo#760 wait met, re-dispatched (wait re-check): SURVIVES
+transition: example-org/example-repo#759 state cleared (removed: ['waiting'], ok: True)
+poll: wait re-check -- example-org/example-repo#759 at 6441cc20feb0f20b003025e1d332a05d793ccf40: diff unchanged since 26fb7983, reusing verdict SURVIVES
+waiting: example-org/example-repo#759 waits on example-org/example-repo#749
+issue_state: example-org/example-repo#759 -> waiting (removed: [], ok: True)
+poll: wait re-check -- decision: SURVIVES: behind base: waiting for #749's merge, not merged
+waiting: example-org/example-repo#759 wait met, re-dispatched (wait re-check): SURVIVES
+transition: example-org/example-repo#758 state cleared (removed: ['waiting'], ok: True)
+poll: wait re-check -- example-org/example-repo#758 at 4cb706791cdae2318391eec3d48da6b72759d72e: diff unchanged since f7bcdf69, reusing verdict SURVIVES
+issue_state: example-org/example-repo#738 -> needs-human (removed: ['awaiting-read-verification'], ok: True)
+waiting: example-org/example-repo#738 closer wait met, closure re-run: UNVERIFIED: dispatched verifier -- VERIFY: verified, evidence posted; closer: UNVERIFIED: labelled needs-human, left open
+waiting: example-org/example-repo#758 waits on example-org/example-repo#749
+issue_state: example-org/example-repo#736 -> awaiting-read-verification (removed: ['waiting'], ok: True)
+issue_state: example-org/example-repo#758 -> waiting (removed: [], ok: True)
+poll: wait re-check -- decision: SURVIVES: behind base: waiting for #749's merge, not merged
+waiting: example-org/example-repo#758 wait met, re-dispatched (wait re-check): SURVIVES
+transition: example-org/example-repo#751 state cleared (removed: ['waiting'], ok: True)
+poll: wait re-check -- example-org/example-repo#751 at ad898fa00b5e122b38fdd903db514f032fec548b: diff unchanged since 3b42ef3f, reusing verdict SURVIVES
+waiting: example-org/example-repo#751 waits on example-org/example-repo#749
+issue_state: example-org/example-repo#751 -> waiting (removed: [], ok: True)
+poll: delivery a10d4e32-93e3-1111-2957-3e4e242b83b1 -- deploy watch: workflow 'Release Guards' is not a deploy workflow: skipped
+poll: wait re-check -- decision: SURVIVES: behind base: waiting for #749's merge, not merged
+waiting: example-org/example-repo#751 wait met, re-dispatched (wait re-check): SURVIVES
+poll: delivery 8598adb3-e03d-1111-377f-8b7f6e4c156c -- check_suite at e46c1e98f8357294e3c20a5a92c26048bb092d08: re-checked waiting PRs: none
+transition: example-org/example-repo#1556 state cleared (removed: ['waiting'], ok: True)
+poll: delivery 245385af-c30f-1111-5584-16ca17cff5f7 -- example-org/example-repo#1556 at 254a941daccaebfe839dc430a5f169267ae99d7f: diff unchanged since 622fb8c8, reusing verdict SURVIVES
+waiting: example-org/example-repo#1556 waits on event(check_suite, 254a941daccaebfe839dc430a5f169267ae99d7f)
+issue_state: example-org/example-repo#1556 -> waiting (removed: [], ok: True)
+agent-env: example-org/example-repo wrapper_on_path=True real_gh_var_absent=True token_kind=readonly
+poll: delivery 245385af-c30f-1111-5584-16ca17cff5f7 -- decision: SURVIVES: merge failed (a required status check is not yet satisfied -- may resolve once checks complete): waiting on its check suite, not merged
+waiting: example-org/example-repo#1556 wait met, re-dispatched (delivery 245385af-c30f-1111-5584-16ca17cff5f7): SURVIVES
+poll: delivery 245385af-c30f-1111-5584-16ca17cff5f7 -- check_suite at 254a941daccaebfe839dc430a5f169267ae99d7f: re-checked waiting PRs: ['example-org/example-repo#1556: re-dispatched: SURVIVES']
+poll: delivery 87202a68-67c9-1111-8214-677204496799 -- check_suite at 45144c209eec43429cdb67b6729478f5850c3f37: re-checked waiting PRs: none
+poll: delivery 43af89de-6a67-1111-6deb-0c0a70321e97 -- deploy watch: every failed job lost its runner on attempt 1: re-ran them, no closer started
+poll: delivery 31c05597-8765-1111-8dd4-89acdbb63479 -- check_suite at 45144c209eec43429cdb67b6729478f5850c3f37: re-checked waiting PRs: none
+dispatch: prosecutor timed out after 800s -- killed; not retrying
+poll: delivery ca97adde-50ff-1111-8d26-901d5418a16c -- deploy watch: an open deploy-failure issue already exists (or could not be checked): skipped
+poll: delivery a6132cdf-e15e-1111-f295-2f4bc10f37e7 -- verdict: NONE (no progress)
+poll: delivery ab6d87ea-7e8a-1111-fb9f-1b51a8681db3 -- example-org/example-repo#748 closed, re-checked waiters: ['example-org/example-repo#763: re-dispatched: SURVIVES', 'example-org/example-repo#762: re-dispatched: SURVIVES', 'example-org/example-repo#761: re-dispatched: SURVIVES', 'example-org/example-repo#760: re-dispatched: SURVIVES', 'example-org/example-repo#759: re-dispatched: SURVIVES', 'example-org/example-repo#758: re-dispatched: SURVIVES', 'example-org/example-repo#751: re-dispatched: SURVIVES']

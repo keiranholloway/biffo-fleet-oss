@@ -1,0 +1,5 @@
+# Bounds changes are the owner's call; the fleet never auto-merges them (see decide()).
+fleet-bounds.yml @keiranholloway
+CODEOWNERS @keiranholloway
+consumer/test_bounds.py @keiranholloway
+consumer/bounds.py @keiranholloway
