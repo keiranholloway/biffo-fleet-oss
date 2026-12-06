@@ -23,6 +23,7 @@ from consumer.credentials import env_for
 from consumer.live_done_when import (ItemResult, VerificationRecord, PASS, UNVERIFIABLE, UNJUDGEABLE,
                                      classify_issue_body, format_record)
 from consumer.owner_comments import trusted_comments
+from consumer.reads import COULD_NOT_READ
 from consumer.self_deploy import FLEET_REPO, running_includes
 
 NOT_YET_OBSERVED = "not yet observed"
@@ -102,17 +103,25 @@ def _judge_heading(item: str, spec, comments) -> ItemResult:
     return ItemResult(item, UNVERIFIABLE, f"{NOT_YET_OBSERVED}: no verdict comment with {what} since the merge")
 
 
-def build_record(items, comments, merge_shas=()) -> VerificationRecord:
-    """`merge_shas`: the merge commits the running poller must contain for a "poller runs the merged commit" item."""
+def build_record(items, comments, merge_shas=()) -> VerificationRecord | None:
+    """`merge_shas`: the merge commits the running poller must contain for a "poller runs the merged commit" item.
+    None when `comments` is COULD_NOT_READ and an item needs them: a record would say "not yet observed" of what was
+    never looked at."""
+    if comments is COULD_NOT_READ and any(evidence_spec(i) for i in items):
+        return None
     results = []
     shas = [s for s in merge_shas if s]
-    missing = [s for s in shas if not running_includes(s)] if needs_running_commit(items) else []
+    answers = {s: running_includes(s) for s in shas} if needs_running_commit(items) else {}
+    missing = [s for s, has in answers.items() if has is False]
+    unread = [s for s, has in answers.items() if has is COULD_NOT_READ]
     merged = ", ".join(s[:10] for s in shas)
     for item in items:
         running, spec = running_commit_item(item), evidence_spec(item)
-        if running and (not shas or missing):
+        if running and (not shas or missing or unread):
             why = (f"the running poller does not yet contain merge commit {', '.join(s[:10] for s in missing)}"
-                   if missing else "the merge commit could not be read")
+                   if missing else f"whether the running poller contains merge commit "
+                   f"{', '.join(s[:10] for s in unread)} could not be read" if unread
+                   else "the merge commit could not be read")
             results.append(ItemResult(item, UNVERIFIABLE, f"{NOT_YET_OBSERVED}: {why}"))
         elif running == "whole":
             results.append(ItemResult(item, PASS, f"the running poller's commit contains merge commit {merged} "
@@ -121,7 +130,7 @@ def build_record(items, comments, merge_shas=()) -> VerificationRecord:
             results.append(_judge_heading(item, spec, comments))
         else:
             note = (f" (the running poller's commit does contain merge commit {merged}: judge the rest of the item)"
-                    if running else "")
+                    if running else "")  # reached for a running item only when every commit was read as contained
             results.append(ItemResult(item, UNJUDGEABLE, NO_HEADING + note))
     return VerificationRecord(tuple(results))
 
@@ -167,20 +176,27 @@ def fetch_closing_prs(repo_full_name: str, issue_number: int) -> list[dict]:
     return sorted(found, key=lambda p: p["mergedAt"])
 
 
-def fetch_comments_since(repos, since: str) -> list[dict]:
-    """Issue/PR comments across the given repos created after `since`."""
+def fetch_comments_since(repos, since: str):
+    """Issue/PR comments across the given repos created after `since`. COULD_NOT_READ when any repo's could not be
+    read: never a shorter list, which would read as "not yet observed"."""
     out = []
     for repo in sorted(repos):
-        data = _gh_json(["api", "--paginate", "--slurp",
-                         f"repos/{repo}/issues/comments?since={since}&per_page=100"], env_for(repo))
-        for page in data or []:
+        try:
+            data = _gh_json(["api", "--paginate", "--slurp",
+                             f"repos/{repo}/issues/comments?since={since}&per_page=100"], env_for(repo))
+        except RuntimeError:  # no token for the owner
+            return COULD_NOT_READ
+        if not isinstance(data, list):
+            return COULD_NOT_READ
+        for page in data:
             out += [c for c in (page if isinstance(page, list) else [page])
                     if isinstance(c, dict) and (c.get("created_at") or "") > since]
     return out
 
 
-def self_verify(items, repo_full_name: str, pr_number: int, repos) -> str | None:
-    """Record text for the issue, or None if the merge time can't be determined."""
+def self_verify(items, repo_full_name: str, pr_number: int, repos):
+    """Record text for the issue, or None if the merge time can't be determined. COULD_NOT_READ when the comments it
+    judges by could not be read: no record is made (verify_from_merged_pr defers)."""
     merged_at = fetch_merged_at(repo_full_name, pr_number)
     if not merged_at:
         return None
@@ -188,14 +204,17 @@ def self_verify(items, repo_full_name: str, pr_number: int, repos) -> str | None
     return _record_since(items, repos, merged_at, shas)
 
 
-def _record_since(items, repos, merged_at: str, shas) -> str:
+def _record_since(items, repos, merged_at: str, shas):
+    """The record text; COULD_NOT_READ when the comments it judges by could not be read."""
     comments = fetch_comments_since(repos, merged_at) if any(evidence_spec(i) for i in items) else []
-    return format_record(build_record(items, comments, shas))
+    record = build_record(items, comments, shas)
+    return COULD_NOT_READ if record is None else format_record(record)
 
 
 def current_record(repo_full_name: str, issue_number: int, issue_body: str, repos=None) -> tuple[int, str] | None:
     """(newest merged PR number, record text) judging the issue's live items as things stand now. None when the
-    issue has no live items or no merged PR of its own can be read."""
+    issue has no live items or no merged PR of its own can be read, or the comments it judges by could not be read (no
+    record: never a "not yet observed" one)."""
     cls = classify_issue_body(issue_body)
     items = list(cls.live_items) + list(cls.post_merge_items)
     if not items:
@@ -208,4 +227,5 @@ def current_record(repo_full_name: str, issue_number: int, issue_body: str, repo
 
         repos = load_enabled_repos() | {repo_full_name}
     newest = prs[-1]
-    return newest["number"], _record_since(items, repos, newest["mergedAt"], [p["sha"] for p in prs])
+    record = _record_since(items, repos, newest["mergedAt"], [p["sha"] for p in prs])
+    return None if record is COULD_NOT_READ else (newest["number"], record)

@@ -25,7 +25,9 @@ from consumer.branding import PRODUCT_NAME
 import re
 import subprocess
 
+from consumer import pool
 from consumer.credentials import KNOWN_OWNERS, env_for
+from consumer.reads import COULD_NOT_READ
 from consumer.filing_failure import preserve_failed_filing
 from consumer.routes import apply_route
 
@@ -180,23 +182,45 @@ def parse_elsewhere_blocks(text: str) -> list[tuple[str, str, str]]:
     return blocks
 
 
-def filed_elsewhere(source_repo: str, source_number: int) -> dict[str, int]:
+def _read_issue_state(repo: str, number: int):
+    """`gh issue view --json state` as a dict; None when GitHub says there is no such issue; COULD_NOT_READ for any
+    other failure (tried reads.TRIES times)."""
+    from consumer import reads
+    from consumer.closure import _issue_answer
+
+    def run():
+        try:
+            env = env_for(repo)
+        except RuntimeError:  # no token for the owner: a mint failure can be temporary
+            return None
+        return _run(["gh", "issue", "view", str(number), "--repo", repo, "--json", "state"], env=env)
+
+    return reads.read("cross_repo.issue", f"{repo}#{number}", run, _issue_answer, lambda: "no credentials for the owner")
+
+
+def filed_elsewhere(source_repo: str, source_number: int):
     """{target repo (lower case): issue number} of work file_elsewhere() already filed for this source and still open,
-    read from its own comments on the source. Never raises."""
+    read from its own comments on the source. Never raises. COULD_NOT_READ when the source's comments, or one filed
+    issue, could not be read: never "nothing filed" or "not open" (the work would be filed a second time)."""
     from consumer.owner_comments import fetch_raw_comments, trusted_comments
 
     out: dict[str, int] = {}
     try:
-        for c in trusted_comments(fetch_raw_comments(source_repo, source_number)):
+        comments = fetch_raw_comments(source_repo, source_number)
+        if comments is None:
+            return COULD_NOT_READ
+        for c in trusted_comments(comments):
             body = c.get("body") or ""
             if body.startswith(ELSEWHERE_PREFIX):
                 out.update({r.lower(): int(n) for r, n in _MOVED_LINE.findall(body)})
     except Exception:  # noqa: BLE001
-        return {}
+        return COULD_NOT_READ
     still_open: dict[str, int] = {}
     for repo, number in out.items():
-        view = _run(["gh", "issue", "view", str(number), "--repo", repo, "--json", "state"], env=env_for(repo))
-        if view.returncode == 0 and '"OPEN"' in view.stdout:
+        view = _read_issue_state(repo, number)
+        if view is COULD_NOT_READ:
+            return COULD_NOT_READ
+        if isinstance(view, dict) and view.get("state") == "OPEN":
             still_open[repo] = number
     return still_open
 
@@ -205,11 +229,13 @@ FOLLOWUP_PREFIX = "Filed follow-up work in this repo; this issue waits on it:"
 
 
 def file_followups(source_repo: str, source_number: int, blocks: list[tuple[str, str, str]],
-                   found_by: str = "implementer") -> tuple[list[str], list[str]]:
+                   found_by: str = "implementer", defer_unread: bool = True) -> tuple[list[str], list[str]]:
     """Files each block as a follow-up issue in the SOURCE's own repo (the
     implementer may be asked for numbered follow-up issues and agents cannot create issues). Deduplicated like the
     prosecutor's remaining-scope forks: an open issue carrying the same remainder hash, or the same title, is reused.
-    Returns (`<owner>/<repo>#<n>` refs, titles whose filing failed)."""
+    Returns (`<owner>/<repo>#<n>` refs, titles whose filing failed). A block whose existence check could not be read
+    is never filed: the step is left for redelivery (pool.RecordUnread), or with `defer_unread` False (a caller past
+    the point of redelivery) its title is returned as failed."""
     from consumer.prosecutor_remaining_scope import find_existing_fork, fork_marker, remainder_hash
 
     source_url = f"https://github.com/{source_repo}/issues/{source_number}"
@@ -217,6 +243,11 @@ def file_followups(source_repo: str, source_number: int, blocks: list[tuple[str,
     for _, title, body in blocks:
         digest = remainder_hash(title, body)
         number = find_existing_fork(source_repo, title, digest)
+        if number is COULD_NOT_READ:
+            if defer_unread:
+                pool.defer(f"{source_repo}#{source_number}: its open issues could not be read", pool.RecordUnread)
+            failed.append(title)
+            continue
         if number is None:
             full = (f"{body}\n\nFollow-up the fleet's {found_by} split out while working {source_url}.\n\n"
                     f"{fork_marker(source_number, digest)}")
@@ -239,6 +270,8 @@ def file_elsewhere(source_repo: str, source_number: int, blocks: list[tuple[str,
     """Files each block in its repo (one issue per target repo; an open one filed earlier for this source is reused) and
     comments the list on the source. Returns (`owner/repo#N` refs to wait on, repos whose filing failed)."""
     existing = filed_elsewhere(source_repo, source_number)
+    if existing is COULD_NOT_READ:  # nothing is filed on a read that failed: it would be filed twice
+        pool.defer(f"{source_repo}#{source_number}: the work it filed elsewhere could not be read", pool.RecordUnread)
     source_url = f"https://github.com/{source_repo}/issues/{source_number}"
     refs, failed, new = [], [], []
     for repo, title, body in blocks:

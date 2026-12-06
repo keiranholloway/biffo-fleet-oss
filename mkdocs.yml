@@ -10,6 +10,7 @@ nav:
   - Working with the fleet: working/index.md
   - Operating:
       - Installing: operating/install.md
+      - Running in a container: operating/container.md
       - Running and upgrading: operating/running.md
       - Troubleshooting: operating/troubleshooting.md
       - Delivery-log probe: operating/delivery-probe.md

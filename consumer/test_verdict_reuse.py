@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from consumer import poll
+from consumer import loop_breaker, poll
 
 REPO = "owner/repo"
 PR = 7
@@ -13,6 +13,7 @@ DIFF = "diff --git a/x.py b/x.py\nindex 1111111..2222222 100644\n--- a/x.py\n+++
 
 class VerdictReuseTest(unittest.TestCase):
     def setUp(self):
+        loop_breaker.reset()  # its dispatch counts are per process, and every test dispatches the same head
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         for p in (
@@ -65,9 +66,29 @@ class VerdictReuseTest(unittest.TestCase):
         self._dispatch("aaa", force=True)
         self.assertEqual(self.mock_prosecute.call_count, 2)
 
-    def test_unreadable_diff_always_prosecutes(self):
+    def test_unreadable_diff_waits_without_prosecuting(self):
         self.diff = None
+        with patch("consumer.waiting.wait_for_diff_retry", return_value=True) as waited:
+            self.assertIsNone(self._dispatch("aaa"))
+        waited.assert_called_once()
+        self.mock_prosecute.assert_not_called()
+        poll.decide.assert_not_called()
+
+    def test_the_stored_verdict_is_reused_once_the_diff_reads_again(self):
         self._dispatch("aaa")
+        self.diff = None
+        with patch("consumer.waiting.wait_for_diff_retry", return_value=True):
+            self._dispatch("aaa")
+        self.diff = DIFF
+        self.assertEqual(self._dispatch("aaa"), "SURVIVES")
+        self.assertEqual(self.mock_prosecute.call_count, 1)
+
+    def test_a_forced_run_on_an_unreadable_diff_is_still_prosecuted_afresh_later(self):
+        self._dispatch("aaa")
+        self.diff = None
+        with patch("consumer.waiting.wait_for_diff_retry", return_value=True):
+            self._dispatch("aaa", force=True)
+        self.diff = DIFF
         self._dispatch("aaa")
         self.assertEqual(self.mock_prosecute.call_count, 2)
 

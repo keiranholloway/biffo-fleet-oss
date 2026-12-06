@@ -21,7 +21,7 @@ def _files(*entries):
 class LargeDiffTest(unittest.TestCase):
     def diff(self, *results):
         with patch("consumer.decide._run", side_effect=list(results)) as run, \
-                patch("consumer.decide.env_for", return_value={}):
+                patch("consumer.decide.env_for", return_value={}), patch("consumer.decide.time.sleep"):
             return D.pr_diff("o/r", 269), run
 
     def test_too_large_is_rebuilt_from_the_files_api(self):
@@ -49,15 +49,16 @@ class LargeDiffTest(unittest.TestCase):
 
     def test_still_fails_closed_when_the_list_cannot_be_trusted(self):
         cap = _files(*({"filename": f"f{i}", "previous_filename": None, "patch": None} for i in range(D.FILES_API_CAP)))
-        for name, second in (("files API failed", _proc(1)), ("list at the 3,000-file cap", _proc(0, cap)),
-                             ("unparseable", _proc(0, "not json"))):
+        for name, after in (("files API failed", [_proc(1)] * 3), ("list at the 3,000-file cap", [_proc(0, cap)]),
+                            ("unparseable", [_proc(0, "not json")])):
             with self.subTest(name):
-                self.assertIsNone(self.diff(_proc(1, err=TOO_LARGE), second)[0])
+                self.assertIsNone(self.diff(_proc(1, err=TOO_LARGE), *after)[0])
 
     def test_any_other_diff_failure_fails_closed_without_the_fallback(self):
-        diff, run = self.diff(_proc(1, err="HTTP 502"))
+        diff, run = self.diff(*[_proc(1, err="HTTP 502")] * 3)
         self.assertIsNone(diff)
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual({call.args[0][1] for call in run.call_args_list}, {"pr"})
 
 
 if __name__ == "__main__":

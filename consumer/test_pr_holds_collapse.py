@@ -71,6 +71,8 @@ class RaceTest(unittest.TestCase):
                 {"number": 8, "headRefOid": "other", "comments": []}]
         with row_comments(rows), patch("consumer.waiting._open_waiting_prs", return_value=[]), \
                 patch("consumer.waiting._gh_json", return_value=rows), \
+                patch("consumer.waiting.find_record", return_value=(1, {"targets": [], "events": [("check_suite", SHA)]})), \
+                patch("consumer.waiting._write_record", return_value=True), \
                 patch("consumer.waiting._clear"), \
                 patch("consumer.waiting.transition", return_value=True), \
                 patch("consumer.poll.redispatch_pr", return_value="SURVIVES") as redispatch:
@@ -122,6 +124,8 @@ class BuilderBudgetTest(unittest.TestCase):
     def test_the_fourth_automatic_builder_dispatch_is_refused(self):
         fix = Decision(merged=False, action=dec.ACTION_FIX, reason="BROKEN")
         with patch("consumer.poll.prosecute_pr", return_value="BROKEN"), \
+                patch("consumer.poll.pr_diff_fingerprint", return_value="fp"), \
+                patch("consumer.poll.cached_verdict", return_value=None), patch("consumer.poll.save_verdict"), \
                 patch("consumer.poll.decide", return_value=fix), \
                 patch("consumer.poll.budget.allow", side_effect=[True, True, True, False]) as allow, \
                 patch("consumer.poll.transition"), \

@@ -161,6 +161,7 @@ class OtherWaitsTest(unittest.TestCase):
             self.assertEqual(gh.issues[(REPO, WAITER)]["labels"], ["waiting"])
             self.assertEqual(gh.checks_of(WAITER), HELD)
 
+    @patch("consumer.open_pr_dependency._pr_held_live", new=lambda *a, **k: False)  # the PR is read: not held
     def test_a_release_prerequisite_resolved_to_an_open_issue_waits_until_it_closes(self):
         with (
             github() as gh,

@@ -41,10 +41,15 @@ edge_lambda_name = "my-fleet-webhook-forwarder"
 # edge_log_group = "/aws/lambda/my-fleet-webhook-forwarder"
 # The public URL GitHub delivers webhooks to; `biffo-fleet doctor` checks it answers.
 # ingress_url = "https://example.invalid/webhook"
+# Optional: the S3 bucket of your dashboard. The poller writes `fleet-status.json` there: whether a Claude usage-limit
+# pause holds, its reset time and the number of limit hits in the last 7 days. Unset, nothing is published.
+# dashboard_bucket = "my-fleet-dashboard"
 
 [agents]
 # Repos whose pre-push hook legitimately runs for minutes.
 heavy_hook_repos = []
+# How many times in a row the rebaser may resolve one PR's conflicts before the PR waits on the merge order.
+max_consecutive_rebases = 5
 
 # Per-repo agent wall-clock cap in seconds (default 600 for a repo not listed).
 [agents.timeouts]
@@ -67,6 +72,11 @@ heavy_hook_repos = []
 # A merged fleet release restarts the poller when no agent is running, or this many minutes after the first merge
 # waiting to go live, whichever is first. 0 restarts after each merge.
 restart_window_minutes = 60
+
+[retries]
+# How often the fleet retries a step on an item it could not read or write (at the following check passes, 15 minutes
+# apart) before the item waits on one reused fleet-gap issue. 0 sends it there on the first failure.
+per_item = 3
 
 [branches]
 # The integration branch convention: workflows are dispatched and releases cut here.

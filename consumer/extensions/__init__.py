@@ -32,6 +32,7 @@ class NoRouting:
     """The ownership-guard routing answer when nothing was routed (what the core uses with no extension)."""
 
     routed = False
+    step_failed = False
     error = ""
     template_issue = None
     target_repo = ""
@@ -52,8 +53,11 @@ class Extension:
         """An outcome string when the classified issue must wait instead of being implemented, else None."""
         return None
 
-    def run_classified(self, kind: str, workdir, repo: str, default_branch: str, owner_text: str = ""):
-        """(token, full_text, branch) for the classified issue's first attempt, or None for the normal agent run."""
+    def run_classified(self, kind: str, workdir, repo: str, default_branch: str, owner_text: str = "",
+                       result: dict | None = None, timeout: int | None = None):
+        """(token, full_text, branch) for the classified issue's first attempt, or None for the normal agent run.
+        A run that ended without a verdict names why in result["cause"] (one of no_verdict.CAUSES). `timeout` is
+        the wall-clock cap for an agent the run launches (no_verdict.settle()'s)."""
         return None
 
     def after_classified_run(self, kind: str, repo: str, number: int, token, full_text: str) -> str | None:
@@ -91,7 +95,8 @@ class Extension:
 
     def delivery_route(self, repo: str, pr_number: int, sha: str) -> dict | None:
         """For a merged PR in a repo that never deploys: {"repo", "workflow", "sha"} of the deploy it reaches in
-        another repo (sha "" while it has not been delivered there); None when this extension has no say."""
+        another repo (sha "" while it has not been delivered there); None when this extension has no say; reads.COULD_NOT_READ when
+        the route could not be read (callers never take it as "no route")."""
         return None
 
     def check_pass_repo(self, repo: str) -> None:
@@ -170,8 +175,9 @@ def wait_before_implement(kind: str | None, repo: str, number: int) -> str | Non
     return _first("wait_before_implement", kind, repo, number) if kind else None
 
 
-def run_classified(kind: str, workdir, repo: str, default_branch: str, owner_text: str = ""):
-    return _first("run_classified", kind, workdir, repo, default_branch, owner_text)
+def run_classified(kind: str, workdir, repo: str, default_branch: str, owner_text: str = "",
+                   result: dict | None = None, timeout: int | None = None):
+    return _first("run_classified", kind, workdir, repo, default_branch, owner_text, result, timeout)
 
 
 def after_classified_run(kind: str | None, repo: str, number: int, token, full_text: str) -> str | None:

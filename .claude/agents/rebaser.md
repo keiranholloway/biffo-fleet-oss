@@ -72,6 +72,8 @@ Return exactly one of:
   markers and return COULD_NOT_RESOLVE describing exactly what is broken and where -- the
   pipeline then hands that to the builder, not a human. Leave markers in only for a genuine
   contradiction.
+- **`BOUNDS_EXTENSION_NEEDED`** -- the resolution needs something outside the fleet's bounded
+  sets (see "Bounds" above). Write the `### Bounds change` section before this line.
 
 `RESOLVED` is never a default and never a shrug. When genuinely unsure which side is right, that
 uncertainty IS a reason for `COULD_NOT_RESOLVE` -- a wrong guess here is worse than any other
@@ -103,8 +105,10 @@ VERDICT: <TOKEN>
 ```
 
 Write it as the literal last line of your final message, nothing after it. If you do not write
-this line, your run is treated as having made no progress at all -- nothing is committed or
-pushed, exactly as if you had never run.
+this line, nothing is committed or pushed, and the fleet counts the run as unfinished. It runs you
+once more, and after a second run without a verdict on the same input the PR (the issue, when you
+were resolving a core upgrade's conflicts) is put at `waiting` on the fleet-gap issue
+"CAPABILITY: an agent run ends without a verdict twice".
 
 Everything before that line is your reasoning; write as much as you need, especially the
 per-hunk explanation above. The line itself must stand alone, with nothing else on it.

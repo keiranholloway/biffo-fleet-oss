@@ -361,8 +361,8 @@ class CloserBriefTest(unittest.TestCase):
         owner = comment("close only once the docs exist", login="example-owner", association="OWNER", cid=2)
         with (
             raw([owner, forged]),
-            patch("consumer.owner_comments._run", return_value=done(returncode=1)),
-            patch("consumer.owner_comments.env_for", return_value={}),
+            patch("consumer.owner_comments._linked_prs", return_value=[]),
+            patch("consumer.owner_comments._filed_from", return_value=None),
             patch("consumer.waiting.find_record", return_value=(None, None)),
         ):
             said = owner_comments.owner_input(ITEM).section()

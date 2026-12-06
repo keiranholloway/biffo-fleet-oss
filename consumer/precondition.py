@@ -29,6 +29,7 @@ from typing import NamedTuple
 from consumer import pool
 from consumer.branding import PRODUCT_NAME
 from consumer.owner_comments import trusted_comments, with_comments
+from consumer.reads import COULD_NOT_READ
 from consumer.transition import Item
 
 
@@ -149,7 +150,7 @@ def is_repeat(item: Item, agent: str, evidence: str) -> bool:
     try:
         from consumer import waiting
 
-        rec = waiting.find_record(item)[1] or {}
+        rec = waiting.as_unknown(waiting.find_record(item)[1]) or {}
         prior = rec.get("evidence") or {}
         return prior.get("agent") == agent and prior.get("fingerprint") == fingerprint(evidence)
     except Exception:  # noqa: BLE001 -- an unreadable record is not a known repeat
@@ -158,23 +159,25 @@ def is_repeat(item: Item, agent: str, evidence: str) -> bool:
 
 def record_evidence(item: Item, agent: str, evidence: str) -> None:
     try:
-        from consumer import waiting
+        from consumer import retry, waiting
         from consumer.escalate import _now
 
-        waiting.update_record(item, evidence={"agent": agent, "fingerprint": fingerprint(evidence), "at": _now()})
+        retry.drop_kept(item, lambda w: "evidence" in (w.get("changes") or {}))  # the newest evidence is the one
+        waiting.keep_record(item, evidence={"agent": agent, "fingerprint": fingerprint(evidence), "at": _now()})
     except Exception as e:  # noqa: BLE001
         log(f"precondition: could not record the evidence of {item.repo}#{item.number}: {e!r}")
 
 
 # ------------------------------------------------------------------ resolution
 
-def _suite_running(repo: str, sha: str) -> bool:
-    """True only when the commit's check suites are readable and one with check runs has not completed."""
+def _suite_running(repo: str, sha: str):
+    """True when one of the commit's check suites with check runs has not completed. COULD_NOT_READ when the suites
+    could not be read: never "not running", which parks the item over a suite that is still going."""
     from consumer import waiting
 
     data = waiting._gh_json(repo, ["api", f"repos/{repo}/commits/{sha}/check-suites"])
     if not isinstance(data, dict) or not isinstance(data.get("check_suites"), list):
-        return False
+        return COULD_NOT_READ
     return any(str(s.get("status") or "").lower() != "completed"
                for s in data["check_suites"] if isinstance(s, dict) and s.get("latest_check_runs_count") != 0)
 
@@ -212,7 +215,7 @@ def _wait(item: Item, reason: str, **kw) -> bool:
     from consumer import waiting
 
     refusals: list[str] = []
-    ok = waiting.wait_on(item, kw.pop("targets", []), reason, on_refusal=refusals.append, **kw)
+    ok = waiting.wait_or_keep(item, kw.pop("targets", []), reason, on_refusal=refusals.append, **kw)
     if refusals:
         log(f"precondition: {item.repo}#{item.number} wait refused: {refusals[0]}")
     return bool(ok) and not refusals
@@ -222,9 +225,12 @@ def resolve(item: Item, agent: str, outcome: str, cause: str = "", detail: str =
             repeated: bool = False) -> str | None:
     """Steps 1-3 of the order above. Returns a one-line description of the wait recorded, or None when none
     applies (the caller then writes the DECISION). `repeated`: the caller knows this attempt's evidence matches
-    the previous attempt's (a retry was refused for it). Never raises."""
+    the previous attempt's (a retry was refused for it). Never raises, except pool.AgentDeferred: a usage limit,
+    a drain, or pool.RecordUnread (a blocker, check suite or check run that could not be read): left for redelivery."""
     try:
         return _resolve(item, agent, outcome, cause, detail, repeated)
+    except pool.AgentDeferred:
+        raise
     except Exception as e:  # noqa: BLE001 -- a failure path must not raise over its own bookkeeping
         log(f"precondition: could not resolve {item.repo}#{item.number} ({agent} {outcome}): {e!r}")
         return None
@@ -257,7 +263,9 @@ def release_closed_blocker(item: Item, why: str, cond, cause: str, detail: str, 
     """ADR-0020 A1.1 / A5: the blocker the failure names has closed. That is the changed input a retry needs, so
     the item goes back through its normal path with no decision and no owner reply. Each blocker releases an
     item once (`stall.released_blockers` in its record), so an unchanged failure cannot loop. None when no
-    named blocker is closed. Never raises."""
+    named blocker is closed. Never raises, except pool.AgentDeferred (the blocker is then not marked as used),
+    pool.RecordUnread among them when it could not be marked as used: nothing is released, and the step is left for
+    redelivery."""
     try:
         from consumer import waiting
 
@@ -268,26 +276,53 @@ def release_closed_blocker(item: Item, why: str, cond, cause: str, detail: str, 
         info = waiting.read_target(target)
         if not (isinstance(info, dict) and info.get("state") == "closed" and waiting.is_met(target, item.repo)):
             return None
-        rec = waiting.find_record(item)[1]
-        rec = {} if rec is waiting.RECORD_UNKNOWN else (rec or {})
+        if not _put_back(item, _BLOCKER_MARK):  # whether the blocker was used is not yet written
+            _unread(item, f"whether its blocker {ref} already released it")
+        comment_id, rec = waiting.find_record(item)
+        if comment_id is waiting.COULD_NOT_READ:  # which blockers already released it is unknown
+            return None
+        rec = {} if waiting.unknown(rec) else (rec or {})
         stall = dict(rec.get("stall") or {})
         done = list(stall.get("released_blockers") or [])
         if ref.lower() in [d.lower() for d in done]:
             return None
         stall["released_blockers"] = done + [ref]
-        waiting.update_record(item, stall=stall)
+        if not waiting.update_record(item, stall=stall):  # released unmarked, it could release it again and again
+            pool.defer(f"{item.repo}#{item.number}: its blocker {ref} could not be marked as used",
+                       pool.RecordUnread)
         if item.kind == "pr":
-            return _return_to_flow(item, why, f"Its blocker {ref} closed, which is the changed input the "
-                                              "fleet needed")
+            try:
+                return _return_to_flow(item, why, f"Its blocker {ref} closed, which is the changed input the "
+                                                  "fleet needed")
+            except pool.AgentDeferred:  # cut short: the blocker has not released the item yet
+                waiting.keep_record(item, expect={"stall": stall}, stall={**stall, "released_blockers": done})
+                raise
         from consumer.issue_state import STATE_READY
         from consumer.transition import transition
 
         if transition(item, STATE_READY):
             log(f"precondition: {item.repo}#{item.number} blocker {ref} is closed: dispatched, no decision")
             return f"blocker {ref} closed: re-dispatched"
+    except pool.AgentDeferred:
+        raise
     except Exception as e:  # noqa: BLE001
         log(f"precondition: could not release {item.repo}#{item.number} for a closed blocker: {e!r}")
     return None
+
+
+def _unread(item: Item, what: str):
+    """What could not be read is neither absent nor "no": the step is left for redelivery (pool.RecordUnread)."""
+    pool.defer(f"{item.repo}#{item.number}: {what} could not be read", pool.RecordUnread)
+
+
+def _read_blocker(item: Item, target):
+    """waiting.read_target(target); a blocker that could not be read defers (never "not open")."""
+    from consumer import waiting
+
+    state = waiting.read_target(target)
+    if state is COULD_NOT_READ:
+        _unread(item, f"its blocker {target[0]}#{target[1]}")
+    return state
 
 
 def _resolve(item: Item, agent: str, outcome: str, cause: str, detail: str, repeated: bool) -> str | None:
@@ -301,8 +336,8 @@ def _resolve(item: Item, agent: str, outcome: str, cause: str, detail: str, repe
     if cond and cond.kind == "item":
         target = cond.value
         if target != (item.repo, item.number):
-            state = waiting.read_target(target)
-            if isinstance(state, dict) and (state.get("state") == "open" or waiting.fleet_fix_pending(target)) \
+            state = _read_blocker(item, target)
+            if isinstance(state, dict) and (state.get("state") == "open" or waiting.fleet_fix_pending(target) is not False) \
                     and _wait(item, f"{why}: blocked by {target[0]}#{target[1]}", targets=[target],
                               until_closed=True):
                 return f"waiting on {target[0]}#{target[1]}"
@@ -318,8 +353,8 @@ def _resolve(item: Item, agent: str, outcome: str, cause: str, detail: str, repe
     if cond is None:
         target = prose_blocker(item, detail) or prose_blocker(item, cause)
         if target:
-            state = waiting.read_target(target)
-            if isinstance(state, dict) and (state.get("state") == "open" or waiting.fleet_fix_pending(target)) \
+            state = _read_blocker(item, target)
+            if isinstance(state, dict) and (state.get("state") == "open" or waiting.fleet_fix_pending(target) is not False) \
                     and _wait(item, f"{why}: blocked by {target[0]}#{target[1]}", targets=[target],
                               until_closed=True):
                 return f"waiting on {target[0]}#{target[1]}"
@@ -337,7 +372,10 @@ def _resolve(item: Item, agent: str, outcome: str, cause: str, detail: str, repe
             return f"waiting on gap {FLEET_REPO}#{gap}"
     if item.kind == "pr":
         head = waiting._pr_head_sha(item)
-        if head and _suite_running(item.repo, head) \
+        running = _suite_running(item.repo, head) if head else False
+        if running is COULD_NOT_READ:
+            _unread(item, f"the check suites on {head}")
+        if head and running \
                 and _wait(item, f"{why}: check suite still running on {head}", events=[("check_suite", head)]):
             return f"waiting on event(check_suite, {head})"
         if head and _unverified(agent, outcome) and cond is None and gap_title_ is None:
@@ -350,21 +388,26 @@ def _unverified(agent: str, outcome: str) -> bool:
     return (agent, outcome) in {("builder", "COULD_NOT_FIX"), ("rebaser", "COULD_NOT_RESOLVE")}
 
 
-def checks_conclusion(item: Item, head: str) -> str | None:
+def checks_conclusion(item: Item, head: str):
     """'green' | 'red' | 'running' for the required checks on `head` (all checks when the required set is
-    unreadable); None when nothing is readable or no check ran."""
+    unreadable); None when no check ran. COULD_NOT_READ when the check runs could not be read: never "no check ran"."""
     from consumer import waiting
 
     data = waiting._gh_json(item.repo, ["api", f"repos/{item.repo}/commits/{head}/check-runs?per_page=100"])
     runs = data.get("check_runs") if isinstance(data, dict) else None
-    if not isinstance(runs, list) or not runs:
+    if not isinstance(runs, list):
+        return COULD_NOT_READ
+    if not runs:
         return None
     required = None
     try:
         from consumer import poll
         from consumer.decide import required_check_contexts
 
-        base = (poll.fetch_pr(item.repo, item.number) or {}).get("baseRefName")
+        pr = poll.fetch_pr(item.repo, item.number)
+        if pr is None:  # not "no required set": a check that is not required would then decide
+            return COULD_NOT_READ
+        base = pr.get("baseRefName")
         required = required_check_contexts(item.repo, base) if base else None
     except Exception:  # noqa: BLE001
         required = None
@@ -379,10 +422,15 @@ def checks_conclusion(item: Item, head: str) -> str | None:
 
 
 def _return_to_flow(item: Item, why: str, evidence: str) -> str | None:
-    """Clears the PR's state and sends it back through dispatch (prosecutor, merge; or the red-check path)."""
-    from consumer import escalate, poll
+    """Clears the PR's state and sends it back through dispatch (prosecutor, merge; or the red-check path). A
+    deferral (pool.AgentDeferred) that cuts the dispatch short puts back the state the PR had and is re-raised."""
+    from consumer import decide, escalate, poll
     from consumer.transition import transition
 
+    try:
+        prior = set(decide.current_labels(item.repo, item.number) or ()) & poll.PR_STATE_LABELS
+    except Exception:  # noqa: BLE001 -- unreadable: nothing to put back
+        prior = set()
     if not transition(item, None):
         return None
     try:
@@ -390,12 +438,23 @@ def _return_to_flow(item: Item, why: str, evidence: str) -> str | None:
                              "for a decision: it changed, so the PR is back on its normal path.")
     except Exception as e:  # noqa: BLE001
         log(f"precondition: could not record the evidence on {item.repo}#{item.number}: {e!r}")
-    poll.redispatch_pr(item.repo, item.number, evidence)
+    try:
+        dispatched = poll.redispatch_pr(item.repo, item.number, evidence)
+    except pool.AgentDeferred:
+        for state in sorted(prior):
+            transition(item, state)
+        raise
+    if dispatched is COULD_NOT_READ:  # nothing ran: the PR goes back to the state it had, and the message is redelivered
+        for state in sorted(prior):
+            transition(item, state)
+        pool.defer(f"{item.repo}#{item.number}: the PR could not be read, so it is not re-dispatched", pool.RecordUnread)
     return evidence
 
 
 def _recheck_ci(item: Item, head: str, why: str) -> str | None:
     state = checks_conclusion(item, head)
+    if state is COULD_NOT_READ:  # not "no check ran": the item is not parked over checks that may be green
+        _unread(item, f"the check runs on {head}")
     if state == "green":
         done = _return_to_flow(item, why, f"Required checks concluded green on {head}")
         return f"returned to the prosecutor and merge path: {done}" if done else None
@@ -430,7 +489,9 @@ def recommended_fleet_action(proposal: str | None) -> str | None:
 
 def take_recommended(item: Item, proposal: str | None, agent: str, outcome: str) -> str | None:
     """The decider's recommended option names a fleet action: take it (or record its wait) and return what was
-    done; None when it is a real owner choice (the proposal is then posted). Never raises."""
+    done; None when it is a real owner choice (the proposal is then posted). Never raises, except pool.AgentDeferred:
+    the action's agent never finished, or the checks it needs could not be read (pool.RecordUnread), which says
+    nothing about the owner."""
     try:
         action = recommended_fleet_action(proposal)
         if action is None:
@@ -449,6 +510,8 @@ def take_recommended(item: Item, proposal: str | None, agent: str, outcome: str)
                 return _return_to_flow(item, why, "The decider's recommended option was a retry, which the fleet "
                                                   "carries out itself")
             return "re-queued" if transition(item, STATE_READY) else None
+    except pool.AgentDeferred:
+        raise
     except Exception as e:  # noqa: BLE001
         log(f"precondition: could not act on the recommended option of {item.repo}#{item.number}: {e!r}")
     return None
@@ -460,7 +523,7 @@ def _repeats_recorded(item: Item, agent: str, outcome: str, detail: str) -> bool
         return False  # without failing identifiers a text match alone is not "identical evidence"
     from consumer import waiting
 
-    prior = (waiting.find_record(item)[1] or {}).get("failure") or {}
+    prior = (waiting.as_unknown(waiting.find_record(item)[1]) or {}).get("failure") or {}
     return (prior.get("agent") == agent and prior.get("outcome") == outcome
             and fingerprint(prior.get("detail")) == fingerprint(detail))
 
@@ -480,12 +543,20 @@ def _label_time(repo: str, number: int) -> str | None:
 
 def _has_options(comments, since: str | None = None) -> bool:
     """Only the parking comment that accompanied the current `needs-human` label counts: the newest comment at
-    or after the label event (the newest overall when the label time is unknown). Older decisions do not."""
+    or after the label event (the newest overall when the label time is unknown). Older decisions do not.
+    An owner action's re-check note is not a parking comment: when it is newest, the fleet's newest other
+    comment counts (the owner comments it re-checked do not hide that one either). Nor is the fleet's record
+    comment, which is bookkeeping: it is never read as the newest one."""
     from consumer.decision import DECISION_COMMENT_MARKER
+    from consumer.owner_only import is_recheck_note
+    from consumer.waiting import is_record_comment
 
     rows = trusted_comments(comments, owners=True)  # a stranger's comment is never the newest one
+    rows = [c for c in rows if not (trusted_comments([c]) and is_record_comment(c.get("body")))]
     if since:
         rows = [c for c in rows if (c.get("createdAt") or "") >= since]
+    if trusted_comments(rows[-1:]) and is_recheck_note(rows[-1]):
+        rows = [c for c in trusted_comments(rows) if not is_recheck_note(c)]
     if not trusted_comments(rows[-1:]):
         return False
     body = rows[-1].get("body") or ""
@@ -493,7 +564,9 @@ def _has_options(comments, since: str | None = None) -> bool:
 
 
 _NO_CAUSE = "parked without a recorded cause"
-_NEEDS_PERSON_RE = re.compile(r"Needs a person:\s*\*\*(.+?)\*\*")
+_PLACEHOLDER_CAUSE = "parked with no recorded cause"  # reroute_item()'s stand-in when there is nothing to rebuild
+# The key ends at the `**` closing the header line: a cause may hold `**` itself (a glob, a power expression).
+_NEEDS_PERSON_RE = re.compile(r"Needs a person:\s*\*\*(.+)\*\*[ \t\r]*$", re.MULTILINE)
 
 
 def _failure_from_comments(item: Item, comments=None) -> dict | None:
@@ -522,7 +595,7 @@ def _failure_from_comments(item: Item, comments=None) -> dict | None:
             # the detail follows the options block; the failure text is whatever follows the last option
             detail = re.split(r"\n\n(?=[^\n]*)", detail.split("### Option:")[-1], maxsplit=1)[-1] if "### Option:" in detail else detail
         detail = re.sub(r"\n*\(via [^)]*\)\s*$", "", waiting.sanitize_text(detail)).strip()
-        return {"agent": km.group(1), "outcome": km.group(2), "cause": (km.group(3) or "")[:200],
+        return {"agent": km.group(1), "outcome": km.group(2), "cause": escalate._cut_cause(km.group(3) or ""),
                 "at": escalate._now(), "detail": detail[:3000]}
     return None
 
@@ -544,9 +617,22 @@ def parked_by_push_refusal(item: Item, comments=None) -> bool:
         from consumer import waiting
 
         _, found = waiting.find_record(item)
-        failure = ((found or {}) if found is not waiting.RECORD_UNKNOWN else {}).get("failure") \
+        failure = ({} if waiting.unknown(found) else (found or {})).get("failure") \
             or _failure_from_comments(item, comments) or {}
         return item.kind == "issue" and is_push_refusal(failure)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def parked_by_fleet_fault(item: Item) -> bool:
+    """The item's recorded failure is a fleet fault (escalate.is_fleet_fault()): its posted options, if any, were
+    never the owner's to choose. Never raises."""
+    try:
+        from consumer import escalate, waiting
+
+        _, found = waiting.find_record(item)
+        rec = {} if waiting.unknown(found) else (found or {})
+        return escalate.is_fleet_fault(rec.get("failure"), rec.get("attempts"))
     except Exception:  # noqa: BLE001
         return False
 
@@ -586,11 +672,16 @@ def reroute_due(rec: dict | None, sha: str | None = None) -> bool:
 
 
 def _owner_answered(item: Item, comments=None) -> bool:
-    """The owner answered the item's current decision (an answer newer than the newest decision comment). Never raises."""
+    """The owner answered the item's current decision (an answer newer than the newest decision comment). Never raises.
+    Answers that cannot be read are never "not answered": that re-routes an item over an answer that may be there, so
+    this is True (the item is left alone; the next startup looks again)."""
     try:
         from consumer.owner_comments import item_answers
 
-        given = item_answers(item.repo, item.number)
+        given = item_answers(item.repo, item.number, strict=True)
+        if given is COULD_NOT_READ:
+            log(f"precondition: {item.repo}#{item.number}: its owner answers could not be read; left alone")
+            return True
         if not given:
             return False
         stamps = [c.get("createdAt") or "" for c in trusted_comments(comments)
@@ -598,26 +689,66 @@ def _owner_answered(item: Item, comments=None) -> bool:
         newest = max(a.get("at") or "" for a in given)
         return not stamps or not max(stamps) or newest >= max(stamps)
     except Exception:  # noqa: BLE001
-        return False
+        return True
 
 
-def _carries_decision(comments, key: str) -> bool:
-    """The item's newest "Needs a person:" comment already holds a decision with options under this same key."""
+def _carries_decision(comments, key: str, options: bool = True) -> bool:
+    """The item's newest "Needs a person:" comment already holds this same failure: with options, or (`options`
+    False, a fault that offers none) at all."""
+    from consumer.escalate import same_failure_key
+
     for c in reversed(trusted_comments(comments)):
         body = c.get("body") or ""
         m = _NEEDS_PERSON_RE.search(body)
         if m:
-            return " ".join(m.group(1).split()) == key and "### Option:" in body
+            return same_failure_key(" ".join(m.group(1).split()), key) and (not options or "### Option:" in body)
     return False
+
+
+def _keep_approval_ask(item: Item, key: str, detail: str, comments=None) -> str:
+    """The re-route of an approval ask (escalate.APPROVAL_ASKS): only the owner's approving review answers it, so it
+    is never resolved into a wait or put to the decider. It is posted again only when the item's newest "Needs a
+    person:" comment is not this ask (an older one offering options in its place)."""
+    from consumer import escalate
+
+    newest = next((c.get("body") or "" for c in reversed(trusted_comments(comments))
+                   if _NEEDS_PERSON_RE.search(c.get("body") or "")), "")
+    if _carries_decision(comments, key, options=False) and newest.startswith(
+            f"{escalate.ACTION_LEAD} {escalate.approval_action(key)}"):
+        return "unchanged: the item already carries this ask"
+    escalate._post(item, escalate.format_failure_comment(key, detail, kind=item.kind))
+    return "approval ask posted"
+
+
+def _is_placeholder(failure: dict) -> bool:
+    """The failure is the UNKNOWN reroute_item() records for an item with no cause: it names nothing that failed."""
+    return (failure.get("agent"), failure.get("outcome")) == ("fleet", "UNKNOWN") \
+        and str(failure.get("cause") or "").startswith(_PLACEHOLDER_CAUSE)
+
+
+def _is_owner_action(item: Item) -> bool | None:
+    """The item's own body makes it an owner action; None when the body cannot be read."""
+    from consumer import waiting
+    from consumer.owner_only import is_owner_only
+
+    row = waiting._gh_json(item.repo, ["api", f"repos/{item.repo}/issues/{item.number}"])
+    return is_owner_only(row.get("body")) if isinstance(row, dict) else None
+
+
+# reroute_item()'s outcome when its mark cannot be written: nothing runs unmarked, and the next startup looks again.
+_UNMARKED = "its re-route could not be recorded: left alone"
 
 
 def reroute_item(item: Item, comments=None) -> str:
     """Re-route one `needs-human` item through the resolution. Returns what was done. An item already re-routed is
-    re-routed again only when the deployed revision differs from the recorded one and a routing file changed."""
+    re-routed again only when the deployed revision differs from the recorded one and a routing file changed. An owner
+    action that has its question gets no new decision for the placeholder UNKNOWN failure."""
     from consumer import escalate, waiting
 
+    if not _put_back(item, _REROUTE_MARK):
+        return "its earlier re-route mark could not be put back: left alone"
     _, found = waiting.find_record(item)
-    if found is waiting.RECORD_UNKNOWN:
+    if waiting.unknown(found):
         log(f"precondition: {item.repo}#{item.number}: fleet record unreadable (UNKNOWN); left alone")
         return "record unreadable: left alone"
     rec = found or {}
@@ -631,17 +762,82 @@ def reroute_item(item: Item, comments=None) -> str:
     if not failure:
         failure = _failure_from_comments(item, comments) or {}
     if not failure and (rec.get("rerouted") or rec.get("rerouted_at_sha")):
-        waiting.update_record(item, rerouted=True, rerouted_at_sha=sha)
+        if not waiting.update_record(item, rerouted=True, rerouted_at_sha=sha):
+            return _UNMARKED
         return "already re-routed"
     if not failure:
-        waiting.update_record(item, rerouted=True, rerouted_at_sha=sha,
-                              failure={"agent": "fleet", "outcome": "UNKNOWN", "at": escalate._now(),
-                                       "cause": "parked with no recorded cause and no 'Needs a person:' comment to rebuild it from"})
-        log(f"precondition: {item.repo}#{item.number}: no recorded cause, recorded as UNKNOWN; liveness alarm reports it")
-        return "cause UNKNOWN: left to the liveness alarm"
-    waiting.update_record(item, rerouted=True, rerouted_at_sha=sha, failure=failure)
+        if not waiting.update_record(
+                item, rerouted=True, rerouted_at_sha=sha,
+                failure={"agent": "fleet", "outcome": "UNKNOWN", "at": escalate._now(),
+                         "cause": f"{_PLACEHOLDER_CAUSE} and no 'Needs a person:' comment to rebuild it from"}):
+            return _UNMARKED
+        log(f"precondition: {item.repo}#{item.number}: no recorded cause, recorded as UNKNOWN")
+        return _run_marked(item, sha, rec, lambda: _rederive(item))
+    asked = any("### Option:" in (c.get("body") or "") and _NO_CAUSE not in (c.get("body") or "")
+                for c in trusted_comments(comments))  # anywhere: a later reply or note does not take the question away
+    if item.kind == "issue" and asked and _is_placeholder(failure):
+        owners = _is_owner_action(item)
+        if owners is None:  # unmarked, so the next startup looks again
+            return "item body unreadable: left alone"
+        if owners:
+            if not waiting.update_record(item, rerouted=True, rerouted_at_sha=sha, failure=failure):
+                return _UNMARKED
+            return "owner question stands: left alone"
+    if not waiting.update_record(item, rerouted=True, rerouted_at_sha=sha, failure=failure):
+        return _UNMARKED
+    return _run_marked(item, sha, rec, lambda: _reroute_failure(item, failure, comments, rec.get("attempts")))
+
+
+def _run_marked(item: Item, sha: str, before: dict, step) -> str:
+    """Runs reroute_item()'s `step` under the mark just written for `sha`. A step cut short by a deferral (an unread
+    read, a usage limit, a drain) never finished: the mark `before` held is put back, so the next startup runs it
+    again. A put-back that cannot be written now is kept, and made before the record is next judged (_put_back())."""
+    from consumer import waiting
+
+    try:
+        return step()
+    except pool.AgentDeferred:
+        waiting.keep_record(item, expect={"rerouted": True, "rerouted_at_sha": sha},
+                            rerouted=before.get("rerouted"), rerouted_at_sha=before.get("rerouted_at_sha"))
+        raise
+
+
+# The record fields that mark a step as done: a deferral that cuts the step short puts them back.
+_REROUTE_MARK = "rerouted_at_sha"
+_BLOCKER_MARK = "stall"  # `stall.released_blockers`
+
+
+def _put_back(item: Item, field: str) -> bool:
+    """Makes the item's kept writes of `field` (a put-back that failed at the time, see retry.keep()) now, oldest
+    first: the record is not judged on the mark of a step that never finished, whether or not the check pass has
+    written it yet. False when one still cannot be made."""
+    from consumer import retry, waiting
+
+    for write in retry.kept(item):
+        if write.get("kind") == "fields" and field in write["changes"]:
+            if not waiting.write_kept(item, write):
+                return False
+            retry.drop_kept(item, lambda w, made=write: w == made)
+    return True
+
+
+def _reroute_failure(item: Item, failure: dict, comments=None, attempts=None) -> str:
+    """reroute_item()'s resolution of the item's recorded `failure`. Returns what was done. A fleet fault
+    (escalate.is_fleet_fault()) waits on the fleet's fault gap, and an item with no recorded cause is re-derived
+    (_rederive()): the decider runs for neither."""
+    from consumer import escalate, retry
+
+    if escalate.is_fleet_fault(failure, attempts):
+        cause = f"{failure.get('agent')} {failure.get('outcome')}: {failure.get('cause') or ''}".strip(" :")
+        if retry.fault(item, f"parked on a fleet fault ({cause})"):
+            return "fleet fault: waiting on the fleet fault gap"
+        return "fleet fault: its gap wait could not be recorded, left as it is"
+    if _is_placeholder(failure):
+        return _rederive(item)
     agent, outcome = failure.get("agent") or "fleet", failure.get("outcome") or "parked"
     detail = failure.get("detail") or ""
+    if (agent, outcome) in escalate.APPROVAL_ASKS:
+        return _keep_approval_ask(item, escalate._entry_key(failure), detail, comments)
     resolved = resolve(item, agent, outcome, failure.get("cause") or "", detail)
     if resolved:
         return resolved
@@ -664,19 +860,43 @@ def reroute_item(item: Item, comments=None) -> str:
         if transition(item, STATE_READY):
             return f"retry with the failing tests as evidence: {ids}"
     key = escalate._entry_key(failure) or f"{agent} {outcome}: parked without a recorded cause"
-    if _carries_decision(comments, key):
+    fault = bool(failure.get("fault"))  # escalate.fail_on_fault(): no decider, no options
+    if _carries_decision(comments, key, options=not fault):
         return "unchanged: the item already carries this decision"  # A5: nothing new to say, nothing posted
-    try:
-        proposal = escalate._decider_proposal(item, key, detail)
-    except pool.UsageLimited:  # the re-route never finished: unmarked, so it runs again on resume
-        waiting.update_record(item, rerouted=(found or {}).get("rerouted"),
-                              rerouted_at_sha=(found or {}).get("rerouted_at_sha"))
-        raise
+    proposal = None if fault else escalate._decider_proposal(item, key, detail)
     acted = take_recommended(item, proposal, agent, outcome)
     if acted:
         return acted
-    escalate._post(item, escalate.format_failure_comment(key, detail, proposal))
+    escalate._post(item, escalate.format_failure_comment(key, detail, proposal, item.kind, fault))
     return "decision options posted"
+
+
+def _rederive(item: Item) -> str:
+    """An item parked with no recorded cause: re-derived from its own body and record. Open dependencies (owner_only.
+    dependencies(): `Depends-on:` lines, recorded and dropped waits) become its wait; with none, it is left as it is
+    and logged. The decider is never asked to invent a decision for it. A body or record that cannot be read, and a
+    wait that cannot be written (waiting.UNWRITTEN), defer (pool.RecordUnread)."""
+    from consumer import owner_only, waiting
+
+    ref = f"{item.repo}#{item.number}"
+    row = waiting._gh_json(item.repo, ["api", f"repos/{item.repo}/issues/{item.number}"])
+    if not isinstance(row, dict):
+        _unread(item, "its body")
+    deps = owner_only.open_dependencies(owner_only.dependencies(item, row.get("body") or ""))
+    if not deps:
+        log(f"precondition: {ref}: no recorded cause and no open dependency to wait on: left alone")
+        return "no recorded cause and nothing to derive one from: left alone"
+    refusals: list[str] = []
+    names = ", ".join(f"{r}#{n}" for r, n in deps)
+    waited = waiting.wait_on(item, deps, "re-derived: parked with no recorded cause, waits on its open dependencies",
+                             on_refusal=refusals.append)
+    if waited is waiting.UNWRITTEN:  # a wait chain or record unread, or a failed write: not a refusal
+        pool.defer(f"{ref}: its wait on {names} could not be recorded", pool.RecordUnread)
+    if waited and not refusals:
+        log(f"precondition: {ref}: no recorded cause, waits on its open dependencies {names}")
+        return f"no recorded cause: waiting on {names}"
+    log(f"precondition: {ref}: no recorded cause, and its wait on {names} could not be recorded: left alone")
+    return "no recorded cause: its dependencies' wait could not be recorded, left alone"
 
 
 _LEGACY_OPTIONS = ("### Option: Run the step again", "### Option: Re-run", "### Option: Keep waiting 48h")
@@ -694,7 +914,7 @@ def _release_legacy(item: Item, comments) -> str | None:
     from consumer import waiting
 
     rec = waiting.find_record(item)[1]
-    rec = {} if rec is waiting.RECORD_UNKNOWN else (rec or {})
+    rec = {} if waiting.unknown(rec) else (rec or {})
     failure = rec.get("failure") or _failure_from_comments(item, comments) or {}
     reasons = " ".join([rec.get("reason") or ""] + [str(a.get("outcome") or "") for a in rec.get("attempts") or []
                                                     if isinstance(a, dict)])
@@ -709,7 +929,7 @@ def _stale_reroute(item: Item) -> bool:
         from consumer import waiting
 
         rec = waiting.find_record(item)[1]
-        if rec is waiting.RECORD_UNKNOWN or not rec or not (rec.get("rerouted") or rec.get("rerouted_at_sha")):
+        if waiting.unknown(rec) or not rec or not (rec.get("rerouted") or rec.get("rerouted_at_sha")):
             return False
         return reroute_due(rec)
     except Exception:  # noqa: BLE001
@@ -719,7 +939,8 @@ def _stale_reroute(item: Item) -> bool:
 def reroute_needs_human(repos) -> dict[str, list[str]]:
     """Once at startup: every open `needs-human` issue and PR with no DECISION options is re-routed through the
     resolution (a named condition, a gap, a running suite, else a DECISION with options). One re-route per item
-    per routing revision: the record's `rerouted_at_sha`. Never raises."""
+    per routing revision: the record's `rerouted_at_sha`. One parked on a fleet fault is re-routed even with options:
+    it waits on the fleet's fault gap. Never raises."""
     from consumer import waiting
     from consumer.issue_state import STATE_NEEDS_HUMAN
 
@@ -733,6 +954,7 @@ def reroute_needs_human(repos) -> dict[str, list[str]]:
                     continue  # unreadable: never re-routed on comments that were not seen
                 try:
                     item = Item(repo, int(row["number"]), kind)
+                    _put_back(item, _REROUTE_MARK)  # before _stale_reroute() reads it; reroute_item() retries a failed one
                     if _legacy_options(row.get("comments")):
                         freed = _release_legacy(item, row.get("comments"))
                         if freed:
@@ -741,11 +963,15 @@ def reroute_needs_human(repos) -> dict[str, list[str]]:
                             continue
                     if _has_options(row.get("comments"), _label_time(repo, int(row["number"]))) \
                             and not parked_by_push_refusal(item, row.get("comments")) \
+                            and not parked_by_fleet_fault(item) \
                             and not _stale_reroute(item):
                         continue
                     result = reroute_item(item, row.get("comments"))
                     log(f"precondition: re-routed {repo}#{item.number}: {result}")
                     out.setdefault(repo, []).append(f"#{item.number}: {result}")
+                except pool.RecordUnread as e:  # this item only: the next startup looks again
+                    pool.clear_deferred()
+                    log(f"precondition: could not re-route {repo}#{row.get('number')}: {e}")
                 except Exception as e:  # noqa: BLE001
                     log(f"precondition: could not re-route {repo}#{row.get('number')}: {e!r}")
     return out

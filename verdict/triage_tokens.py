@@ -1,6 +1,6 @@
 """Triage-verdict vocabulary. Every token is a CONFIRMED, specific finding, never a vague
-"not ready" shrug wearing different names -- an unconfident run writes no verdict line at
-all and leaves the issue untouched, same as everywhere else in this pipeline. The triage
+"not ready" shrug wearing different names. No verdict at all means the run never finished
+(consumer/no_verdict.py). The triage
 agent never applies any label itself; see consumer/triage.py's check_ready_for_triage().
 
 - READY: well-specified enough to hand to an implementer.

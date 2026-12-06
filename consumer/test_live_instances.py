@@ -1,9 +1,14 @@
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
+from consumer import closure, escalate, precondition
 from consumer import live_instances as li
 from consumer.live_instances import LiveInstance, check_instance, check_live_instances, parse_live_instances
+from consumer.test_capability_gap import FakeGitHub
+from consumer.transition import Item
 
 REPO = "o/r"
 
@@ -46,6 +51,48 @@ class ParseTest(unittest.TestCase):
 
     def test_empty_section(self):
         self.assertEqual(parse_live_instances("### Live instances\n\n### Next\n", REPO), [])
+
+
+class WaitingOnThisIssueTest(unittest.TestCase):
+    """A gap names the item waiting on it; that must not hold the gap open until the item closes."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.gh = FakeGitHub()
+        for p in (
+            mock.patch.dict(os.environ, {"FLEET_STATE_DIR": d.name}),
+            mock.patch("consumer.capability_gap.subprocess.run", self.gh.run),
+            mock.patch("consumer.capability_gap.env_for", return_value={}),
+            mock.patch("consumer.transition.transition", return_value=True),
+            mock.patch("consumer.escalate.transition", return_value=True),
+            # The waiting item is open: any prediction read off these bodies as `closes` would be unmoved.
+            mock.patch.object(li, "_run", return_value=issue("OPEN", "waiting")),
+            mock.patch.object(li, "env_for", return_value=None),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def assert_does_not_gate(self, wording):
+        body = self.gh.issues[0]["body"]
+        self.assertIn(f"- a/b#337: {wording}", body)
+        self.assertEqual(parse_live_instances(body, REPO), [])
+        self.assertIsNone(closure.live_instance_gate(body, REPO))
+
+    def test_precondition_gap_does_not_wait_for_its_waiter_to_close(self):
+        self.assertIsNotNone(precondition._file_gap(Item("a/b", 337), "CAPABILITY: x", "boom"))
+        self.assert_does_not_gate("waits on this until it closes")
+
+    def test_fault_gap_does_not_wait_for_the_deferred_item_to_close(self):
+        fault = escalate.host_resource_fault("disk space 97%")
+        self.assertIsNotNone(escalate.file_fault_gap(fault, "a/b#337"))
+        self.assert_does_not_gate("is deferred until this closes")
+
+    def test_real_closes_predictions_beside_them_stay_enforced(self):
+        body = ("### Live instances\n- a/b#1: waits on this until it closes\n- a/b#2: is deferred until this closes\n"
+                "- a/b#3: closes\n")
+        self.assertEqual([r.instance for r in closure.live_instance_gate(body, REPO)],
+                         [LiveInstance("a/b", 3, "closes")])
 
 
 class CheckTest(unittest.TestCase):

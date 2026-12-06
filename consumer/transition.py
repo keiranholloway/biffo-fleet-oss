@@ -6,7 +6,7 @@ a PR uses the issue state writer (ADR-0020 path 6) but only `waiting` and `needs
 it (a PR is WORKING under its lease with no label). Every other member of the track is removed
 in the same edit. A `state` outside the kind's existing set
 is refused before anything is written; it introduces no label, state, marker or knob. For an
-issue, `CLOSED` closes it and clears every state label it carries. `state=None` on a PR clears
+issue, `CLOSED` closes it, clears every state label it carries and drops its record's wait conditions. `state=None` on a PR clears
 its state label (a merged PR, or one being worked on, keeps none). `KEEP` writes no label: the item stays where it is.
 
 `record` is an optional callable receiving one dict per transition
@@ -73,7 +73,8 @@ def _write_issue(item: Item, label: str) -> bool:
 def _write_issue_locked(item: Item, label: str) -> bool:
     """Apply `label`, removing every other state label in one edit (unreadable labels skip the
     cleanup only). A PR is written the same way, through `gh pr edit`. A label missing afterwards
-    (absent on the repo) is escalated with a comment."""
+    (absent on the repo) is escalated with a comment; a repo whose label list cannot be read gets none (the write
+    just reports failure)."""
     from consumer import issue_state as ist
     from consumer.bounds import enforce
 
@@ -92,7 +93,12 @@ def _write_issue_locked(item: Item, label: str) -> bool:
     after = _labels_of(item)
     if after is not None and label not in after:
         ist.log(f"issue_state: {repo}#{number} LABEL NOT APPLIED: {label} missing after edit (removed: {removed}, gh ok: {ok})")
-        if _repo_has_label(repo, label) is True:
+        has_label = _repo_has_label(repo, label)
+        if has_label is None:
+            # The repo's label list could not be read: "the label does not exist" is not known, so no comment says it.
+            ist.log(f"issue_state: {repo}#{number} could not read the repo's labels, no missing-label comment")
+            return False
+        if has_label is True:
             # The repo has the label: something cleared it between the write and the read-back. Not a missing
             # label, so no comment; the write is retried once.
             ok = ist._run(args, env=env).returncode == 0
@@ -194,7 +200,7 @@ def _has_condition(item: Item) -> bool:
     """True when the item's fleet record holds a condition that can resolve: `waiting` is written only then."""
     from consumer import waiting  # lazy: waiting imports this module
 
-    rec = waiting.find_record(item)[1] or {}
+    rec = waiting.as_unknown(waiting.find_record(item)[1]) or {}
     return bool(rec.get("targets") or rec.get("events") or rec.get("checks") or rec.get("recheck_at"))
 
 
@@ -208,10 +214,22 @@ def _supersede_stall(item: Item) -> None:
         log(f"transition: {item.repo}#{item.number} stall marker not superseded: {e!r}")
 
 
-def transition(item: Item, state: str | None, record: Callable[[dict], None] | None = None) -> bool:
+def _drop_closed_waits(item: Item) -> None:
+    """A closed issue's record keeps no wait condition. Never fails the close."""
+    from consumer import waiting  # lazy: waiting imports this module
+
+    try:
+        waiting.drop_closed_waits(item)
+    except Exception as e:  # noqa: BLE001 -- the issue is closed; the startup pass drops what is left
+        log(f"transition: {item.repo}#{item.number} closed, its recorded wait not dropped: {e!r}")
+
+
+def transition(item: Item, state: str | None, record: Callable[[dict], None] | None = None,
+               handoff: bool = True) -> bool:
     """Move `item` to `state`; True if the label was applied (an issue closed, for CLOSED; for
     `state=None` on a PR: the state label is gone). Raises ValueError for an unknown kind or a
-    state not in the kind's existing label set."""
+    state not in the kind's existing label set. `handoff=False`: an issue written `ready` is not dispatched
+    now (its dispatch was deferred, and the redelivery or a later hand-off takes it)."""
     if state == KEEP:  # an outcome that writes no label: the item stays where it is
         if record is not None:
             record({"repo": item.repo, "number": item.number, "kind": item.kind, "state": state, "ok": True})
@@ -247,11 +265,12 @@ def transition(item: Item, state: str | None, record: Callable[[dict], None] | N
         ok = (_close_issue if state == CLOSED else writer or _write_issue)(item, state)
     if record is not None:
         record({"repo": item.repo, "number": item.number, "kind": item.kind, "state": state, "ok": ok})
-    if ok and item.kind == KIND_ISSUE and state == "ready" and not was_ready:
+    if ok and handoff and item.kind == KIND_ISSUE and state == "ready" and not was_ready:
         # Dispatch this very issue (never a label search, which lags the write) as a pool task.
         from consumer.poll import dispatch_ready
         dispatch_ready(item.repo, item.number)
     if ok and item.kind == KIND_ISSUE and state == CLOSED:
+        _drop_closed_waits(item)
         # A target changed: re-check every item waiting on it (consumer/waiting.py).
         from consumer import waiting
         waiting.recheck_waiters(item.repo, item.number)

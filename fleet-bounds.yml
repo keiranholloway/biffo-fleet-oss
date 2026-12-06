@@ -75,6 +75,7 @@ env_knobs:
   - "FLEET_TEST_HARNESS"
   - "FLEET_VISIBILITY_EXTEND_SECONDS"
 check_primitives:
+  - "agent_ran"
   - "delivered"
   - "edge_drops"
   - "edge_lambda_matches"

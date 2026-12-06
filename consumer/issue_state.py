@@ -135,6 +135,12 @@ def claim_ready_issue(repo_full_name: str, issue_number: int) -> bool:
     (FLEET_MAX_IN_PROGRESS_PER_REPO); a per-repo lock makes count-then-claim atomic across
     threads/processes. Flips ready -> in-progress immediately, before any LLM call.
     """
+    from consumer import retry
+    from consumer.transition import Item
+
+    if retry.holds_wait(Item(repo_full_name, issue_number)):
+        log(f"claim_ready_issue: {repo_full_name}#{issue_number} not claimed, its wait is still to be written")
+        return False
     safe = repo_full_name.replace("/", "__")
     view = current_issue_view(repo_full_name, issue_number)
     if view is None:
@@ -153,10 +159,14 @@ def claim_ready_issue(repo_full_name: str, issue_number: int) -> bool:
             return False
         from consumer import budget
 
-        if not budget.allow(repo_full_name, issue_number, "implementer"):
+        allowed = budget.allow(repo_full_name, issue_number, "implementer")
+        if allowed is budget.COULD_NOT_READ:  # left `ready` for the next claim: one item never stops the others
+            log(f"claim_ready_issue: {repo_full_name}#{issue_number} not claimed, its record could not be read")
+            return False
+        if not allowed:
             log(f"claim_ready_issue: {repo_full_name}#{issue_number} not claimed, recheck budget spent")
             return False
-        from consumer.transition import Item, transition
+        from consumer.transition import transition
 
         claimed = transition(Item(repo_full_name, issue_number), STATE_IN_PROGRESS)
         if not claimed:

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from consumer._testing import no_decider
 from consumer import budget, bounds, pool, waiting
 from consumer.routes import apply_route as real_apply_route
 
@@ -40,6 +41,7 @@ class FakeComments:
 
 class BudgetBase(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(pool.clear_deferred)  # an allowed dispatch whose agent never starts leaves its charge pending
         self.gh = FakeComments()
         g = patch("consumer.waiting._gh", side_effect=self.gh)
         g.start()
@@ -83,6 +85,7 @@ class BudgetBase(unittest.TestCase):
         budget.returned(R, N, agent, kind)
 
 
+@no_decider
 class BudgetTest(BudgetBase):
     def test_three_allowed_fourth_refused_one_comment_fifth_silent(self):
         agents = ["implementer", "verifier", "closer"]
@@ -274,6 +277,7 @@ class DispatchPointsTest(unittest.TestCase):
         allow.assert_called_with(R, N, "implementer")
 
 
+@no_decider
 class PrBudgetTest(BudgetBase):
     """The loop budget covers PRs (ADR-0020 path 6): four automatic builder dispatches on one PR,
     the fourth refused and the PR at needs-human."""
@@ -314,6 +318,7 @@ class PrBudgetTest(BudgetBase):
         self.assertEqual([t.isoformat() for t in times], ["2031-10-04T10:00:00+00:00", "2031-10-04T12:00:00+00:00"])
 
 
+@no_decider
 class FleetFaultAttemptTest(BudgetBase):
     """An attempt that ended in a fleet fault is not an attempt at the work. An
     implementer's attempt was charged, then its agent was deferred by a self-deploy drain and never started; with
@@ -477,12 +482,14 @@ class UpdateFromBaseIsProgressTest(BudgetBase):
                 patch("consumer.decide.pr_diff", return_value="diff --git a/x b/x\n"), \
                 patch("consumer.decide.env_for", return_value={}), \
                 patch("consumer.decide.merge", return_value=False), \
-                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
                 patch("consumer.decide.read_merge_state", return_value=("BLOCKED", "")), \
                 patch("consumer.decide.failed_check_details", return_value=details), \
                 patch("consumer.decide.base_branch_name", return_value="dev"), \
                 patch("consumer.decide.required_check_contexts", return_value=["Dependency Audit"]), \
                 patch("consumer.decide.behind_base", return_value=True), \
+                patch("consumer.decide.collect_trailers", return_value=[]), \
+                patch("consumer.merge_order.ahead_of", return_value=None), \
                 patch("consumer.decide.head_after_update", return_value="new"), \
                 patch("consumer.decide.update_branch", return_value=True) as update, \
                 patch("consumer.decide.post_comment"), \
@@ -497,6 +504,7 @@ class UpdateFromBaseIsProgressTest(BudgetBase):
         self.assertEqual(self.routed, [])
 
 
+@no_decider
 class ClosedBlockerIsProgressTest(BudgetBase):
     """A blocker the item waited on closing is progress, like an owner comment: a PR waited on
     its out-of-scope blocker; when the blocker closed the PR was re-dispatched with the attempt that

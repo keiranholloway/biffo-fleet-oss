@@ -1,5 +1,6 @@
-"""Decider-verdict vocabulary: OPTIONS means a full 2-4 option proposal was written; no
-verdict at all means the decider could not propose real options and nothing is posted."""
+"""Decider-verdict vocabulary: OPTIONS means the decider finished: it wrote a 2-4 option proposal
+(or an owner-action checklist), or, with no option blocks, found nothing to propose. No verdict at
+all means the run never finished (consumer/no_verdict.py)."""
 from __future__ import annotations
 
 from verdict.parse import extract_last_verdict

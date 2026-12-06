@@ -10,7 +10,7 @@
 
 A source hands the poller messages in the SQS shape (`Body`, `MessageAttributes`, `MessageId`,
 `ReceiptHandle`) and takes them back as SQS does: `delete` once handled, `extend` while a handler still
-runs, `release` to have it redelivered at once. A message that is never deleted is delivered again.
+runs, `release` to have it redelivered at once, `delay` to have it redelivered no sooner than a given time. A message that is never deleted is delivered again.
 
 boto3 is imported only when the SQS source is opened.
 """
@@ -38,6 +38,12 @@ SQS, DELIVERY_LOG = config.EVENT_SOURCES
 VISIBILITY_TIMEOUT = 1200
 BATCH = 10
 
+# SQS counts its 12-hour visibility ceiling from the receipt, not from the call that changes the timeout, and refuses
+# (never shortens) a longer one. The margin covers the time the request takes.
+SQS_MAX_IN_FLIGHT_SECONDS = 12 * 3600
+SQS_IN_FLIGHT_MARGIN_SECONDS = 60
+SQS_RECEIVED_AT = "ReceivedAt"  # added to a received message: time.monotonic() just before it was asked for
+
 # The delivery log.
 POLL_SECONDS = 20.0
 MAX_BACKOFF_SECONDS = 300.0
@@ -58,6 +64,15 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def receive_count(message: dict) -> int:
+    """How many times the source has handed this message out (SQS's ApproximateReceiveCount, a string); 1 when the
+    message does not say or says something that is not a positive number."""
+    try:
+        return max(1, int(message["Attributes"]["ApproximateReceiveCount"]))
+    except (KeyError, TypeError, ValueError):
+        return 1
+
+
 class SqsSource:
     """The ingress queue. Errors from the client propagate: the supervisor restarts the poller."""
 
@@ -73,13 +88,18 @@ class SqsSource:
         return self.queue_url
 
     def receive(self) -> list[dict]:
+        asked = time.monotonic()
         response = self.client.receive_message(
             QueueUrl=self.queue_url,
             MaxNumberOfMessages=BATCH,
             WaitTimeSeconds=20,
             MessageAttributeNames=["All"],
+            MessageSystemAttributeNames=["ApproximateReceiveCount"],
         )
-        return response.get("Messages", [])
+        messages = response.get("Messages", [])
+        for message in messages:
+            message[SQS_RECEIVED_AT] = asked
+        return messages
 
     def delete(self, message: dict) -> None:
         self.client.delete_message(QueueUrl=self.queue_url, ReceiptHandle=message["ReceiptHandle"])
@@ -92,6 +112,16 @@ class SqsSource:
     def release(self, message: dict) -> None:
         self.client.change_message_visibility(
             QueueUrl=self.queue_url, ReceiptHandle=message["ReceiptHandle"], VisibilityTimeout=0
+        )
+
+    def delay(self, message: dict, seconds: int) -> None:
+        """Hides the message for `seconds`, or for as much of that as SQS still allows this receipt."""
+        now = time.monotonic()
+        elapsed = now - message.get(SQS_RECEIVED_AT, now)
+        left = int(SQS_MAX_IN_FLIGHT_SECONDS - SQS_IN_FLIGHT_MARGIN_SECONDS - elapsed)
+        seconds = max(0, min(seconds, left))
+        self.client.change_message_visibility(
+            QueueUrl=self.queue_url, ReceiptHandle=message["ReceiptHandle"], VisibilityTimeout=seconds
         )
 
 
@@ -167,6 +197,7 @@ class DeliveryLogSource:
         self._state = self._load()
         self._hidden: dict[str, float] = {}  # guid -> not to be handed out before (in memory: a restart retries)
         self._failures: dict[str, int] = {}  # guid -> failed fetches, for the back-off
+        self._deliveries: dict[str, int] = {}  # guid -> times handed out (in memory: a restart counts again from 1)
         self._next_read = 0.0
         self._read_failures = 0
 
@@ -235,6 +266,11 @@ class DeliveryLogSource:
     def release(self, message: dict) -> None:
         with self._lock:
             self._hidden.pop(message["ReceiptHandle"], None)
+
+    def delay(self, message: dict, seconds: int) -> None:
+        with self._lock:
+            if message["ReceiptHandle"] in self._state["pending"]:
+                self._hidden[message["ReceiptHandle"]] = self.clock() + seconds
 
     # -- reading
 
@@ -331,6 +367,8 @@ class DeliveryLogSource:
             if message is not None:
                 with self._lock:
                     self._hidden[guid] = now + VISIBILITY_TIMEOUT
+                    n = self._deliveries[guid] = self._deliveries.get(guid, 0) + 1
+                message["Attributes"] = {"ApproximateReceiveCount": str(n)}
                 messages.append(message)
         return messages
 
@@ -380,6 +418,7 @@ class DeliveryLogSource:
             self._commit(state)
             self._hidden.pop(guid, None)
             self._failures.pop(guid, None)
+            self._deliveries.pop(guid, None)
 
 
 def open_source(queue_url: str | None, secret: str | None):

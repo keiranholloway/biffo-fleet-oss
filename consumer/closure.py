@@ -13,12 +13,16 @@ code needs to differ much.
 from __future__ import annotations
 from consumer.branding import PRODUCT_NAME
 
+import contextlib
 import sys
 import json
 import re
 import subprocess
+from contextvars import ContextVar
 from pathlib import Path
 
+from consumer import config, no_verdict, run_journal
+from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.live_done_when import FAIL, OWN_EVIDENCE_HEADING, RECORD_MARKER, UNJUDGEABLE, UNVERIFIABLE, record_in, unquoted_items
 from consumer.credentials import agent_env_for, env_for
@@ -126,11 +130,14 @@ def build_closure_brief(
         "(a named issue or PR closing or merging, a release, a deploy, or the fleet's own "
         "next real dispatch) and there is no real defect, add a block listing each one as "
         "`- <item> -- waits on: <target>` under a `### Pending` heading, where <target> is "
-        "the repo-qualified reference (`owner/repo#N`) for an issue or PR in any repo, "
+        "the repo-qualified reference (`owner/repo#N`) for an issue or PR in any repo, only when "
+        "the item is about that issue or PR (never as a stand-in for an event), "
         "`workflow_succeeded(<owner/repo>, <workflow file>, <sha>)` for a CI run or deploy, where <owner/repo> is "
         f"the repo that commit and workflow belong to{this_repo}, or "
-        "`release_published(<owner/repo>, <tag>)` for a release. Plain text means nothing observes the "
-        "wait, and the fleet cannot act on it. Work that "
+        "`release_published(<owner/repo>, <tag>)` for a release, or "
+        f"`agent_ran(<agent>, <sha>)` for a run of a fleet agent ({', '.join(run_journal.KINDS)}) on fleet code at or "
+        f"after `<sha>`, a commit of {config.get().fleet_repo}. Plain text means nothing observes the "
+        "wait, and the fleet cannot act on it; when no target names the event, say that it cannot be named. Work that "
         "still has to be done IN THIS REPO (e.g. a new resync PR, a code change) is NOT "
         "waiting -- nobody is dispatched to it unless the issue is re-queued; list it "
         "instead as `- <item> -- needs work in this repo: <what remains>` in the same block.\n\n"
@@ -171,7 +178,49 @@ def workflows_section(workdir: Path) -> str:
             "or a file of the repo the commit belongs to):\n" + "\n".join(lines))
 
 
-def run_closure_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None, str]:
+class CloserRun:
+    """What watching_closer() passes to the closer run inside it, and learns from it."""
+
+    def __init__(self, timeout: int):
+        self.timeout = timeout  # the run's wall-clock cap
+        self.cause: str | None = None  # why the run ended without a verdict (no_verdict.CAUSES), None if it had one
+        self.item: tuple[str, int] | None = None  # the item whose runs these are: the first one checked in the block
+
+
+_WATCHED: ContextVar[CloserRun | None] = ContextVar("closer_run", default=None)
+
+
+@contextlib.contextmanager
+def watching_closer(timeout: int):
+    """Yields the CloserRun of the closer run(s) made inside the block; the last one's end is what it holds."""
+    watched = CloserRun(timeout)
+    token = _WATCHED.set(watched)
+    try:
+        yield watched
+    finally:
+        _WATCHED.reset(token)
+
+
+@contextlib.contextmanager
+def _counted_by_watcher(repo_full_name: str, issue_number: int):
+    """Yields the wall-clock cap of a closer run on this item that the enclosing watching_closer() block's caller
+    counts and routes itself, else None. A run on another item made inside the block is not the caller's: it is
+    hidden from the block."""
+    watched = _WATCHED.get()
+    me = (repo_full_name.lower(), issue_number)
+    if watched is not None and watched.item in (None, me):
+        watched.item = me
+        yield watched.timeout
+        return
+    token = _WATCHED.set(None)
+    try:
+        yield None
+    finally:
+        _WATCHED.reset(token)
+
+
+def run_closure_check(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+                      result: dict | None = None) -> tuple[str | None, str]:
     """Runs consumer/runner/ (closer) and bin/extract_verdict.py closure from ORCHESTRATOR_HOME,
     exactly as run_prosecution() in dispatch.py does for the prosecutor -- with the
     correct GH_TOKEN for repo_full_name's owner in its environment, plus read-only
@@ -179,8 +228,14 @@ def run_closure_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[s
     bar is "you personally verified every item... not merely present", and some issues'
     own acceptance criteria live in a deployed instance's logs, not the checkout alone.
     Returns (token, full_text); `full_text` is always returned so a closure decision is
-    never reduced to a bare token nobody can audit.
+    never reduced to a bare token nobody can audit. `timeout` overrides the wall-clock cap (the
+    repo's, or the watching_closer() block's); with no token, result["cause"] names why (one of
+    no_verdict.CAUSES), and so does that block's CloserRun.
     """
+    result = {} if result is None else result
+    watched = _WATCHED.get() or CloserRun(agent_timeout_for(repo_full_name))
+    watched.cause = None
+    timeout = timeout or watched.timeout
     output_path = agent_output_path("closer")
     try:
         try:
@@ -188,12 +243,14 @@ def run_closure_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[s
                 [sys.executable, "-m", "consumer.runner", "closer", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=agent_env_for(repo_full_name),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"closure: closer {kill_reason(e, agent_timeout_for(repo_full_name))}; not retrying")
+            log(f"closure: closer {kill_reason(e, timeout)}")
+            watched.cause = result["cause"] = no_verdict.cause_of_kill(e)
             return None, killed("closer", e)
         if run.returncode != 0 or not output_path.exists():
+            watched.cause = result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the closer produced no output at all)"
 
         full_text = read_result_text(output_path)
@@ -203,6 +260,7 @@ def run_closure_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[s
             cwd=ORCHESTRATOR_HOME,
         )
         if extract.returncode != 0:
+            watched.cause = result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
         return extract.stdout.strip(), full_text
     finally:
@@ -264,13 +322,16 @@ def format_pending_comment(token: str, pending: list[tuple[str, str]], full_text
 _PENDING_ITEM_RE = re.compile(r"^- (.+?) -- waits on: .*$")
 
 
-def fetch_pending_items(repo_full_name: str, issue_number: int) -> list[str]:
-    """Item texts of the issue's most recent closer `### Pending` comment (empty on any
-    failure). Used when the wait has cleared: those items are what the verifier must observe."""
+def fetch_pending_items(repo_full_name: str, issue_number: int):
+    """Item texts of the issue's most recent closer `### Pending` comment (empty when there is none). Used when the
+    wait has cleared: those items are what the verifier must observe. COULD_NOT_READ when the comments could not be
+    read: never "no items" (the item would go to needs-human with nothing having looked)."""
     try:
         comments = fetch_raw_comments(repo_full_name, issue_number)
-    except Exception:
-        return []
+    except Exception:  # noqa: BLE001
+        return COULD_NOT_READ
+    if comments is None:
+        return COULD_NOT_READ
     for c in reversed(trusted_comments(comments)):
         body = c.get("body") or ""
         if PENDING_COMMENT_MARKER in body:
@@ -435,11 +496,14 @@ _OWNER_REOPEN_RE = re.compile(
 def owner_blocks_close(repo_full_name: str, issue_number: int) -> str | None:
     """An owner "not done" / "re-queue" comment newer than the fleet's last comment on the issue
     blocks an automatic CLOSE (an issue was once closed one minute after one). Returns
-    the blocking comment's text, or None. Never raises; unreadable comments mean no block."""
+    the blocking comment's text, or None. COULD_NOT_READ when the comments could not be read: never "no block", which
+    let the closer close over an owner's comment it had not read. Never raises."""
     from consumer.owner_comments import fetch_raw_comments, fleet_bot_login, is_fleet_comment, is_owner_comment
 
     try:
-        comments = fetch_raw_comments(repo_full_name, issue_number) or []
+        comments = fetch_raw_comments(repo_full_name, issue_number)
+        if comments is None:
+            return COULD_NOT_READ
         bot = fleet_bot_login(repo_full_name)
         last_fleet = max((c.get("createdAt") or "" for c in comments if is_fleet_comment(c, bot)), default="")
         newest = None
@@ -451,7 +515,7 @@ def owner_blocks_close(repo_full_name: str, issue_number: int) -> str | None:
             return None
         return f"@{(newest.get('author') or {}).get('login')} ({newest.get('createdAt')}): {(newest.get('body') or '').strip()}"
     except Exception:  # noqa: BLE001
-        return None
+        return COULD_NOT_READ
 
 
 def record_gate(token: str | None, full_text: str, extra_evidence: str) -> tuple[str | None, str]:
@@ -547,16 +611,26 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
     write_dispatch_status(workdir, repo_full_name, issue_number, "checking if secretly done" if quiet else "closing")
     try:
         install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
-        owner_comments_text = owner_input(Item(repo_full_name, issue_number)).section()
+        owner = owner_input(Item(repo_full_name, issue_number))
+        owner_comments_text = owner.section()
         extra_evidence = with_fleet_record(repo_full_name, issue_number, issue_body, extra_evidence)
         evidence = fleet_evidence_for(issue_title, issue_body) + default_branch_ci_evidence(
             repo_full_name, default_branch, f"{issue_title}\n{issue_body}\n{extra_evidence}")
-        token, full_text = run_closure_check(
-            workdir, build_closure_brief(issue_title, issue_body, workdir, install_status, extra_evidence, owner_comments_text,
-                                         evidence, repo_full_name=repo_full_name, wait_refusal=wait_refusal,
-                                         open_milestones=_open_milestones(repo_full_name, issue_number)),
-            repo_full_name
-        )
+        brief = build_closure_brief(issue_title, issue_body, workdir, install_status, extra_evidence, owner_comments_text,
+                                    evidence, repo_full_name=repo_full_name, wait_refusal=wait_refusal,
+                                    open_milestones=_open_milestones(repo_full_name, issue_number))
+        with _counted_by_watcher(repo_full_name, issue_number) as caller_cap, \
+                run_journal.closing(lambda: _is_epic(repo_full_name, issue_number)):  # an epic's completion check
+            settled = no_verdict.settle(
+                Item(repo_full_name, issue_number), "closer",
+                no_verdict.input_key(issue_title, issue_body, owner.inputs()),
+                lambda timeout, result: run_closure_check(workdir, brief, repo_full_name, timeout=timeout, result=result),
+                resume=no_verdict.RESUME_INTAKE if quiet else no_verdict.RESUME_CLOSER, counted_by_caller=caller_cap)
+        token, full_text = settled.value
+        if settled.waiting:
+            if not quiet:
+                post_issue_comment(repo_full_name, issue_number, format_comment(token, f"{full_text}\n\n{settled.waiting}"))
+            return settled.waiting
         said = token
         token, full_text = record_gate(token, full_text, extra_evidence)
         gated = token != said
@@ -585,6 +659,11 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
             listed = extract_gaps(full_text) or []
             if has_live_fail(extra_evidence) and all(is_live_item(gap_text) for gap_text in listed):
                 why = predates_deploy(repo_full_name, issue_number, default_branch)
+                if why is COULD_NOT_READ:  # not "does not predate": a verdict that may be about the old deploy would stand
+                    from consumer import pool
+
+                    pool.defer(f"{repo_full_name}#{issue_number}: its recorded fail and the fix's deploy could not be "
+                               "read", pool.RecordUnread)
                 if why:
                     token, predates = "UNVERIFIED", True
                     full_text = f"Counted as unverified, not as a failure: {why}.\n\n{full_text}"
@@ -613,6 +692,11 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
                     pending = None
         if token == "CLOSE":
             gate = live_instance_gate(issue_body, repo_full_name)
+            if gate is not None and any(r.unread for r in gate):  # never a fabricated "has not moved" gap
+                from consumer import pool
+
+                pool.defer(f"{repo_full_name}#{issue_number}: a live instance could not be read before a CLOSE",
+                           pool.RecordUnread)
             if gate is not None:
                 token = "NOT_CLOSE"
                 full_text = f"{gate_summary(gate)}\n\n{full_text}"
@@ -622,6 +706,11 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
                     in_repo_work = [f"live instance {r.instance.ref} has not moved as predicted ({r.instance.prediction}): {r.detail}" for r in gate]
         if token == "CLOSE":
             blocking = owner_blocks_close(repo_full_name, issue_number)
+            if blocking is COULD_NOT_READ:  # never closed over an owner comment it could not read, nor re-queued
+                from consumer import pool
+
+                pool.defer(f"{repo_full_name}#{issue_number}: its comments could not be read before a CLOSE",
+                           pool.RecordUnread)
             if blocking is not None:
                 token = "NOT_CLOSE"
                 full_text = ("The closer's verdict was CLOSE, but the owner commented that this is not done "
@@ -651,14 +740,21 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
             subject = Item(repo_full_name, issue_number)
             if targets or checks:
                 refusals: list[str] = []
-                if not waiting.wait_on(subject, targets, CLOSER_PENDING_REASON, checks=checks,
-                                       on_refusal=refusals.append) and refusals:
+                recorded = waiting.wait_on(subject, targets, CLOSER_PENDING_REASON, checks=checks,
+                                           on_refusal=refusals.append)
+                if not recorded and refusals:
                     if not wait_refusal:
                         raise _WaitRefused(refusals[0])
-                    # Refused again after its hand-back: the fleet's failure, needs-human.
-                    apply_route("closer", token, repo_full_name, issue_number,
-                                cause=f"the closer's pending wait cannot be recorded: {refusals[0]}", detail=full_text)
+                    # Refused again after its hand-back: the fleet's failure, needs-human with no options.
+                    _fleet_step_failed(repo_full_name, issue_number, token,
+                                       f"the closer's pending wait cannot be recorded: {refusals[0]}", full_text)
                     return f"{token}: pending wait refused again ({refusals[0]}), needs-human"
+                if not recorded:  # deferred (a record could not be read or written): the closer runs again later
+                    retry = waiting.wait_until(subject, CLOSER_PENDING_REASON) or waiting.hold_spent_timed_wait(subject)
+                    then = "a timed re-check runs the closer again" if retry else "no re-check could be set"
+                    post_issue_comment(repo_full_name, issue_number, format_comment(
+                        token, full_text, note=f"the wait the pending items name could not be recorded; {then}."))
+                    return f"{token}: pending wait not recorded, {then}"
                 post_issue_comment(repo_full_name, issue_number, format_pending_comment(token, pending, full_text))
                 names = targets + [f"{p}({', '.join(a)})" for p, a in checks]
                 return f"{token}: pending ({len(pending)} item(s)), waiting on {', '.join(names)}"
@@ -694,6 +790,10 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
             # A cleared closer `### Pending` wait leaves UNVERIFIED with the pending items
             # (recorded in the earlier comment, not the body) still to observe live.
             cleared = [] if (cls.live_items or cls.post_merge_items) else (met_items or fetch_pending_items(repo_full_name, issue_number))
+            if cleared is COULD_NOT_READ:
+                from consumer import pool
+
+                pool.defer(f"{repo_full_name}#{issue_number}: its Pending items could not be read", pool.RecordUnread)
             if not (cls.live_items or cls.post_merge_items or cleared):
                 # No Done-when item parsed (a format the parser does not know): the verifier still gets the issue's own
                 # live asks, else the closer's own account of what it could not observe, rather than the item going
@@ -731,7 +831,7 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
         # button). Parking every gap of a live-only issue as "not implementer work" sent real
         # defects to the owner. A gap that genuinely is provisioning comes back from the
         # implementer as COULD_NOT_COMPLETE, which routes to needs-human with its own reason.
-        if gaps and _is_epic(repo_full_name, issue_number):
+        if gaps and _is_epic_or_defer(repo_full_name, issue_number):
             # An epic's own criteria not met yet: the gap is a new milestone the epic waits on, never `ready` (the
             # implementer works milestones, not epics).
             from consumer.epic import file_gap_milestone
@@ -756,11 +856,11 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
             # never ran.
             marker = format_marker(gaps)
             if not post_issue_comment(repo_full_name, issue_number, format_requeue_comment(gaps, full_text, marker)):
-                return _not_close(repo_full_name, issue_number, issue_title, issue_body, default_branch, full_text,
-                                  extra_evidence, "the closer's gap list could not be posted, so it was not re-queued")
+                return _fleet_step_failed(repo_full_name, issue_number, "NOT_CLOSE",
+                                          "the closer's gap list could not be posted, so it was not re-queued", full_text)
             if not apply_route("closer", "GAPS", repo_full_name, issue_number):
-                return _not_close(repo_full_name, issue_number, issue_title, issue_body, default_branch, full_text,
-                                  extra_evidence, "the closer's gaps could not be re-queued: the `ready` label failed")
+                return _fleet_step_failed(repo_full_name, issue_number, "NOT_CLOSE",
+                                          "the closer's gaps could not be re-queued: the `ready` label failed", full_text)
             return f"NOT_CLOSE: {len(gaps)} gap(s), re-queued as ready, left open"
 
         if token == "NOT_CLOSE":
@@ -787,17 +887,19 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
 
 
 def _open_milestones(repo_full_name: str, issue_number: int) -> list[tuple[str, str, str]]:
-    """(ref, title, body) of each recorded milestone of an epic that is not met yet. [] for a non-epic, or on any
-    failure."""
+    """(ref, title, body) of each recorded milestone of an epic that is not met yet (a no-verdict gap it waits on is
+    no milestone). [] for a non-epic, or on any failure."""
     try:
         if not _is_epic(repo_full_name, issue_number):
             return []
         from consumer import waiting
 
         _, rec = waiting.find_record(Item(repo_full_name, issue_number))
+        rec = waiting.as_unknown(rec) or {}
+        gaps = no_verdict.gap_targets(rec)
         out = []
-        for target in (rec or {}).get("targets", []):
-            if waiting.is_met(target, repo_full_name):
+        for target in rec.get("targets", []):
+            if target in gaps or waiting.is_met(target, repo_full_name):
                 continue
             data = fetch_issue(target[0], target[1])
             if data:
@@ -836,6 +938,22 @@ def _is_epic(repo_full_name: str, issue_number: int) -> bool:
         return STATE_EPIC in (current_issue_labels(repo_full_name, issue_number) or ())
     except Exception:  # noqa: BLE001 -- no credentials for the repo: the labels are unreadable
         return False
+
+
+def _is_epic_or_defer(repo_full_name: str, issue_number: int) -> bool:
+    """_is_epic() for a step that files work by it: labels that cannot be read are never "not an epic" (an epic's gap
+    would be filed as `ready` implementer work); the step is left for redelivery (pool.RecordUnread)."""
+    from consumer import pool
+    from consumer.epic_state import STATE_EPIC, current_issue_labels
+
+    try:
+        labels = current_issue_labels(repo_full_name, issue_number)
+    except Exception:  # noqa: BLE001 -- no credentials for the repo
+        labels = None
+    if labels is None:
+        pool.defer(f"{repo_full_name}#{issue_number}: its labels could not be read, so whether it is an epic is unknown",
+                   pool.RecordUnread)
+    return STATE_EPIC in labels
 
 
 def _cannot_verify(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str, default_branch: str,
@@ -902,7 +1020,8 @@ TIMED_WAIT_NOTE = ("Nothing observable names when this result will exist, so the
 
 def _tracked_blockers(repo_full_name: str, issue_number: int, texts: list[str]) -> list[str]:
     """`owner/repo#N` of the open issues or PRs the given texts point at (not this issue, and none that waits on it):
-    something that will change, so waiting on it is an `item(...)` condition."""
+    something that will change, so waiting on it is an `item(...)` condition. A blocker that could not be read defers
+    (pool.RecordUnread), never "not open"."""
     from consumer import waiting
 
     found: list[str] = []
@@ -915,6 +1034,10 @@ def _tracked_blockers(repo_full_name: str, issue_number: int, texts: list[str]) 
                     or target[0].lower() == repo_full_name.lower() and target[1] == issue_number:
                 continue
             info = waiting.read_target(target)
+            if info is COULD_NOT_READ:  # not "not open": the blocker's wait would be missed and a person asked instead
+                from consumer import pool
+
+                pool.defer(f"{repo_full_name}#{issue_number}: {ref} could not be read", pool.RecordUnread)
             if not isinstance(info, dict) or info["state"] != "open" or waiting.reaches(target, (repo_full_name, issue_number)):
                 continue
             found.append(ref)
@@ -923,7 +1046,8 @@ def _tracked_blockers(repo_full_name: str, issue_number: int, texts: list[str]) 
 
 def _covering_item(repo_full_name: str, issue_number: int, subject: str) -> str | None:
     """`owner/repo#N` of an open issue (not this one), filed by the fleet or an owner, whose title and body cover
-    most of the significant words of the missing input (`subject`: at least three, and 60%), else None."""
+    most of the significant words of the missing input (`subject`: at least three, and 60%), else None.
+    COULD_NOT_READ when the open issues could not be read: never "nothing covers it" (the input is routed again)."""
     from consumer import waiting
 
     words = _stems(subject)
@@ -931,7 +1055,9 @@ def _covering_item(repo_full_name: str, issue_number: int, subject: str) -> str 
         return None
     rows = waiting._gh_json(repo_full_name, ["issue", "list", "--repo", repo_full_name, "--state", "open",
                                              "--limit", "100", "--json", "number,title,body,author"])
-    for row in trusted_issues(rows if isinstance(rows, list) else [], owners=True):
+    if not isinstance(rows, list):
+        return COULD_NOT_READ
+    for row in trusted_issues(rows, owners=True):
         if int(row.get("number") or 0) == issue_number:
             continue
         shared = words & _stems(f"{row.get('title') or ''} {row.get('body') or ''}")
@@ -942,16 +1068,19 @@ def _covering_item(repo_full_name: str, issue_number: int, subject: str) -> str 
 
 def _wait_on_covering_item(repo_full_name: str, issue_number: int, token: str, missing, full_text: str) -> str | None:
     """ADR-0020 A1.2: a closer or verifier `UNVERIFIED` for an input it lacks, which an open item already covers,
-    waits on that item. None when no open item covers it (the missing input then routes as before)."""
-    from consumer import waiting
+    waits on that item. None when no open item covers it (the missing input then routes as before). When the open
+    items could not be read, the step is left for redelivery (pool.RecordUnread)."""
+    from consumer import pool, waiting
 
+    ref = _covering_item(repo_full_name, issue_number, missing.observe)
+    if ref is COULD_NOT_READ:  # not "nothing covers it": outside the handler below, which would route it again
+        pool.defer(f"{repo_full_name}#{issue_number}: its open issues could not be read", pool.RecordUnread)
     try:
-        ref = _covering_item(repo_full_name, issue_number, missing.observe)
         if ref is None:
             return None
         refusals: list[str] = []
-        if not waiting.wait_on(Item(repo_full_name, issue_number), [ref], waiting.CLOSER_PENDING_REASON,
-                               on_refusal=refusals.append, until_closed=True):
+        if not waiting.wait_or_keep(Item(repo_full_name, issue_number), [ref], waiting.CLOSER_PENDING_REASON,
+                                    on_refusal=refusals.append, until_closed=True):
             return None
         post_issue_comment(repo_full_name, issue_number, format_comment(
             token, full_text, note=f"it lacks `{missing.name}` ({missing.observe}), which {ref} already covers; "
@@ -991,8 +1120,8 @@ def _wait_on_what_will_change(repo_full_name: str, issue_number: int, issue_titl
                               for i in _unmet_items(issue_body, full_text, verifier_text)]
     refusals: list[str] = []
     if targets:
-        if waiting.wait_on(subject, targets, waiting.CLOSER_PENDING_REASON, on_refusal=refusals.append,
-                           until_closed=True):
+        if waiting.wait_or_keep(subject, targets, waiting.CLOSER_PENDING_REASON, on_refusal=refusals.append,
+                                until_closed=True):
             if unmet:
                 comment = format_pending_comment("UNVERIFIED", unmet, full_text)
             else:
@@ -1080,7 +1209,8 @@ def _route_elsewhere(repo_full_name: str, issue_number: int, issue_title: str, i
                      found_by: str = "closer") -> str:
     """The remaining work belongs in other repos: each is filed in its repo (cross_repo.file_elsewhere; an epic's
     becomes a cross-repo milestone) and this issue waits on it with the closer as its next step. A repo the fleet does
-    not run, a failed filing or an unrecordable wait is `needs-human`, naming the repo."""
+    not run is `needs-human`, naming the repo; so is a failed filing or an unrecordable wait, which offers no options
+    (_fleet_step_failed())."""
     from consumer import waiting
     from consumer.cross_repo import file_elsewhere
     from consumer.repos import load_enabled_repos
@@ -1092,7 +1222,7 @@ def _route_elsewhere(repo_full_name: str, issue_number: int, issue_title: str, i
         return _not_close(repo_full_name, issue_number, issue_title, issue_body, default_branch,
                           f"The remaining work belongs in {', '.join(foreign)}, which the fleet does not run.\n\n{full_text}",
                           extra_evidence, "the remaining work belongs in a repo the fleet does not run")
-    if _is_epic(repo_full_name, issue_number):
+    if _is_epic_or_defer(repo_full_name, issue_number):
         from consumer.epic import file_gap_milestone
 
         outcomes = [file_gap_milestone(repo_full_name, issue_number, title, f"{body}\n\n<details><summary>The closer's "
@@ -1102,16 +1232,16 @@ def _route_elsewhere(repo_full_name: str, issue_number: int, issue_title: str, i
         return f"NOT_CLOSE: {len(blocks)} gap(s) in another repo, " + "; ".join(outcomes)
     refs, failed = file_elsewhere(repo_full_name, issue_number, blocks, extra_evidence, found_by=found_by)
     if failed or not refs:
-        return _not_close(repo_full_name, issue_number, issue_title, issue_body, default_branch,
-                          f"Filing the remaining work in {', '.join(failed) or 'another repo'} failed.\n\n{full_text}",
-                          extra_evidence, "filing the remaining work in another repo failed")
+        return _fleet_step_failed(repo_full_name, issue_number, "NOT_CLOSE",
+                                  "filing the remaining work in another repo failed",
+                                  f"Filing the remaining work in {', '.join(failed) or 'another repo'} failed.\n\n{full_text}")
     refusals: list[str] = []
-    if not waiting.wait_on(Item(repo_full_name, issue_number), refs, waiting.CLOSER_PENDING_REASON,
-                           on_refusal=refusals.append, until_closed=True):
-        return _not_close(repo_full_name, issue_number, issue_title, issue_body, default_branch,
-                          f"Filed {', '.join(refs)}, but the wait on it cannot be recorded: "
-                          f"{refusals[0] if refusals else 'unknown'}.\n\n{full_text}",
-                          extra_evidence, "the wait on work filed in another repo cannot be recorded")
+    if not waiting.wait_or_keep(Item(repo_full_name, issue_number), refs, waiting.CLOSER_PENDING_REASON,
+                                on_refusal=refusals.append, until_closed=True):
+        return _fleet_step_failed(repo_full_name, issue_number, "NOT_CLOSE",
+                                  "the wait on work filed in another repo cannot be recorded",
+                                  f"Filed {', '.join(refs)}, but the wait on it cannot be recorded: "
+                                  f"{refusals[0] if refusals else 'unknown'}.\n\n{full_text}")
     return f"NOT_CLOSE: remaining work filed in another repo ({', '.join(refs)}), waiting on it"
 
 
@@ -1119,36 +1249,52 @@ def _route_dev_dispatch(repo_full_name: str, issue_number: int, issue_title: str
                         full_text: str, extra_evidence: str, dispatches: list) -> str:
     """A live item needs a workflow run on dev (the closer's `### Dev workflow dispatch` blocks): the fleet dispatches
     each on `dev` with its own token and the issue waits on the runs with the closer as its next step. Anything check_target() cannot show is dev-only, a failed dispatch or an unrecordable wait is
-    `needs-human`, naming why: an issue once looped re-queueing "a human has to dispatch the workflow" to an
+    `needs-human`, naming why (the last two offer no options: _fleet_step_failed()): an issue once looped re-queueing "a human has to dispatch the workflow" to an
     implementer that cannot."""
     from consumer import dev_dispatch, paid_gate, waiting
 
-    checks, refused = [], []
+    checks, refused, failed = [], [], []  # refused: not safe or possible to dispatch; failed: the fleet's own call
     for d in dispatches:
+        bucket = refused
         why, sha = dev_dispatch.check_target(d)
+        if why is COULD_NOT_READ:  # not "no dev branch": a refusal would send the item to needs-human over a failed read
+            from consumer import pool
+
+            pool.defer(f"{repo_full_name}#{issue_number}: the dev branch or workflow of {d.repo} {d.workflow} could not "
+                       "be read", pool.RecordUnread)
         if why is None:
             # A paid workflow (one that starts an agent run or model call) needs the paid-run conditions first.
             held = paid_gate.gate_dispatch(repo_full_name, issue_number, dev_dispatch.is_paid(d))
             if held is not None:
                 return f"NOT_CLOSE: {held}"
         if why is None:
+            bucket = failed
             why, sha = dev_dispatch.dispatch(d, sha)
+            if why is COULD_NOT_READ:  # nothing was dispatched: the runs already in flight are unknown
+                from consumer import pool
+
+                pool.defer(f"{repo_full_name}#{issue_number}: the runs of {d.repo} {d.workflow} could not be read, so "
+                           "nothing is dispatched", pool.RecordUnread)
         if why is not None:
-            refused.append(f"{d.repo or '?'} {d.workflow or '?'}: {why}")
+            bucket.append(f"{d.repo or '?'} {d.workflow or '?'}: {why}")
         else:
             checks.append(("workflow_succeeded", (d.repo, d.workflow, sha)))
     if refused:
         return _not_close(repo_full_name, issue_number, issue_title, issue_body, default_branch,
                           "The fleet did not dispatch the dev workflow the closer named:\n"
-                          + "\n".join(f"- {r}" for r in refused) + f"\n\n{full_text}",
+                          + "\n".join(f"- {r}" for r in refused + failed) + f"\n\n{full_text}",
                           extra_evidence, "the dev workflow dispatch was refused")
+    if failed:
+        return _fleet_step_failed(repo_full_name, issue_number, "NOT_CLOSE", "the dev workflow dispatch failed",
+                                  "The fleet could not dispatch the dev workflow the closer named:\n"
+                                  + "\n".join(f"- {f}" for f in failed) + f"\n\n{full_text}")
     refusals: list[str] = []
-    if not waiting.wait_on(Item(repo_full_name, issue_number), [], waiting.DISPATCH_WAIT_REASON, checks=checks,
-                           on_refusal=refusals.append):
-        return _not_close(repo_full_name, issue_number, issue_title, issue_body, default_branch,
-                          f"The dev workflow ran, but the wait on it cannot be recorded: "
-                          f"{refusals[0] if refusals else 'unknown'}.\n\n{full_text}",
-                          extra_evidence, "the wait on a dispatched dev workflow cannot be recorded")
+    if not waiting.wait_or_keep(Item(repo_full_name, issue_number), [], waiting.DISPATCH_WAIT_REASON, checks=checks,
+                                on_refusal=refusals.append):
+        return _fleet_step_failed(repo_full_name, issue_number, "NOT_CLOSE",
+                                  "the wait on a dispatched dev workflow cannot be recorded",
+                                  f"The dev workflow ran, but the wait on it cannot be recorded: "
+                                  f"{refusals[0] if refusals else 'unknown'}.\n\n{full_text}")
     names = ", ".join(f"{repo} {wf} at {sha[:10]}" for _, (repo, wf, sha) in checks)
     post_issue_comment(repo_full_name, issue_number,
                        f"Dispatched on `dev`: {names}. This issue waits on the run(s); the closer runs again when they "
@@ -1161,12 +1307,59 @@ def _not_close(repo_full_name: str, issue_number: int, issue_title: str, issue_b
                full_text: str, extra_evidence: str, cause: str) -> str:
     """Not done, and not implementer work in this repo nor work it can file in another enabled repo
     (_route_elsewhere()): `needs-human` like an outcome the closer could not verify (_cannot_verify()), with the
-    closer's account of the remaining work in the record for a person to act on."""
+    closer's account of the remaining work in the record for a person to act on. A failed step of the fleet's own is
+    not this: _fleet_step_failed()."""
     return _cannot_verify(repo_full_name, issue_number, issue_title, issue_body, default_branch, "NOT_CLOSE",
                           full_text, extra_evidence, cause, use_verifier=False)
 
 
-def fetch_issue(repo_full_name: str, issue_number: int) -> dict | None:
+def _fleet_step_failed(repo_full_name: str, issue_number: int, token: str, cause: str, detail: str) -> str:
+    """A step of the fleet's own failed after the closer's run (a write, a filing, an unrecordable wait): not the
+    item's scope or approach, so `needs-human` with no options and no decider (escalate.step_fault())."""
+    from consumer.escalate import step_fault
+
+    ok = apply_route("closer", token, repo_full_name, issue_number, fault=step_fault(cause, detail))
+    return f"{token}: {cause}; {'needs-human' if ok else 'label FAILED'}, left open"
+
+
+_NOT_AN_ISSUE_RE = re.compile(r"Could not resolve to an Issue|\bHTTP 404\b")
+
+
+def _issue_answer(result: subprocess.CompletedProcess):
+    """reads.read()'s parse for `gh issue view`: the issue; None when GitHub answers that there is no such issue; else
+    COULD_NOT_READ (any other failure, or output that is not JSON)."""
+    if result.returncode != 0:
+        return None if _NOT_AN_ISSUE_RE.search(result.stderr or "") else COULD_NOT_READ
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return COULD_NOT_READ
+    return data if isinstance(data, dict) else COULD_NOT_READ
+
+
+def read_issue(repo_full_name: str, issue_number: int, fields: str):
+    """`gh issue view --json fields` of the issue as a dict; None when GitHub answers that there is no such issue;
+    COULD_NOT_READ for any other failure (no token for the owner, gh failing, output that is not JSON), tried
+    reads.TRIES times."""
+    from consumer import reads
+
+    def run():
+        try:
+            env = env_for(repo_full_name)
+        except RuntimeError:  # no token for the owner: a mint failure can be temporary
+            return None
+        return _run(["gh", "issue", "view", str(issue_number), "--repo", repo_full_name, "--json", fields], env=env)
+
+    return reads.read("issue", f"{repo_full_name}#{issue_number}", run, _issue_answer,
+                      lambda: "no credentials for the owner")
+
+
+def fetch_issue(repo_full_name: str, issue_number: int, *, strict: bool = False):
+    """{"title", "body"} of the issue, or None when it cannot be fetched (any failure). With `strict`, None is only
+    GitHub's answer that there is no such issue, and COULD_NOT_READ is any other failure (the read is tried
+    reads.TRIES times): a caller that acts on "not an issue" must pass it and defer on COULD_NOT_READ."""
+    if strict:
+        return read_issue(repo_full_name, issue_number, "title,body")
     result = _run(
         ["gh", "issue", "view", str(issue_number), "--repo", repo_full_name, "--json", "title,body"],
         env=env_for(repo_full_name),
@@ -1179,14 +1372,18 @@ def fetch_issue(repo_full_name: str, issue_number: int) -> dict | None:
         return None
 
 
-def unverified_at_merge(repo_full_name: str, pr_number: int | None) -> str:
+def unverified_at_merge(repo_full_name: str, pr_number: int | None):
     """What the prosecutor could not check when the PR merged on an UNVERIFIED verdict at HIGH confidence (its last
-    verdict comment on the PR), for the brief of the closer or verifier that now checks it; "" otherwise."""
+    verdict comment on the PR), for the brief of the closer or verifier that now checks it; "" otherwise.
+    COULD_NOT_READ when the PR's comments could not be read: never "nothing unchecked" (the closer would run without
+    what the prosecutor could not check). Callers defer."""
     from consumer.prosecutor_confidence import parse_confidence_block
 
     if not pr_number:
         return ""
     comments = fetch_raw_comments(repo_full_name, pr_number)
+    if comments is None:
+        return COULD_NOT_READ
     verdicts = [c.get("body") or "" for c in trusted_comments(comments)
                 if (c.get("body") or "").startswith("Prosecutor verdict: **")]
     if not verdicts or not verdicts[-1].startswith("Prosecutor verdict: **UNVERIFIED**"):
@@ -1213,7 +1410,12 @@ def check_closure_from_merged_pr(repo_full_name: str, pr_body: str | None, base_
     if issue_number is None:
         return "no single Refs #N issue identified in the merged PR's body -- closure check not run"
 
-    issue = fetch_issue(repo_full_name, issue_number)
+    issue = fetch_issue(repo_full_name, issue_number, strict=True)
+    if issue is COULD_NOT_READ:  # not "not an issue": the check is left for redelivery
+        from consumer import pool
+
+        pool.defer(f"{repo_full_name}#{issue_number}: the issue a merged PR refers to could not be read",
+                   pool.RecordUnread)
     if issue is None:
         return f"Refs #{issue_number}, but could not fetch it as an issue (may not be one) -- closure check not run"
 

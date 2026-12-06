@@ -74,6 +74,17 @@ def build_env(base: dict | None = None, root: str | None = None) -> dict:
     return env
 
 
+def _no_branch(item):
+    raise LookupError("no decider in this test")
+
+
+# Class or test decorators for a test whose subject is not these reads (unmocked, they now defer the step).
+# The decider cannot run, so escalate gives the fallback question.
+no_decider = mock.patch("consumer.escalate._branch_for_decider", new=_no_branch)
+# The PR a `release` route reads names no issue, so none is released.
+pr_names_no_issue = mock.patch("consumer.poll.fetch_pr", new=lambda repo, number: {})
+
+
 def row_comments(rows):
     """Patch: owner_comments.fetch_raw_comments() answers each item's comments from the `comments` of `rows`,
     standing in for the per-item REST read that follows a mocked `gh issue|pr list`."""
@@ -152,6 +163,10 @@ def main(argv: list[str]) -> int:
     os.environ.clear()
     os.environ.update(env)
     import unittest  # noqa: PLC0415
+
+    from consumer import reads  # noqa: PLC0415
+
+    reads.sleep = lambda _seconds: None  # no backoff between a failed read's tries
 
     args = argv or ["discover"]
     try:

@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import json
 import unittest
+import uuid
+from consumer._testing import no_decider
 from consumer.transition import Item
 from unittest.mock import ANY, MagicMock, patch
 from consumer import loop_breaker
@@ -87,8 +89,16 @@ def tearDownModule():
     _stop_label_patches()
 
 
+def readable_diff(case):
+    """The PR's diff reads, and differs on every read, so no verdict stored by another test is reused."""
+    p = patch("consumer.poll.pr_diff_fingerprint", side_effect=lambda *_: uuid.uuid4().hex)
+    p.start()
+    case.addCleanup(p.stop)
+
+
 class HandleMessageTest(unittest.TestCase):
     def setUp(self):
+        readable_diff(self)
         # The loop breaker keeps process-global dispatch counts; every test here dispatches the same head.
         loop_breaker.reset()
 
@@ -237,8 +247,12 @@ class HandleMessageTest(unittest.TestCase):
         mock_prosecute.assert_not_called()
 
 
+@no_decider
 class ClosureTriggerTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.budget.latest_progress", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
         p = patch("consumer.poll.verify_from_merged_pr", return_value=None)
         self.mock_verify = p.start()
         self.addCleanup(p.stop)
@@ -316,6 +330,8 @@ class ClosureTriggerTest(unittest.TestCase):
     @patch("consumer.poll.load_enabled_repos")
     @patch("consumer.poll.decide")
     @patch("consumer.poll.prosecute_pr")
+    @patch("consumer.waiting.find_record", new=lambda item: (None, None))  # a loop-breaker trip parks this PR
+    @patch("consumer.waiting.update_record", new=lambda item, **kw: True)
     def test_missing_base_ref_does_not_trigger_closure_check(self, mock_prosecute, mock_decide, mock_enabled, mock_closure):
         mock_enabled.return_value = frozenset({"owner/repo"})
         mock_prosecute.return_value = "SURVIVES"
@@ -337,6 +353,7 @@ class ClosureTriggerTest(unittest.TestCase):
 
 class AutoFixTriggerTest(unittest.TestCase):
     def setUp(self):
+        readable_diff(self)
         for target in ("consumer.poll.budget.allow", "consumer.poll.transition"):
             p = patch(target, return_value=True)
             p.start()
@@ -484,6 +501,7 @@ class AutoFixTriggerTest(unittest.TestCase):
 
 class AutoRebaseTriggerTest(unittest.TestCase):
     def setUp(self):
+        readable_diff(self)
         for target in ("consumer.poll.budget.allow", "consumer.poll.transition"):
             p = patch(target, return_value=True)
             p.start()
@@ -567,9 +585,15 @@ class AutoRebaseTriggerTest(unittest.TestCase):
 
 
 class DispatchIssueTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.triage.check_ready_for_triage", new=lambda *a, **k: "READY: labelled ready")
     @patch("consumer.poll.implement_issue")
     @patch("consumer.poll.claim_ready_issue")
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_claim_failure_never_dispatches_the_implementer(self, mock_claim, mock_implement):
         # The single-concurrency guard: a second trigger for an issue already in
         # progress (or a repo with something else in progress) must not double-dispatch.
@@ -582,6 +606,7 @@ class DispatchIssueTest(unittest.TestCase):
     @patch("consumer.poll.claim_next_ready")
     @patch("consumer.poll.implement_issue")
     @patch("consumer.poll.claim_ready_issue")
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_successful_claim_dispatches_the_implementer(self, mock_claim, mock_implement, mock_next):
         mock_claim.return_value = True
         mock_implement.return_value = "DONE: opened https://github.com/owner/repo/pull/9"
@@ -595,7 +620,19 @@ LIVE_ONLY_BODY = "## Done when\n- [ ] the verifier runs the E2E live on dev and 
 MIXED_BODY = LIVE_ONLY_BODY + "- [ ] unit tests cover the new parser\n"
 
 
+@no_decider
 class DispatchIssueLiveOnlyGuardTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.update_record", return_value=True)  # ... whose record can be written
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.poll.claim_next_ready")
     @patch("consumer.poll.implement_issue")
     @patch("consumer.poll.claim_ready_issue", return_value=True)
@@ -633,6 +670,11 @@ def _ready(n, created, labels=()):
 
 
 class ClaimNextReadyTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.poll.repo_at_capacity", return_value=False)
     @patch("consumer.poll._default_branch", return_value="main")
     @patch("consumer.poll._ready_issues_oldest_first")
@@ -687,6 +729,7 @@ class ClaimNextReadyTest(unittest.TestCase):
     @patch("consumer.poll.implement_issue", return_value="DONE: x")
     @patch("consumer.poll.claim_ready_issue", return_value=True)
     @patch("consumer.poll.claim_next_ready")
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_handoff_runs_even_if_implement_raises(self, mock_next, _claim, mock_impl):
         mock_impl.side_effect = RuntimeError("boom")
         with self.assertRaises(RuntimeError):
@@ -920,6 +963,7 @@ class HandleCheckSuiteMessageTest(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch("consumer.poll.load_enabled_repos", return_value={"owner/repo"}).start()
         patch("consumer.poll.find_merged_pr_by_sha", return_value=None).start()
+        patch("consumer.waiting.find_record", return_value=(1, {"events": [("check_suite", "abc1234")]})).start()
         patch("consumer.waiting._clear").start()
         self.state = patch("consumer.waiting.transition").start()
         self.waiting_prs = patch("consumer.waiting._open_prs_at_head",
@@ -1137,6 +1181,11 @@ class ConflictRecheckTest(unittest.TestCase):
 
 
 class DispatchIssueLiveOnlyTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_live_only_ready_issue_goes_to_verifier_not_implementer(self):
         body = "Run it.\n\n## Done when\n- [ ] live run of E2E on the target PR\n"
         with patch("consumer.poll.claim_ready_issue") as claim, \
@@ -1154,6 +1203,12 @@ class DispatchIssueProseOnlyTriageTest(unittest.TestCase):
     before the implementer is claimed, so triage's VERIFY can route it to the verifier."""
     BODY = "Run a live acceptance of the target PR 55 and then close #16."
 
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_prose_only_verify_never_reaches_implementer(self):
         with patch("consumer.triage.check_ready_for_triage", return_value="VERIFY: verified, evidence posted") as tri, \
              patch("consumer.poll.claim_ready_issue") as claim, \
@@ -1164,6 +1219,7 @@ class DispatchIssueProseOnlyTriageTest(unittest.TestCase):
         impl.assert_not_called()
         self.assertTrue(out.startswith("VERIFY"))
 
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_prose_only_ready_verdict_proceeds_to_implementer(self):
         with patch("consumer.triage.check_ready_for_triage", return_value="READY: labelled ready"), \
              patch("consumer.poll.claim_ready_issue", return_value=True), \
@@ -1186,6 +1242,12 @@ class DispatchIssueMixedWordingTriageTest(unittest.TestCase):
     issue must still be re-triaged before the implementer is claimed (a prose-only shape)."""
     BODY = "Acceptance.\n\n## Done when\n- [ ] #16 closed\n- [ ] A live E2E run of the target PR #55 passes\n"
 
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_mixed_wording_routed_to_verifier_by_triage(self):
         with patch("consumer.triage.check_ready_for_triage", return_value="VERIFY: verified") as tri, \
              patch("consumer.poll.claim_ready_issue") as claim, \
@@ -1196,6 +1258,7 @@ class DispatchIssueMixedWordingTriageTest(unittest.TestCase):
         impl.assert_not_called()
         self.assertTrue(out.startswith("VERIFY"))
 
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_mixed_wording_triage_ready_still_implements(self):
         with patch("consumer.triage.check_ready_for_triage", return_value="READY: x"), \
              patch("consumer.poll.claim_ready_issue", return_value=True), \
@@ -1204,6 +1267,7 @@ class DispatchIssueMixedWordingTriageTest(unittest.TestCase):
             dispatch_issue("o/r", 126, "t", self.BODY, "main")
         impl.assert_called_once()
 
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_title_mentions_e2e_retriages(self):
         with patch("consumer.triage.check_ready_for_triage", return_value="VERIFY: v") as tri, \
              patch("consumer.poll.claim_ready_issue") as claim:

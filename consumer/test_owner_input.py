@@ -19,11 +19,17 @@ COMMENTS = {
 }
 
 
-def fake_fetch(repo, n):
+def fake_fetch(repo, n, **_):
     return [c for c in COMMENTS.get((repo, n), []) if c["author"]["login"] != "example-fleet-bot"]
 
 
 class OwnerInputTest(unittest.TestCase):
+    def setUp(self):
+        for p in (patch("consumer.owner_comments.fetch_raw_comments", return_value=[]),
+                  patch("consumer.owner_comments._filed_from", return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_issue_includes_comments_on_its_linked_prs_oldest_first(self):
         with patch("consumer.owner_comments._linked_prs", return_value=[9]), \
                 patch("consumer.owner_comments.fetch_owner_comments", side_effect=fake_fetch), \
@@ -49,6 +55,11 @@ class OwnerInputTest(unittest.TestCase):
 
 
 class RebaserBriefTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.owner_comments.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_owner_comment_on_a_held_pr_reaches_the_rebaser_brief(self):
         with patch("consumer.owner_comments._issue_of_pr", return_value=None), \
                 patch("consumer.owner_comments.fetch_owner_comments", side_effect=fake_fetch), \

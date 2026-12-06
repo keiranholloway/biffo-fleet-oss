@@ -2,11 +2,14 @@
 
 On 2026-12-03 the limit ended every agent run at once and the fleet read each as failed work: CAPABILITY issues,
 `needs-human` parks and spent budgets that only the passing of time could clear."""
+import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -15,7 +18,9 @@ from consumer import (
     budget,
     build,
     closure,
+    config,
     decision,
+    deploy_gate,
     dispatch,
     epic,
     escalate,
@@ -23,6 +28,7 @@ from consumer import (
     loop_breaker,
     poll,
     pool,
+    precondition,
     rebase,
     triage,
     usage_limit,
@@ -33,6 +39,8 @@ from consumer.decide import ACTION_FIX
 from consumer.decision_options import parse_decision_options
 from consumer.routes import CLOSED
 from consumer.test_budget import FakeComments
+from consumer.test_poll import SECRET, attrs, sign
+from consumer.test_poll_owner_comment import comment_body
 from consumer.transition import Item
 
 R, N = "o/r", 7
@@ -46,6 +54,10 @@ def utc(*parts):
 
 def result_json(result, is_error=True, **extra):
     return json.dumps({"type": "result", "subtype": "success", "is_error": is_error, "result": result, **extra})
+
+
+class StopLoop(BaseException):
+    """Ends an endless poller loop under test."""
 
 
 class StateDir(unittest.TestCase):
@@ -256,6 +268,166 @@ class PauseTest(StateDir):
         self.assertNotIn("resumed_at", usage_limit.load())
 
 
+# ------------------------------------------------------------------ the published status
+
+class PublishStatusTest(StateDir):
+    """The one object written to the (public) dashboard bucket: at start, pause, extension, resume and check pass."""
+
+    def setUp(self):
+        super().setUp()
+        self.patched("consumer.usage_limit.ask_owner_if_due")
+        self.configured = replace(config.get(), dashboard_bucket="zz-dashboard")
+        self.config = self.patched("consumer.config.get", return_value=self.configured)
+        self.s3 = MagicMock()
+        self.patched("consumer.usage_limit._s3_client", return_value=self.s3)
+
+    def written(self):
+        return [json.loads(c.kwargs["Body"]) for c in self.s3.put_object.call_args_list]
+
+    def check_pass_once(self):
+        """One turn of the 15-minute loop."""
+        with patch("consumer.poll.time.sleep", side_effect=[None, StopLoop()]), \
+                patch("consumer.waiting.check_pass", return_value=[]) as checked, \
+                patch("consumer.liveness.scan", return_value="ok") as scanned, \
+                self.assertRaises(StopLoop):
+            poll._check_pass_loop()
+        return checked, scanned
+
+    def start_poller(self):
+        """poll.run() up to its second read of the queue."""
+        sqs = MagicMock()
+        sqs.receive_message.side_effect = [{}, StopLoop()]
+        self.addCleanup(pool.set_dispatcher, pool.get_dispatcher())
+        for target in (
+                "poll._startup_backstop_job", "poll._startup_waiting_job", "poll._check_pass_loop",
+                "poll._usage_limit_resume_job", "poll.recover_leaked_claims", "poll.touch_heartbeat",
+                "poll.load_enabled_repos", "poll._install_drain_signal_handlers", "tmp_hygiene.reap_stale",
+                "tmp_hygiene.trim_caches_daily", "tmp_hygiene.reap_literal_tmp_hourly", "self_deploy.listening",
+                "precondition.reroute_needs_human", "startup_migration.migrate_default_paths",
+                "startup_migration.migrate_in_progress_label", "edge_deploy.reconcile",
+                "gh_app.check_installation_permissions"):
+            self.patched(f"consumer.{target}")
+        self.patched("consumer.self_deploy.current_sha", return_value="sha")
+        self.patched("consumer.self_deploy.RUNNING_SHA", new=None)
+        self.patched("consumer.poll.DEPLOYED_SHA", new=None)
+        with patch.dict(sys.modules, {"boto3": MagicMock(client=MagicMock(return_value=sqs))}), \
+                self.assertRaises(StopLoop):
+            poll.run("q", "s")
+        return sqs
+
+    def test_the_object_has_exactly_three_fields_during_a_pause_and_after_the_resume(self):
+        now = utc(2026, 12, 3, 18, 30)
+        usage_limit.record_hit(usage_limit.Limit(MESSAGE, now + timedelta(hours=1)), now)
+        usage_limit.take_resume(now + timedelta(hours=1, minutes=2))
+        self.assertEqual(self.written(), [
+            {"paused": True, "reset_at": "2026-12-03T19:30:00+00:00", "hits_last_7_days": 1},
+            {"paused": False, "reset_at": None, "hits_last_7_days": 1}])
+        for call in self.s3.put_object.call_args_list:
+            self.assertEqual((call.kwargs["Bucket"], call.kwargs["Key"]), ("zz-dashboard", "fleet-status.json"))
+            self.assertEqual(call.kwargs["ContentType"], "application/json")
+
+    def test_a_pause_is_written_when_set_and_each_time_it_is_extended(self):
+        now = utc(2026, 12, 3, 18, 30)
+        self.pause_at(now, now + timedelta(hours=1))
+        self.pause_at(now + timedelta(seconds=1), now + timedelta(hours=1))  # another run of the moment: no change
+        self.assertEqual(len(self.written()), 1)
+        self.pause_at(now + timedelta(seconds=2), now + timedelta(hours=2))  # a later reset while it holds
+        self.assertEqual(self.written()[-1]["reset_at"], "2026-12-03T20:30:00+00:00")
+        usage_limit.take_resume(now + timedelta(hours=2, minutes=2))
+        again = now + timedelta(hours=2, minutes=3)
+        self.pause_at(again, again + timedelta(hours=1))  # the first run after the resume hits it again
+        self.assertEqual(len(self.written()), 4)
+        self.assertEqual(self.written()[-1],
+                         {"paused": True, "reset_at": "2026-12-03T21:33:00+00:00", "hits_last_7_days": 2})
+
+    def pause_at(self, now, reset):
+        usage_limit.record_hit(usage_limit.Limit(MESSAGE, reset), now)
+
+    def test_the_poller_writes_it_at_start(self):
+        self.start_poller()
+        self.assertEqual(self.written(), [{"paused": False, "reset_at": None, "hits_last_7_days": 0}])
+
+    def test_the_check_pass_writes_it_so_the_seven_day_count_stays_current(self):
+        old = datetime.now(UTC) - timedelta(days=8)
+        usage_limit.record_hit(usage_limit.Limit(MESSAGE, old + timedelta(hours=1)), old)
+        self.s3.reset_mock()
+        self.check_pass_once()
+        self.assertEqual(self.written(), [{"paused": False, "reset_at": None, "hits_last_7_days": 0}])
+
+    def test_nothing_is_written_when_no_bucket_is_configured(self):
+        self.config.return_value = replace(self.configured, dashboard_bucket="")
+        now = utc(2026, 12, 3, 18, 30)
+        self.pause_at(now, now + timedelta(hours=1))
+        self.pause_at(now + timedelta(seconds=1), now + timedelta(hours=2))
+        self.assertIsNotNone(usage_limit.take_resume(now + timedelta(hours=3)))
+        self.check_pass_once()
+        self.start_poller()
+        self.s3.put_object.assert_not_called()
+        usage_limit._s3_client.assert_not_called()
+
+    def test_a_failed_write_is_logged_and_does_not_stop_the_pause(self):
+        self.s3.put_object.side_effect = RuntimeError("AccessDenied")
+        out = self.dir / "out.json"
+        out.write_text(result_json(MESSAGE))
+        with patch("consumer.usage_limit.log") as logged, self.assertRaises(pool.UsageLimited):
+            usage_limit.end_of_run(out)
+        self.assertTrue(usage_limit.holds())
+        self.assert_logged(logged)
+        usage_limit.ask_owner_if_due.assert_called_once()
+
+    def test_a_failed_write_does_not_stop_the_resume(self):
+        self.s3.put_object.side_effect = RuntimeError("AccessDenied")
+        past = datetime.now(UTC) - timedelta(hours=2)
+        self.pause_at(past, past + timedelta(hours=1))
+        dispatcher = MagicMock()
+        dispatcher.take_deferred.return_value = []
+        with patch("consumer.usage_limit.log") as logged:
+            self.assertTrue(poll.resume_after_usage_limit(dispatcher))
+        dispatcher.submit.assert_called_once_with(poll._usage_limit_resume_job, [])
+        self.assert_logged(logged)
+
+    def test_a_failed_write_does_not_stop_the_check_pass(self):
+        self.patched("consumer.usage_limit._s3_client", side_effect=RuntimeError("no credentials"))
+        with patch("consumer.usage_limit.log") as logged:
+            checked, scanned = self.check_pass_once()
+        checked.assert_called_once()
+        scanned.assert_called_once()
+        self.assert_logged(logged)
+
+    def test_a_failed_write_does_not_stop_the_receive_loop(self):
+        self.s3.put_object.side_effect = RuntimeError("AccessDenied")
+        past = datetime.now(UTC) - timedelta(hours=2)
+        self.pause_at(past, past + timedelta(hours=1))  # due: the loop's first turn resumes, and publishes
+        self.s3.reset_mock()
+        with patch("consumer.usage_limit.log") as logged:
+            sqs = self.start_poller()
+        self.assertEqual(sqs.receive_message.call_count, 2)
+        self.assertEqual(self.s3.put_object.call_count, 2)  # at start and on that resume
+        self.assert_logged(logged)
+
+    def assert_logged(self, logged):
+        lines = [c.args[0] for c in logged.call_args_list]
+        self.assertTrue(any("could not publish fleet-status.json" in line for line in lines), lines)
+
+
+class TerraformPublishGrantTest(unittest.TestCase):
+    """CI validates the module; this holds the grant to the one key the poller writes."""
+
+    def test_the_consumer_policy_may_put_only_the_status_object_and_only_with_a_bucket(self):
+        module = Path(__file__).resolve().parent.parent / "deploy" / "terraform"
+        main = (module / "main.tf").read_text()
+        policy = main[main.index('data "aws_iam_policy_document" "consumer"'):
+                      main.index('resource "aws_iam_policy" "consumer"')]
+        self.assertEqual(main.count('"s3:'), 1)
+        grant = policy[policy.index('dynamic "statement"'):]
+        self.assertIn('for_each = var.dashboard_bucket == "" ? [] : [var.dashboard_bucket]', grant)
+        self.assertIn('actions   = ["s3:PutObject"]', grant)
+        self.assertIn(f'resources = ["arn:aws:s3:::${{statement.value}}/{usage_limit.STATUS_KEY}"]', grant)
+        variables = (module / "variables.tf").read_text()
+        declared = variables[variables.index('variable "dashboard_bucket"'):]
+        self.assertIn('default     = ""', declared[:declared.index("\n}")])
+
+
 # ------------------------------------------------------------------ not an attempt, for every agent
 
 class FakeGh:
@@ -292,13 +464,14 @@ class FakeGh:
         return subprocess.CompletedProcess(args, 0, out, "")
 
 
-class EveryAgentTest(StateDir):
-    """A run ending with the usage-limit message charges no attempt, files no issue, sets no `needs-human` and
-    leaves the item in the state it was claimed from."""
+class AgentWorld(StateDir):
+    """The real dispatch paths over a fake GitHub (`self.gh`) and checkouts: each agent run that starts is noted in
+    `self.ran` and ends with `self.output`, by default the usage-limit message."""
 
     def setUp(self):
         super().setUp()
         self.ran = []
+        self.output = result_json(MESSAGE)
         self.record = FakeComments()
         self.patched("consumer.waiting._gh", side_effect=self.record)
         self.patched("consumer.budget.latest_progress", return_value=None)
@@ -307,7 +480,7 @@ class EveryAgentTest(StateDir):
         for module in (triage, closure, verify, dispatch):
             self.patched(f"{module.__name__}.agent_env_for", return_value={})
         # the evening of the incident: the reset is two hours away
-        self.patched("consumer.usage_limit._now", return_value=utc(2026, 12, 3, 18, 30))
+        self.clock = self.patched("consumer.usage_limit._now", return_value=utc(2026, 12, 3, 18, 30))
         self.patched("consumer.dispatch._run_bounded", side_effect=self.bounded)
         self.patched("subprocess.run", side_effect=lambda *a, **k: self.gh(*a, **k))
         work = self.dir / "work"
@@ -328,9 +501,14 @@ class EveryAgentTest(StateDir):
     def bounded(self, args, cwd, env, timeout):
         if dispatch._is_agent_run(args):
             self.ran.append(args[3])
-            Path(args[5]).write_text(result_json(MESSAGE))
+            Path(args[5]).write_text(self.output)
             return subprocess.CompletedProcess(args, 0, "", "")
         return self.gh(args)
+
+
+class EveryAgentTest(AgentWorld):
+    """A run ending with the usage-limit message charges no attempt, files no issue, sets no `needs-human` and
+    leaves the item in the state it was claimed from."""
 
     def pr(self, **extra):
         return {"state": "OPEN", "labels": [], "headRefOid": SHA, "headRefName": "fleet/issue-7",
@@ -409,6 +587,565 @@ class EveryAgentTest(StateDir):
         with self.assertRaises(pool.UsageLimited):
             escalate.decide(Item(R, N), context="c", reserved="r", fallback_comment="d")
         self.assertEqual((self.gh.writes, self.gh.label_adds), ([], []))
+
+
+class PausedDispatcherWorld(AgentWorld):
+    """AgentWorld in the poller: a dispatcher is set, so a held pause starts no agent."""
+
+    def setUp(self):
+        super().setUp()
+        self.patched("consumer.tmp_hygiene.guard_dispatch", return_value=True)
+        self.dispatcher = pool.Dispatcher(1)
+        self.addCleanup(self.dispatcher.drain)
+        previous = pool.get_dispatcher()
+        pool.set_dispatcher(self.dispatcher)
+        self.addCleanup(pool.set_dispatcher, previous)
+
+    def resume(self):
+        self.clock.return_value = utc(2026, 12, 3, 20, 53)
+        self.assertIsNotNone(usage_limit.take_resume())
+        pool.clear_deferred()
+
+
+class FailedDeployTest(PausedDispatcherWorld):
+    """A failed deploy routed during a usage limit keeps its wait: with the checks gone and no failure recorded,
+    the re-check after the resume found nothing left to wait for and released it as a successful deploy."""
+
+    CHECK = ("workflow_succeeded", (R, "deploy.yml", SHA))
+
+    def setUp(self):
+        super().setUp()
+        self.patched("consumer.waiting._validate_checks")  # it probes GitHub for the repo and workflow
+        self.patched("consumer.waiting.check_met", return_value=waiting.FAILED)
+        self.released = self.patched("consumer.deploy_gate.release_after_deploy", return_value="verified")
+        self.gh = FakeGh(["waiting"])
+        self.item = Item(R, N)
+        self.assertTrue(waiting._write_record(self.item, None, [], deploy_gate.wait_reason(9, "main"),
+                                              checks=[self.CHECK]))
+
+    def assert_wait_kept(self):
+        record = self.record.record()
+        self.assertEqual((record["checks"], record["reason"]), ([self.CHECK], deploy_gate.wait_reason(9, "main")))
+        self.assertNotIn("failure", record)
+        self.assertEqual((self.gh.labels, self.gh.writes, self.gh.label_adds), ({"waiting"}, [], []))
+
+    def fails_after_the_resume(self):
+        self.resume()
+        # a verdict with no usable proposal: a run with no verdict line waits on a fleet gap instead (no_verdict)
+        self.output = result_json("no proposal\nVERDICT: OPTIONS", is_error=False)
+        self.assertIn("deploy failed, needs-human", waiting._revalidate(self.item))
+        record = self.record.record()
+        self.assertEqual(record["failure"]["agent"], "deploy")
+        self.assertNotIn("checks", record)
+        self.assertEqual(self.gh.labels, {"needs-human"})
+        self.released.assert_not_called()
+
+    def test_during_a_held_pause(self):
+        self.pause(timedelta(hours=2, minutes=20), utc(2026, 12, 3, 18, 30))
+        self.assertIn("deferred (usage limit)", waiting._revalidate(self.item))
+        self.assertEqual(self.ran, [])
+        self.assert_wait_kept()
+        self.fails_after_the_resume()
+
+    def test_when_the_decider_hits_the_limit(self):
+        with self.assertRaises(pool.UsageLimited):
+            waiting.recheck(self.item)
+        self.assertEqual(self.ran, ["decider"])
+        pool.clear_deferred()
+        self.assert_wait_kept()
+        self.fails_after_the_resume()
+
+
+class RetryCutByTheLimitTest(PausedDispatcherWorld):
+    """The decider's recommended option is a retry the fleet runs itself: a limit that cuts that run short is no
+    owner decision. The PR keeps the state it had and nothing marks the work as tried."""
+
+    PROPOSAL = "proposal"
+
+    def setUp(self):
+        super().setUp()
+        self.gh = FakeGh(["needs-human"])
+        self.item = Item(R, N, "pr")
+        self.patched("consumer.escalate._decider_proposal", return_value=self.PROPOSAL)
+        self.patched("consumer.precondition.recommended_fleet_action", return_value="retry")
+        pr = {"state": "OPEN", "labels": [], "headRefOid": SHA, "headRefName": "fleet/issue-7",
+              "baseRefName": "main", "title": "t", "body": "Refs #7"}
+        self.patched("consumer.poll.fetch_pr", return_value=pr)
+        self.patched("consumer.poll._live_head", return_value=SHA)
+        self.patched("consumer.poll.pr_diff_fingerprint", return_value="f")
+        self.patched("consumer.waiting._pr_head_sha", return_value=None)
+        self.posted = self.patched("consumer.escalate._post", return_value=True)
+
+    def assert_nothing_asked(self):
+        self.assertEqual(self.ran, ["prosecutor"])
+        self.assertEqual(self.gh.labels, {"needs-human"})
+        self.assertFalse([c for c in self.posted.call_args_list if "Needs a person" in c.args[1]])
+
+    def test_fail_records_its_failure_unsettled_so_it_is_asked_again(self):
+        with self.assertRaises(pool.UsageLimited):
+            escalate.fail(self.item, "implementer", "ERROR", "it raised")
+        self.assert_nothing_asked()
+        self.assertIs((self.record.record() or {})["failure"]["settled"], False)
+
+    def test_a_reroute_is_not_marked(self):
+        failure = {"agent": "merge", "outcome": "X", "cause": "c"}
+        waiting.update_record(self.item, failure=failure)
+        with self.assertRaises(pool.UsageLimited):
+            precondition.reroute_item(self.item, [])
+        self.assert_nothing_asked()
+        self.assertNotIn("rerouted", self.record.record())
+        self.assertNotIn("rerouted_at_sha", self.record.record())
+
+    def test_a_closed_blocker_is_not_used_up(self):
+        self.patched("consumer.waiting.read_target", return_value={"state": "closed"})
+        self.patched("consumer.waiting.is_met", return_value=True)
+        with self.assertRaises(pool.UsageLimited):
+            precondition.resolve(self.item, "merge", "X", detail="### Blocked by\nCondition: item(o/r#9)")
+        self.assert_nothing_asked()
+        self.assertFalse((self.record.record().get("stall") or {}).get("released_blockers"))
+
+
+class CutOffPlannerWorld(PausedDispatcherWorld):
+    """Triage answers EPIC and the planner it dispatches hits the limit."""
+
+    def setUp(self):
+        super().setUp()
+        self.target = (R, N)
+        self.gh = FakeGh([])
+        self.outputs = {"triage": result_json("an epic\nVERDICT: EPIC", is_error=False)}
+        self.patched("consumer.waiting.load_enabled_repos", return_value=[R])
+        self.patched("consumer.waiting.read_target", side_effect=lambda t: {
+            "state": "open", "labels": sorted(self.gh.labels), "is_pr": False})
+        self.patched("consumer.waiting._gh_json", return_value={"title": "A thing", "body": "Do it.",
+                                                               "default_branch": "main"})
+        self.patched("consumer.poll.issue_author_trusted", return_value=(True, ""))
+        self.patched("consumer.poll.check_issue_closure", return_value="NONE")
+        self.patched("consumer.poll.waiting.migrate_issue", return_value=False)
+        self.patched("consumer.liveness.is_liveness_issue", return_value=False)
+        self.addCleanup(waiting.forget_entries)
+        self.addCleanup(waiting._to_triage.clear)
+        waiting.forget_entries()
+
+    def bounded(self, args, cwd, env, timeout):
+        if dispatch._is_agent_run(args):
+            self.output = self.outputs.get(args[3], result_json(MESSAGE))
+        elif str(args[1]).endswith("extract_verdict.py"):
+            token = json.loads(Path(args[3]).read_text())["result"].rsplit("VERDICT: ", 1)[1]
+            return subprocess.CompletedProcess(args, 0, token, "")
+        return super().bounded(args, cwd, env, timeout)
+
+    def idle(self):
+        self.assertTrue(poll._wait_idle(self.dispatcher, 10))
+
+    def run_resume(self):
+        self.clock.return_value = utc(2026, 12, 3, 20, 53)
+        with patch("consumer.waiting.recheck_all_waiting", return_value=[]), \
+                patch("consumer.waiting.retry_depth_refusals", return_value=[]), \
+                patch("consumer.verify.reevaluate_unjudged_items", return_value=[]), \
+                patch("consumer.poll._startup_backstop_job"), \
+                patch("consumer.precondition.reroute_needs_human"):
+            self.assertTrue(poll.resume_after_usage_limit(self.dispatcher))
+            self.idle()
+
+
+class TargetReposOfACutOffPlannerTest(CutOffPlannerWorld):
+    """Only triage's findings name the other repo: the planner run again after the resume is given it too."""
+
+    OTHER = "o/elsewhere"
+
+    def setUp(self):
+        super().setUp()
+        self.briefs = []
+        self.outputs["triage"] = result_json(f"an epic, partly in {self.OTHER}\nVERDICT: EPIC", is_error=False)
+        self.patched("consumer.epic.load_enabled_repos", return_value={R, self.OTHER})
+
+    def bounded(self, args, cwd, env, timeout):
+        if dispatch._is_agent_run(args) and args[3] == "planner":
+            self.briefs.append(args[4])
+        return super().bounded(args, cwd, env, timeout)
+
+    def test_every_run_again_is_given_the_same_target_repos(self):
+        self.assertEqual(waiting.enter_stateless([self.target]), [self.target])
+        self.idle()
+        self.run_resume()  # hits the limit again
+        self.outputs["planner"] = result_json("### Milestone: one\nbody\nVERDICT: PLAN", is_error=False)
+        self.clock.return_value = utc(2026, 12, 3, 21, 0)  # past the extended pause
+        self.assertIsNotNone(usage_limit.take_resume())
+        pool.clear_deferred()
+        waiting.resume_unplanned_epics()
+        self.assertEqual(self.ran, ["triage", "planner", "planner", "planner"])
+        for brief in self.briefs:
+            self.assertIn(f"- {self.OTHER}\n", brief)
+        self.assertEqual(usage_limit.remembered_epics(), [])
+        self.assertEqual(usage_limit.remembered_targets(R, N), [])
+
+
+class StatelessEpicPlannerTest(CutOffPlannerWorld):
+    """A stateless issue others wait on, triaged EPIC, whose planner hits the limit: it carries `epic`, so
+    enter_stateless() never sends it again and no message exists for it. Its planner runs after the resume."""
+
+    def cut_off(self):
+        self.assertEqual(waiting.enter_stateless([self.target]), [self.target])
+        self.idle()
+        self.assertEqual(self.ran, ["triage", "planner"])
+        self.assertTrue(usage_limit.holds())
+        self.assertEqual(self.gh.labels, {"epic"})
+        self.assertEqual(usage_limit.remembered_epics(), [self.target])
+        self.ran.clear()
+
+    def test_the_planner_runs_after_the_resume(self):
+        self.cut_off()
+        self.outputs["planner"] = result_json("### Milestone: one\nbody\nVERDICT: PLAN", is_error=False)
+        self.run_resume()
+        self.assertEqual(self.ran, ["planner"])
+        self.assertEqual(self.gh.labels, {"epic", "needs-human"})
+        self.assertEqual(usage_limit.remembered_epics(), [])
+
+    def test_a_planner_that_hits_it_again_stays_remembered(self):
+        self.cut_off()
+        self.run_resume()
+        self.assertEqual(self.ran, ["planner"])
+        self.assertTrue(usage_limit.holds())
+        self.assertEqual(usage_limit.remembered_epics(), [self.target])
+
+    def test_a_poller_started_during_the_pause_keeps_it_until_the_pause_ends(self):
+        self.cut_off()
+        waiting.forget_entries()  # a restart: only the record in the state directory is left
+        waiting.resume_unplanned_epics()
+        self.assertEqual((self.ran, usage_limit.remembered_epics()), ([], [self.target]))
+
+    def test_an_epic_that_has_a_state_by_then_is_forgotten(self):
+        self.cut_off()
+        self.gh.labels = {"epic", "needs-human"}
+        self.run_resume()
+        self.assertEqual((self.ran, usage_limit.remembered_epics()), ([], []))
+
+
+class ReadyEpicPlannerTest(CutOffPlannerWorld):
+    """A `ready` issue whose pre-claim re-triage answers EPIC and whose planner hits the limit: the hand-off has no
+    message and claim_next_ready() skips an epic. It stays `ready` and its planner runs after the resume."""
+
+    def setUp(self):
+        super().setUp()
+        self.gh = FakeGh(["ready"])
+        self.patched("consumer.poll._default_branch", return_value="main")
+        self.patched("consumer.closure_gaps.fetch_requeued_gaps", return_value=[])
+
+    def cut_off(self):
+        self.assertIsNone(poll.claim_next_ready(R, "transition", only=N))
+        self.assertEqual(self.ran, ["triage", "planner"])
+        self.assertTrue(usage_limit.holds())
+        self.assertEqual(self.gh.labels, {"epic", "ready"})
+        self.assertEqual(usage_limit.remembered_epics(), [self.target])
+        self.ran.clear()
+        pool.clear_deferred()
+
+    def redeliver(self):
+        return poll.dispatch_issue(R, N, "A thing", "Do it.", "main")
+
+    def planned(self):
+        self.outputs["planner"] = result_json("### Milestone: one\nbody\nVERDICT: PLAN", is_error=False)
+
+    def test_the_planner_runs_after_the_resume(self):
+        self.cut_off()
+        self.planned()
+        self.run_resume()
+        self.assertEqual(self.ran, ["planner"])
+        self.assertEqual(self.gh.labels, {"epic", "needs-human"})
+        self.assertEqual(usage_limit.remembered_epics(), [])
+
+    def test_a_poller_started_after_the_pause_runs_it(self):
+        self.cut_off()
+        self.planned()
+        self.clock.return_value = utc(2026, 12, 3, 20, 53)
+        waiting.resume_unplanned_epics()
+        self.assertEqual(self.ran, ["planner"])
+        self.assertEqual(self.gh.labels, {"epic", "needs-human"})
+
+    def test_a_planner_that_hits_it_again_stays_remembered(self):
+        self.cut_off()
+        self.run_resume()
+        self.assertEqual(self.ran, ["planner"])
+        self.assertEqual(self.gh.labels, {"epic", "ready"})
+        self.assertEqual(usage_limit.remembered_epics(), [self.target])
+
+    def test_a_redelivered_message_leaves_the_planner_to_the_record(self):
+        self.cut_off()
+        self.clock.return_value = utc(2026, 12, 3, 20, 53)
+        self.assertIn("usage limit", self.redeliver())
+        self.assertEqual(self.ran, [])
+
+    def test_a_triage_that_hits_it_remembers_no_planner(self):
+        self.outputs["triage"] = result_json(MESSAGE)
+        self.assertIsNone(poll.claim_next_ready(R, "transition", only=N))
+        self.assertEqual((self.ran, self.gh.labels), (["triage"], {"ready"}))
+        self.assertEqual(usage_limit.remembered_epics(), [])
+
+
+class AnsweredEpicPlannerTest(CutOffPlannerWorld):
+    """A `needs-human` issue holding an unacted owner answer, released at startup: triage answers EPIC and the planner
+    hits the limit. Later release passes skip an epic and no message exists, so the planner runs from the record."""
+
+    WAIT = (R, 99)
+
+    def setUp(self):
+        super().setUp()
+        self.gh = FakeGh(["needs-human"])
+        self.item = Item(R, N)
+        info = {"title": "A thing", "body": "Do it.", "default_branch": "main"}
+        self.patched("consumer.waiting._gh_json", side_effect=lambda repo, args: (
+            [{"number": N, "labels": [{"name": n} for n in sorted(self.gh.labels)]}]
+            if args[:2] == ["issue", "list"] else info))
+        self.patched("consumer.poll.load_enabled_repos", return_value=[R])
+        self.patched("consumer.poll._issue_row", return_value=info)
+        self.patched("consumer.owner_comments.item_answers", return_value=[
+            {"body": "Split it up.", "at": "2026-12-03T17:00:00+00:00", "option": None}])
+
+    def release_entry(self):
+        return [a for a in (self.record.record() or {}).get("attempts") or []
+                if a.get("release") == poll.ANSWER_RELEASE_KEY]
+
+    def cut_off(self):
+        self.assertEqual(poll._release_answered_items(), [])
+        self.assertEqual(self.ran, ["triage", "planner"])
+        self.assertTrue(usage_limit.holds())
+        self.assertEqual(self.gh.labels, {"epic", "needs-human"})
+        self.assertEqual(usage_limit.remembered_epics(), [self.target])
+        self.assertNotIn("done", self.release_entry()[0])
+        self.ran.clear()
+        pool.clear_deferred()
+
+    def planned(self):
+        self.outputs["planner"] = result_json("### Milestone: one\nbody\nVERDICT: PLAN", is_error=False)
+
+    def assert_planned_once(self):
+        self.assertEqual(self.ran, ["planner"])
+        self.assertEqual(self.gh.labels, {"epic", "needs-human"})
+        self.assertEqual(usage_limit.remembered_epics(), [])
+        self.assertTrue(self.release_entry()[0].get("done"))
+        self.assertEqual(poll._release_answered_items(), [])
+        self.assertEqual(self.ran, ["planner"])
+
+    def test_the_planner_runs_after_the_resume(self):
+        self.cut_off()
+        self.planned()
+        self.run_resume()
+        self.assert_planned_once()
+
+    def test_a_poller_restarted_during_the_pause_still_runs_it(self):
+        self.cut_off()
+        waiting.forget_entries()  # a restart: only the records on disk and on GitHub are left
+        restarted = pool.Dispatcher(1)
+        self.addCleanup(restarted.drain)
+        pool.set_dispatcher(restarted)
+        self.dispatcher = restarted
+        waiting.resume_unplanned_epics()  # the new poller's startup passes, while the pause holds
+        self.assertEqual(poll._release_answered_items(), [])
+        self.assertEqual((self.ran, usage_limit.remembered_epics()), ([], [self.target]))
+        self.planned()
+        self.run_resume()
+        self.assert_planned_once()
+
+    def test_a_poller_started_after_the_pause_runs_it(self):
+        self.cut_off()
+        self.planned()
+        self.clock.return_value = utc(2026, 12, 3, 20, 53)
+        waiting.resume_unplanned_epics()
+        self.assert_planned_once()
+
+    def test_a_planner_that_hits_it_again_stays_remembered(self):
+        self.cut_off()
+        self.run_resume()
+        self.assertEqual(self.ran, ["planner"])
+        self.assertTrue(usage_limit.holds())
+        self.assertEqual(usage_limit.remembered_epics(), [self.target])
+        self.ran.clear()
+        self.planned()
+        self.clock.return_value = utc(2026, 12, 3, 21, 0)  # past the extended pause
+        self.assertIsNotNone(usage_limit.take_resume())
+        pool.clear_deferred()
+        waiting.resume_unplanned_epics()
+        self.assert_planned_once()
+
+    def test_the_waits_the_answer_superseded_do_not_come_back(self):
+        self.assertTrue(waiting._write_record(self.item, None, [self.WAIT], "old wait"))
+        with patch("consumer.waiting.open_waits", return_value=[]):
+            self.cut_off()
+        self.assertEqual(self.record.record()["targets"], [self.WAIT])
+        self.planned()
+        self.run_resume()
+        self.assertEqual(self.record.record().get("targets", []), [])
+
+    def test_an_epic_that_moved_on_is_forgotten(self):
+        self.cut_off()
+        self.gh.labels = {"epic", "waiting"}
+        self.run_resume()
+        self.assertEqual((self.ran, usage_limit.remembered_epics()), ([], []))
+        self.assertEqual(usage_limit.load().get("answered", []), [])
+
+
+class LoopBreakerDeciderTest(PausedDispatcherWorld):
+    """The loop breaker's decider hits the limit: the item is not parked, keeps the state it was claimed from and is
+    handled after the resume."""
+
+    BODY = "### Done-when\n- [ ] Add the function and its unit test"
+
+    def setUp(self):
+        super().setUp()
+        self.patched("consumer.escalate.item_context", return_value="c")
+
+    def fill(self, kind, head):
+        for _ in range(loop_breaker.MAX_DISPATCHES):
+            loop_breaker.count(R, N, kind, head)
+
+    def dispatch(self):
+        with patch("consumer.liveness.is_liveness_issue", return_value=False), \
+                patch("consumer.closure_gaps.fetch_requeued_gaps", return_value=["gap"]), \
+                patch("consumer.live_done_when.needs_live_retriage", return_value=False):
+            try:
+                return poll.dispatch_issue(R, N, "A thing", self.BODY, "main", handoff=False)
+            finally:  # the write back to `ready` hands the issue off in the pool: let that finish first
+                self.assertTrue(poll._wait_idle(self.dispatcher, 10))
+
+    def test_a_looped_issue_goes_back_to_ready_and_is_parked_after_the_resume(self):
+        self.gh = FakeGh(["ready"])
+        self.fill("issue", hashlib.sha256(self.BODY.encode()).hexdigest()[:12])
+        with self.assertRaises(pool.UsageLimited):
+            self.dispatch()
+        self.assertEqual(self.ran, ["decider"])
+        self.assertTrue(usage_limit.holds())
+        self.assertEqual(self.gh.labels, {"ready"})
+        self.assertEqual(self.gh.writes, [])
+        self.assertNotIn("failure", self.record.record() or {})
+        self.resume()
+        self.ran.clear()
+        # a verdict with no usable proposal: a run with no verdict line waits on a fleet gap instead (no_verdict)
+        self.output = result_json("no proposal\nVERDICT: OPTIONS", is_error=False)
+        self.assertTrue(self.dispatch().startswith("LOOP:"))
+        self.assertEqual(self.ran, ["decider"])
+        self.assertEqual(self.gh.labels, {"needs-human"})
+        self.assertEqual(self.record.record()["failure"]["agent"], "loop-breaker")
+
+    def dispatch_pr(self):
+        pr = {"state": "OPEN", "labels": [], "headRefOid": SHA, "headRefName": "b", "title": "t", "body": ""}
+        with patch("consumer.poll.fetch_pr", return_value=pr):
+            return poll.dispatch_pr(R, N, SHA, "b", "t", "", "main")
+
+    def test_a_looped_pr_is_remembered(self):
+        self.gh = FakeGh([])
+        self.fill("pr", SHA)
+        with self.assertRaises(pool.UsageLimited):
+            self.dispatch_pr()
+        self.assertEqual((self.gh.labels, self.gh.label_adds), (set(), []))
+        self.assertEqual(usage_limit.load()["prs"], [[R, N]])
+
+    def test_a_loop_found_on_a_recorded_recheck_is_remembered(self):
+        self.gh = FakeGh([])
+        for _ in range(loop_breaker.MAX_DISPATCHES - 1):
+            loop_breaker.count(R, N, "pr", SHA)
+        pending = (R, N, SHA, "b", "t", "", "main", "webhook", False)
+        with patch("consumer.poll._dispatch_pr", return_value=None), \
+                patch("consumer.poll._take_recheck", side_effect=[None, pending]), \
+                patch("consumer.poll._stateless_open", return_value=True):
+            self.dispatch_pr()
+        self.assertEqual(self.ran, ["decider"])
+        self.assertTrue(pool.deferred_on_this_thread())
+        self.assertEqual((self.gh.labels, self.gh.label_adds), (set(), []))
+        self.assertEqual(usage_limit.load()["prs"], [[R, N]])
+
+
+class RefusedWaitDuringAPauseTest(PausedDispatcherWorld):
+    """A refused wait needs no decider (it waits on the fleet's fault gap), so a pause holds up neither it nor the
+    rest of the startup re-check."""
+
+    def test_the_later_items_are_still_rechecked(self):
+        self.pause(timedelta(hours=1), utc(2026, 12, 3, 18, 30))
+        self.gh = FakeGh(["waiting"])
+        self.patched("consumer.waiting.load_enabled_repos", return_value=[R])
+        self.patched("consumer.waiting._open_waiting", return_value=[(N, []), (N + 1, [])])
+        find = waiting.find_record
+        self.patched("consumer.waiting.find_record", side_effect=lambda item: (
+            find(item) if item.number == N else (1, {"targets": [(R, 2)]})))
+        recheck = self.patched("consumer.waiting.recheck", return_value="released to ready")
+        fault = self.patched("consumer.retry.fault", return_value=True)
+        out = waiting.recheck_all_waiting()
+        self.assertTrue(out[0].startswith(f"{R}#{N}: refused"), out)
+        self.assertEqual(out[1:], [f"{R}#{N + 1}: released to ready"])
+        fault.assert_called_once()
+        recheck.assert_called_once_with(Item(R, N + 1))
+        self.assertEqual((self.ran, self.gh.label_adds), ([], []))
+        self.assertIsNone(self.record.record())
+        self.assertFalse(pool.deferred_on_this_thread())
+
+
+class EpicOwnerCommentTest(AgentWorld):
+    """An owner comment on a `needs-human` epic whose milestones are all met runs the closer on it. No re-check runs
+    such an epic, so a usage limit must leave the comment queued: it is redelivered on resume."""
+
+    def setUp(self):
+        super().setUp()
+        self.patched("consumer.tmp_hygiene.guard_dispatch", return_value=True)
+        self.patched("consumer.poll.load_enabled_repos", return_value=["owner/repo"])
+        self.patched("consumer.poll.fleet_bot_login", return_value="fleet-bot")
+        self.patched("consumer.poll.has_milestones", return_value=True)
+        self.patched("consumer.waiting.find_record", return_value=(1, {"targets": [("owner/repo", 7)]}))
+        self.patched("consumer.waiting.is_met", return_value=True)
+        self.patched("consumer.epic.closer_inputs", return_value="inputs")
+        self.logged = self.patched("consumer.poll.log")
+        self.gh = FakeGh(["epic", "needs-human"])
+        self.dispatcher = pool.Dispatcher(1)
+        self.addCleanup(self.dispatcher.drain)
+        previous = pool.get_dispatcher()
+        pool.set_dispatcher(self.dispatcher)
+        self.addCleanup(pool.set_dispatcher, previous)
+        body = comment_body(labels=("epic", "needs-human"), text="Approved")
+        self.message = {"MessageId": "m", "ReceiptHandle": "r", "Body": body,
+                        "MessageAttributes": attrs("issue_comment", sign(body))}
+        self.source = MagicMock(secret=SECRET)
+
+    def assert_left_queued(self):
+        self.source.delete.assert_not_called()
+        self.assertEqual(self.dispatcher.deferred_messages, [(self.source, self.message)])
+        self.assertEqual(self.gh.labels, {"epic", "needs-human"})
+        self.assertEqual((self.gh.writes, self.gh.label_adds), ([], []))
+        outcomes = [c.args[0] for c in self.logged.call_args_list if "closure check:" in c.args[0]]
+        self.assertEqual(len(outcomes), 1, outcomes)
+        self.assertIn("usage limit", outcomes[0])
+        self.assertNotIn("draining", outcomes[0])
+
+    def resume_and_redeliver(self):
+        """The poller resumes after the reset and the source redelivers what it released."""
+        self.clock.return_value = utc(2026, 12, 3, 20, 53)
+        self.output = result_json("not yet\nVERDICT: UNVERIFIED", is_error=False)
+        self.ran.clear()
+        with patch("consumer.poll._usage_limit_resume_job"):
+            self.assertTrue(poll.resume_after_usage_limit(self.dispatcher))
+        self.source.release.assert_called_once_with(self.message)
+        with patch("consumer.closure._cannot_verify", return_value="parked"):
+            poll._handle(self.source, self.message)
+        self.assertEqual(self.ran, ["closer"])
+        self.source.delete.assert_called_once_with(self.message)
+
+    def test_a_comment_during_a_pause_runs_the_closer_after_the_resume(self):
+        self.pause(timedelta(hours=2, minutes=20), utc(2026, 12, 3, 18, 30))
+        poll._handle(self.source, self.message)
+        self.assertEqual(self.ran, [])
+        self.assert_left_queued()
+        self.resume_and_redeliver()
+
+    def test_a_closer_that_hits_the_limit_on_the_comment_runs_again_after_the_resume(self):
+        poll._handle(self.source, self.message)
+        self.assertEqual(self.ran, ["closer"])
+        self.assertTrue(usage_limit.holds())
+        self.assert_left_queued()
+        self.resume_and_redeliver()
+
+    def test_the_other_callers_see_a_closer_that_did_not_run_and_defer_nothing(self):
+        self.pause(timedelta(hours=1), utc(2026, 12, 3, 18, 30))
+        outcome = epic.run_epic_closure("owner/repo", 5)
+        self.assertEqual(outcome, epic.CLOSURE_USAGE_LIMITED)
+        self.assertFalse(epic.closure_ran(outcome))
+        self.assertFalse(pool.deferred_on_this_thread())
 
 
 class RestoredStateTest(StateDir):
@@ -495,6 +1232,25 @@ class OwnerDecisionTest(StateDir):
         self.filed.assert_not_called()
         self.hit(utc(2026, 12, 2, 10), timedelta(hours=7))
         self.filed.assert_called_once()
+
+    def test_a_held_pause_moved_past_six_hours_by_another_run_asks(self):
+        """A concurrent run of the same moment is no new hit, but the reset it states can make the pause a long one."""
+        now = utc(2026, 12, 3, 10)
+        for first in (usage_limit.Limit("API Error: 429 rate_limit_error", None),  # the 30-minute fallback
+                      usage_limit.Limit(MESSAGE, now + timedelta(hours=1))):  # a short stated reset
+            with self.subTest(first=first):
+                usage_limit.record_path().unlink(missing_ok=True)
+                self.filed.reset_mock()
+                usage_limit.record_hit(first, now)
+                self.filed.assert_not_called()
+                self.hit(now + timedelta(seconds=5), timedelta(hours=20))
+                self.filed.assert_called_once()
+                self.assertIn("longer than 6 hours", self.filed.call_args.args[1])
+                self.assertEqual(usage_limit.load()["decision"], {"number": 42, "asked": True})
+                self.assertEqual(len(usage_limit.load()["hits"]), 1)
+                self.calls.clear()
+                self.hit(now + timedelta(seconds=10), timedelta(hours=1))  # the reset does not move: nothing to ask
+                self.assertEqual(self.calls, [])
 
     def test_a_closed_decision_is_reopened_only_for_what_happened_since(self):
         for day in (1, 2, 3):

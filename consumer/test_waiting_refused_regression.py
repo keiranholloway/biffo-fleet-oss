@@ -11,7 +11,7 @@ Two live paths, both left an item labelled `waiting` with an empty record, which
 import unittest
 from unittest.mock import patch
 
-from consumer import lease, poll, pool, waiting
+from consumer import lease, poll, pool, retry, waiting
 from consumer.transition import Item
 
 ISSUE = Item("o/r", 1493)
@@ -80,6 +80,7 @@ class ReleaseWhileTheLeaseIsHeldTest(unittest.TestCase):
 
     def test_with_no_holder_the_release_clears_then_dispatches(self):
         with patch("consumer.waiting.transition", return_value=True) as transition, \
+                patch("consumer.waiting.find_record", return_value=(1, {"targets": [], "reason": "x"})), \
                 patch("consumer.waiting._clear") as clear, \
                 patch.object(poll, "redispatch_pr", return_value="SURVIVES"):
             waiting._release_pr(PR, "delivery x")
@@ -174,8 +175,8 @@ if __name__ == "__main__":
 
 class FailedReleaseIsRetriedTest(unittest.TestCase):
     def setUp(self):
-        waiting._read_retries.clear()
-        self.addCleanup(waiting._read_retries.clear)
+        retry.reset()
+        self.addCleanup(retry.reset)
 
     def _release(self, *, readable, label_ok):
         rec = {"targets": [], "reason": "checks running", "events": [("check_suite", "abc")]}
@@ -192,7 +193,7 @@ class FailedReleaseIsRetriedTest(unittest.TestCase):
         out, clear, transition, write = self._release(readable=False, label_ok=True)
         write.assert_called_once()  # the record is written back
         self.assertEqual(transition.call_args_list[-1].args, (PR, "waiting"))
-        self.assertIn((PR.repo.lower(), PR.number, "pr"), waiting._read_retries)
+        self.assertIsNotNone(retry.get(PR))
         with patch("consumer.waiting.load_enabled_repos", return_value=[PR.repo]), \
                 patch("consumer.extensions.biffo.core_wait.supersede_stuck_upgrade"), \
                 patch("consumer.waiting.waiting_with_checks", return_value=[]), \
@@ -204,7 +205,7 @@ class FailedReleaseIsRetriedTest(unittest.TestCase):
     def test_a_failed_label_write_is_retried(self):
         out, clear, _, _ = self._release(readable=True, label_ok=False)
         clear.assert_not_called()
-        self.assertIn((PR.repo.lower(), PR.number, "pr"), waiting._read_retries)
+        self.assertIsNotNone(retry.get(PR))
 
 
 class CheckPassCompletedSuiteTest(unittest.TestCase):
@@ -233,8 +234,8 @@ class CheckPassCompletedSuiteTest(unittest.TestCase):
 
 class RecordReadFailureReleaseTest(unittest.TestCase):
     def setUp(self):
-        waiting._read_retries.clear()
-        self.addCleanup(waiting._read_retries.clear)
+        retry.reset()
+        self.addCleanup(retry.reset)
 
     def test_a_failed_record_read_with_an_unreadable_pr_is_retried(self):
         with patch("consumer.waiting.transition", return_value=True) as transition, \
@@ -246,10 +247,10 @@ class RecordReadFailureReleaseTest(unittest.TestCase):
             out = waiting._release_pr(PR, "delivery x")
         self.assertIn("retried by the check pass", out)
         self.assertEqual(transition.call_args_list[-1].args, (PR, "waiting"))
-        self.assertIn((PR.repo.lower(), PR.number, "pr"), waiting._read_retries)
+        self.assertIsNotNone(retry.get(PR))
 
     def test_recheck_pr_drops_the_retry_of_a_pr_that_no_longer_waits(self):
-        waiting._read_retries[(PR.repo.lower(), PR.number, "pr")] = 2
+        retry.schedule(PR, "x")
         with patch("consumer.decide.current_labels", return_value=["ready"]):
             self.assertEqual(waiting.recheck_pr(PR), "not waiting")
-        self.assertNotIn((PR.repo.lower(), PR.number, "pr"), waiting._read_retries)
+        self.assertIsNone(retry.get(PR))

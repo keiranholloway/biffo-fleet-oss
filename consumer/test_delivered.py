@@ -103,7 +103,12 @@ class PluginTest(Base):
         self.assertEqual(runs[0].args[0], ["workflow", "run", checks.RESYNC_WORKFLOW, "--repo", "o/template"])
 
     def test_a_failed_dispatch_is_not_recorded_so_the_next_recheck_retries(self):
-        with patch("consumer.checks._gh", return_value=MagicMock(returncode=1, stdout="", stderr="x")) as gh:
+        def gh_call(args, repo=None, *a, **k):  # the issue listing is read (none open); the dispatch fails
+            if args[:2] == ["workflow", "run"]:
+                return MagicMock(returncode=1, stdout="", stderr="x")
+            return MagicMock(returncode=0, stdout="[]", stderr="")
+
+        with patch("consumer.checks._gh", side_effect=gh_call) as gh:
             checks._start_resync(PLUGIN, SHA, [INSTANCE], ["scout"])
             checks._start_resync(PLUGIN, SHA, [INSTANCE], ["scout"])
         self.assertEqual(len(self.resyncs(gh)), 2)
@@ -318,7 +323,10 @@ class VerifierRoutingTest(unittest.TestCase):
         self.assertTrue(out.startswith("WAITING"))
 
     def test_a_delivered_change_is_verified(self):
-        from consumer import verify
+        from consumer import no_verdict, verify
+        from consumer.test_no_verdict import Fake
+
+        Fake(self)
 
         with patch("consumer.waiting._merged_referencing_pr_commits", return_value=[SHA]), \
              patch("consumer.checks.delivered", return_value=ok()), \
@@ -330,8 +338,8 @@ class VerifierRoutingTest(unittest.TestCase):
              patch("consumer.verify.fleet_evidence_for", return_value=""), \
              patch("consumer.verify.run_verifier", return_value=(None, "")) as run:
             out = verify.verify_live_issue("o/r", 5, "t", self.BODY, "main")
-        run.assert_called_once()
-        self.assertTrue(out.startswith("NONE"))
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(no_verdict.waited(out), out)
 
 
 if __name__ == "__main__":
@@ -355,7 +363,7 @@ class LocalOriginTest(Base):
             if args[:1] == ["api"] and args[1].endswith("contents/services/idea-scout"):
                 if dir_listing:
                     return MagicMock(returncode=0, stdout=dir_listing, stderr="")
-                return MagicMock(returncode=1, stdout="", stderr="404")
+                return MagicMock(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
             return MagicMock(returncode=0, stdout="", stderr="")
 
         with patch("consumer.checks._read_file", side_effect=read), \

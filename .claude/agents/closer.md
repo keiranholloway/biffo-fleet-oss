@@ -140,7 +140,8 @@ and you found no real defect, write a block before your verdict, one bullet per 
 
 `<target>` is one of:
 
-- an issue or PR in any repo: its repo-qualified reference, `owner/repo#N` (the fleet records a wait on it);
+- an issue or PR in any repo: its repo-qualified reference, `owner/repo#N` (the fleet records a wait on it), only
+  when this item's criterion is about that issue or PR;
 - a CI run or deploy: `workflow_succeeded(<owner/repo>, <workflow file>, <sha>)`, naming a workflow file
   your brief lists (or a file of the repo the commit belongs to);
 - a merged change reaching the running system: `delivered(<owner/repo>, <sha>)`, met when the change at `<sha>` is
@@ -150,7 +151,15 @@ and you found no real defect, write a block before your verdict, one bullet per 
   where the record says "Core-side state unverified", a failure that matches stale Core state is `waiting` on the
   plugin's reconcile, not a code gap;
 - a release: `release_published(<owner/repo>, <tag>)`. If nothing else will publish a `vX.Y.Z` release, the fleet
-  cuts it at the integration branch head once CI is green and the version file already carries that version.
+  cuts it at the integration branch head once CI is green and the version file already carries that version;
+- the next run of a fleet agent on changed fleet code: `agent_ran(<agent>, <sha>)`, where `<agent>` is an agent type
+  (`triage`, `implementer`, `closer`, ...) or `epic_closer` (a closer run on an epic), and `<sha>` is a commit of the
+  fleet's own repo (your brief names it). It is met by the fleet's run journal: a run of that kind that ended on fleet
+  code at or after `<sha>`. Your own run is in the journal once it ends.
+
+Never name an issue or PR as a stand-in for an event ("some item whose progress will cause the run"): it may close
+before the event happens, or never move. Name the event with `agent_ran(...)` or another target above. When none of
+them names it, say in plain text that the event cannot be named.
 
 Plain text means nothing observes the wait, and the fleet cannot act on it. Use `NOT_CLOSE` or
 `UNVERIFIED` as usual. A malformed block is ignored, and
@@ -236,7 +245,8 @@ one block, so the fleet waits on it instead of parking the item for a person:
 Condition: item(<owner/repo#N>) | event(check_suite, <sha>) | check(<primitive>, <args>) | gap: <title>
 ```
 
-`gap: <title>` names a capability the fleet lacks.
+`gap: <title>` names a capability the fleet lacks. `item(...)` names a real precondition only, never an item standing
+in for an event: for a fleet agent's run, the condition is `check(agent_ran, <agent>, <sha>)`.
 
 ## How your verdict is recorded
 
@@ -250,8 +260,13 @@ VERDICT: <TOKEN>
 ```
 
 where `<TOKEN>` is exactly one of the three words above. Write it as the literal last line of your
-final message, nothing after it. If you do not write this line, the workflow treats your run as
-having reached no conclusion at all -- the issue stays open, exactly as if you had never run.
+final message, nothing after it. If you do not write this line, the issue is not closed, and the
+fleet counts your run as unfinished. It runs the closer once more, and after a second run without a
+verdict on the same input the item you were run on (the issue or epic, or the PR when you are the
+second opinion on a `BROKEN` verdict) is put at `waiting` on the fleet-gap issue
+"CAPABILITY: an agent run ends without a verdict twice". Diagnosis mode has no verdict line: there a
+run without its `### Diagnosis:` block is retried once the same way, and a second one files or reuses
+that fleet-gap issue and files no diagnosis.
 
 Everything before that line is your reasoning and evidence; write as much as you need. The line
 itself must stand alone, with nothing else on it.

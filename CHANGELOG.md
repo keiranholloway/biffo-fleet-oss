@@ -7,18 +7,36 @@ All notable changes to biffo-fleet are recorded here. The format follows
 A release is a `vMAJOR.MINOR.PATCH` tag whose version equals `project.version` in `pyproject.toml` and
 has a section below; see `docs/operating/releasing.md`.
 
+New entries do not go in this file: add a fragment under `changelog.d/` (see `changelog.d/README.md`).
+They are gathered here at release.
+
 ## [Unreleased]
 
-### Changed
+## [0.1.0]
 
-- CI runs the deny-list guard on every pull request and push to `main`, from the Actions secret
-  `BIFFO_FLEET_DENYLIST_CONTENT`; with the variable `DENYLIST_REQUIRED=true` a missing secret fails CI.
-- The project is now licensed under the MIT License.
-- Self-deploy restarts are batched: a green release waits until no agent is running, or `[self_deploy]
-  restart_window_minutes` (default 60, `0` = after each merge) after the first waiting merge.
+First public release: the issue -> triage -> implement -> PR -> review -> merge -> verify -> close loop,
+the `biffo-fleet` command (`run`, `init`, `setup`, `doctor`, `onboard`, `service install`), a container image as the
+main install route with PyPI as the second, events from the GitHub App's delivery log with no AWS account (the
+Terraform SQS ingress stays supported), the extension interface with the optional `biffo` extension, and the
+documentation site.
 
 ### Added
 
+- An owner-action item waits until the items whose code it depends on have closed, then gets a checklist worked out
+  from the merged changes: a "You need to" first line, numbered steps (with a "look up X in Y" step for anything the
+  fleet cannot read) and a check.
+- An owner-action item at `needs-human` with no checklist on it (its post failed, or it got there another way) now
+  gets one, from the 15-minute check pass or an owner comment, instead of being told to finish the steps above.
+- CI follows the documented container install through `biffo-fleet setup` in the built image, with
+  GitHub and Claude faked; `docs/operating/container.md` now installs with `setup`.
+- With the repository variable `PUBLISH_RELEASES=true`, a version tag also publishes the container image to GHCR
+  (tagged with the version, and `latest` unless a pre-release) and the package to PyPI by trusted publishing.
+- The wheel carries the AWS ingress Terraform module and the forwarder's code, so the SQS route needs no clone.
+- An epic closer that ends without a verdict is retried once; the epic then waits on a fleet-gap issue, and
+  the closer is not run again until an input changes: a new default-branch commit, an owner comment, an edited
+  body, or a closed milestone or blocker. A poller restart or a check pass is not a change.
+- With `[aws] dashboard_bucket` set, the poller publishes the usage-limit pause and the 7-day hit count to
+  `fleet-status.json` in that bucket; the Terraform variable `dashboard_bucket` grants the write.
 - A Claude usage limit pauses every agent until it resets, instead of counting as failed work. The owner gets one
   decision issue when it keeps happening.
 - `biffo-fleet setup`: one guided, resumable command that creates the App, waits for its
@@ -26,13 +44,192 @@ has a section below; see `docs/operating/releasing.md`.
   service. It defaults to the delivery log, and works over SSH and in a container.
 - `biffo-fleet service install` writes a unit with no AWS settings when the config uses the delivery
   log; `--queue-url` is then not needed.
+- A container image (`Dockerfile`) that runs the fleet with the no-AWS source as a non-root user, with
+  everything in one volume and self-deploy off. See `docs/operating/container.md`.
 - Running without AWS: `[events] source = "delivery-log"` reads events from the App's webhook
   delivery log instead of SQS, with no `boto3` or AWS credentials. SQS stays the default.
 - `biffo-fleet delivery-probe`: a read-only report on whether the App's webhook delivery log could
   replace the SQS ingress.
 
+### Changed
+
+- The fleet merges a pull request that touches a bounds-owned path once the owner has submitted an approving review
+  on its current head. An approval of an earlier head, or by anyone else, does not count. The sign-off ask says so,
+  and the 15-minute check pass picks up an approval left on a `needs-human` pull request with no comment.
+- Every comment the fleet posts with `needs-human` now opens with one line naming what the owner does (`**Your action:** ...`), such as replying with an option name, approving a plan, or dealing with what is named and replying.
+- A fault in the fleet's own code or environment (an exception, a push timeout, a missing file, host resources, a missing ability) no longer offers Redesign or Close, and no decider runs for it. A failed deploy of the item's change still offers options.
+- A fleet record or wait target that cannot be read is now its own result, never "absent" or "no": it is tried 3
+  times with a short backoff, and each failure is logged with the reader, item, `gh` exit code and first error line.
+- One retry path replaces the in-memory retry lists. After `[retries] per_item` retries (default 3) the item waits
+  on one reused fleet-gap issue instead of going to `needs-human`.
+- Changelog entries are written as one fragment file per pull request under `changelog.d/` and gathered into
+  `CHANGELOG.md` at release, so open pull requests no longer conflict there.
+- CI fails a pull request that edits `CHANGELOG.md` unless it is a release: put the entry in a `changelog.d/`
+  fragment.
+- An epic's closer that ended without a verdict twice is not run again on unchanged inputs by a stalled-wait
+  release, an owner comment or a spent timed wait either: those runs are counted like the completion check's.
+- CI runs the deny-list guard on every pull request and push to `main`, from the Actions secret
+  `BIFFO_FLEET_DENYLIST_CONTENT`; with the variable `DENYLIST_REQUIRED=true` a missing secret fails CI.
+- The project is now licensed under the MIT License.
+- Self-deploy restarts are batched: a green release waits until no agent is running, or `[self_deploy]
+  restart_window_minutes` (default 60, `0` = after each merge) after the first waiting merge.
+
 ### Fixed
 
+- The fleet no longer triages, plans or implements one of its own `CAPABILITY:` gap issues: it needs the owner's
+  decision, and the implementer had been closing gaps with unrelated nearby changes, which released the stuck items to
+  fail the same way and file the gap again. Such an issue is left as it is and logged; the items waiting on it, and the
+  owner closing it, work as before.
+- An epic closer whose first run ended without a verdict but whose single retry reached one is now judged by the
+  retry's outcome. Before, the release of a stalled epic read the joined outcome as "not judged", kept the stall
+  marker, and ran the closer a second time (a NOT_CLOSE result re-queued its gaps twice).
+- The comment asking for a bounds sign-off now opens by telling the owner to approve the pull request on its current
+  head, shows the whole ask uncollapsed, and no longer offers decision options such as Redesign. The comment for a
+  missing required review likewise asks for the review, then a reply.
+- The builder's view of a failed CI job now shows the log's `##[error]` lines and the lines around them. It showed
+  only the end of the log, which held no error when later steps ran after the failed one, so the builder fixed
+  something else until the pull request's attempt budget was spent.
+- A step cut short by a deferral whose mark could not be put back at once (the item's comments were still unreadable) now puts it back before the record is next judged: a startup re-route of a `needs-human` item is no longer reported as `already re-routed`, and a closed blocker is no longer taken as used, until the 15-minute check pass has written it.
+- A builder retry that changes nothing more now pushes the commit an earlier attempt could not push, instead of failing with `no real diff to commit` and losing the hook's refusal output. An unpushed commit also no longer counts as a builder run with no diff.
+- A needs-human re-route, or the release of an item whose named blocker closed, that is cut short by a deferral (an unread read, a usage limit or a self-deploy drain) is no longer left marked as done: the earlier mark and a PR's state are put back, so it is tried again.
+- A startup re-route of a `needs-human` item that a failed read cuts short is no longer recorded as done: re-deriving an item with no recorded cause puts back the previous re-route mark when its body, record or dependency wait cannot be read or written, so the next startup tries again.
+- Redesign and Close are no longer offered, and no decider runs, when the fleet's own git step or its environment fails
+  to deliver work: a resolved merge the rebaser could not push, and the builder's or implementer's `git add`,
+  `git status`, `git rev-list`, `gh pr create` or classified git-step failure. A push the fleet could not make (a
+  network fault, a refused or moved ref) is not parked at `needs-human`: the implementer retries it and then waits on a
+  fleet gap, the builder retries it as before, and the rebaser waits on a fleet gap. A git commit or push killed while
+  the poller drains for a restart is an interruption: the implementer re-queues the issue, and the builder and rebaser
+  leave the message for redelivery. A commit hook, pre-push hook or repository rule that refuses the change still keeps
+  the options.
+- A fleet record write that does not happen is no longer taken as done. An attempt the fleet cut short or routed as its own fault stays uncharged, and a resolved rebase still counts. A wait that could not be written (including one on a blocker the implementer named) is kept on the retry path, which past its cap makes the item wait on a fleet gap; it is no longer treated as refused, and never becomes the implementer's failure. Other writes that were ignored are now kept the same way, or the step they guard does not run.
+- A closer's wait that could not be written and was kept for the retry path is no longer refused as already met when the check pass replays it. It was accepted when it was made, so it is recorded and flips at the next check pass as the written wait would have, instead of parking finished work (a change delivered while the wait was kept, a dev run that succeeded) on the fleet fault gap. A new wait on a condition that is already met is still refused, and so is a kept wait refused for any other reason.
+- On an epic, a verifier or decider held without a verdict stays held when an earlier closer hold named the same fleet gap: neither the completion check nor a closer run outside it treats that open gap as the closer's own ended wait, so check passes and poller restarts no longer launch the closer on every pass until an input changes or the gap closes.
+- Redesign and Close are no longer offered, and no decider runs, when a step of the fleet's own fails: a check it could not evaluate for two hours, a gap list or `ready` label it could not write, a wait it could not record, an issue it could not file, a dev workflow dispatch call that failed, a resolved-but-broken tree it could not push, a branch update or CLEAN merge that failed, remaining scope it could not fork, required checks GitHub did not start for billing, and a stateless fleet capability issue others wait on. Waits that the item's own targets can never meet keep the options.
+- A failed `gh` or `git` read is no longer taken as an answer in the liveness scan, the decider's default-branch read, `release` routes, running-commit ancestry checks and the owner-input readers: the step is deferred, noted or reported as `error:` instead.
+- One item whose record cannot be read no longer stops the others: the `ready` hand-off dispatches the next issue,
+  and the push re-check, the startup merge-order pass and the stall scan go on to their next item. A drain or a usage
+  limit still stops them. The deploy and CI success checks still stop at the unreadable issue, so a redelivery does
+  not re-run a paid closer on every other open failure issue.
+- The CodeQL merge gate now sees a PR's alerts or does not merge it. It reads every page of open alerts; only GitHub's own "code scanning is not set up" answers mean none; any other failed read, and a head not yet fully analysed on a repo that runs CodeQL, makes the PR wait and be read again, ending on a fleet-gap issue past the retry cap.
+- **Action needed:** the GitHub App now requires "Code scanning alerts: read" (`security_events`). Add it in the App's settings and accept it on every installation. Until then `doctor` reports it, the poller refuses to start on this release and a self-deploy stays on the previous one.
+- The "Code scanning alerts: read" App permission (`security_events`) is no longer required to start the poller or to self-deploy; without it the CodeQL merge gate still fails closed and `doctor` still reports it. A PR whose head CodeQL has not finished analysing now waits on its timer without counting as a failed read, and only ends on the fleet-gap issue if it is still not analysed after 6 hours.
+- A pull request that touches a bounds-owned path now reaches `needs-human` for the owner's sign-off when GitHub
+  reports it `BLOCKED` for the missing code-owner review, instead of waiting again and again on a check suite that had
+  completed.
+- A pull request GitHub refuses to merge with every required check succeeded and nothing pending goes to
+  `needs-human`, naming GitHub's merge state, instead of waiting on a check suite.
+- On an epic with milestones, a changed input now runs a verifier or decider held without a verdict again: the completion check no longer counts the gap wait it released as an open milestone, drops it and runs the step once. Other readers of a record (open blockers, a stalled escalation, the closer's list of open milestones) no longer count it either.
+- A changed input now ends the hold on an agent that got no verdict twice, for every agent: a new head or base commit, an owner comment, an edited title or body, or a closed blocker drops the wait on the fleet gap and runs the step once more. An owner comment and an edited body are acted on as they arrive; the 15-minute check pass finds the rest. A poller restart is still not a change.
+- A closer's pending wait can name the event it needs: `agent_ran(<agent>, <sha>)` is met when a run of that agent
+  (or `epic_closer`) ends on fleet code at or after the commit, as noted in the new run journal. The closer, planner and
+  triage briefs say never to name an item as a stand-in for an event.
+- When a closer's pending wait names an item whose chain of waits ends at `needs-human`, the fleet record says so
+  ("ends at owner/repo#N, which needs a person").
+- A closed issue's fleet record no longer keeps its wait conditions: the fleet drops them as it closes the issue.
+- An implementer or builder run killed before its verdict no longer loses its work. The retry in the same checkout is
+  told the changes are its own unfinished work (the rebaser's retry too) and how long it has, and the work is saved,
+  uncommitted changes included, so the next dispatch starts from it instead of running out of time again.
+- A failed GitHub or git read in the pipeline's remaining readers is never taken for "none" (#1165): a failed owner-reply read no longer clears the item's waits or takes the re-dispatch; a claim whose labels cannot be read is not put back to `ready` or routed blind (`recover_leaked_claims` frees it, and an unreadable repo no longer stops the loop); an unreadable open-PR listing or discard decision no longer lets an issue be built or an upgrade opened beside a PR that covers it; a merge that fails with no unmerged files is a failure, not a conflict, and an unreadable conflict list dispatches and pushes nothing; an unreadable record or deploy time no longer lets a stale `[fail]` verdict stand; and a failed dedup lookup files no red-check issue.
+- A failed GitHub read in the rest of the PR pipeline is no longer taken for an answer (#1165). An unreadable label read no longer reads as "does not wait on its PR" (the post-merge step ran beside the waiting re-check) or "not waiting" (triage ran over a held issue); a PR, its title or default branch, or its labels that cannot be read no longer drop an owner's comment, and the same goes for a failed open-PR listing on a push, an unreadable PR in a conflict re-check or re-dispatch, and a PR the usage-limit resume cannot read (it is remembered again). An unreadable merge order, merge state, rollup, base distance, or a job whose log or annotations cannot be read is no longer "first in line", "no state", "none failed" or "not behind": the branch is not updated out of turn, no builder is sent, nothing is parked at `needs-human` or left waiting, and the message is redelivered. The liveness scan keeps its report open (and names what it could not scan) over a list it could not read; a wait on an ended gap is kept over a target that could not be read; the prosecutor is not handed the PR title as its claim over an issue it could not read; a claim whose labels cannot be read is not released; a PR's linked-issue owner comments and the owner's approval trailers are never read as none; and a job log that could not be read is written into the CI brief as such, not as "not found".
+- The remaining low-harm readers of #1165 no longer take a failed read for "nothing there". A failed `git status`, `git rev-list`, `git diff` or `git for-each-ref` is never "no diff", "nothing ahead", "no manifest changed" or "already done"; a failed `git merge-base` is never "not an ancestor"; an unreadable hold label, open-PR symbol check, release prerequisite, CI suite, fleet record, issue label list, triage record, waiting-gap record or fix-pending target defers the step for redelivery instead of being acted on as "not held", "unresolved", "no CI running", "no earlier failure", "no longer ready" or "not pending". A referenced spec that could not be read is listed in the brief as "(could not be read)", a merged-PR check files nothing when the required checks could not be read, an unreadable resync listing is taken as a resync that may be open, an unreadable release or event state is "error:" evidence rather than "absent", the startup passes and the ready-issue hand-off say "could not read" in the log, a template change that could not be checked says so in the issue it files, and a self-deploy that cannot read its dependency diff syncs dependencies anyway.
+- A failed read of a delivery, deploy, paid-run or release guard is no longer taken for an answer. An unreadable deploy-workflow listing is not "has none" (so not "delivered at merge"), an unreadable trigger filter or ancestor is not "no ancestor matches" (so never a refused or dispatched wait), `error:` delivery evidence defers the live check, a paid gate that cannot read its state starts no paid run and never writes a marker with an empty fingerprint, and the release cut keeps its wait (reads again later) over a version file, commit status, check run, tag, branch or workflow it could not read, instead of cutting or refusing.
+- A failed read in the check primitives, the post-merge verification step, the deploy-failure watch, the core-upgrade and template-routing lookups, and the dev dispatch is no longer taken for an answer. A later run whose containment of the commit cannot be read no longer fails the `workflow_succeeded` wait (it is `error:` evidence, UNKNOWN, as are a failed `gh` read of an issue, PR, tag, token or workflow run); an unreadable merged PR, comment list, label list or issue defers the verification step instead of stranding the item or reading as "not an issue" or "still waiting"; unreadable comments make the fleet's self-verification post no "not yet observed" record; a deploy failure whose dedup lookup fails is redelivered instead of skipped and acked, and an unreadable open-issue list clears nothing; an unreadable core-staleness issue lookup files no second issue and escalates nothing; an unreadable template lookup or owner choice files and routes nothing, and a template bounce with an unreadable source closes nothing; and an unreadable `dev` branch, workflow file or run list defers the closer's dev dispatch instead of sending the item to needs-human or dispatching a second run.
+- A failed GitHub read no longer files a duplicate (cross-repo work, a remaining-scope fork, a follow-up, an epic's milestones), posts a new decision proposal or asks again over an owner answer that may be there, re-routes a parked item over an answer, parks an item over check runs or a suite it could not read, routes a missing input again when an open item may already cover it, sends a cleared `### Pending` wait to needs-human, escalates a spent budget or a stalled waiter, closes, releases or live-verifies an item whose record, blockers or delivery it could not read, or posts a "label does not exist" comment. Each now reports "could not read" and leaves the step for redelivery, or does nothing and is read again on the next pass.
+- A failed GitHub read no longer lets the fleet close an issue over an unread owner comment, re-implement an issue whose PR already merged, treat an epic as plain work, re-plan an epic, park an item as "budget spent" or "looping" despite owner progress, run an agent without the owner's latest comments, or invent a "has not moved" gap for a live instance. Each now leaves the step for redelivery.
+- A fault in the fleet's own bookkeeping (a wait it could not record, a PR it left with no state, a budget spent on attempts that all succeeded) no longer asks the owner to Redesign or Close: the item waits on one reused fleet-gap issue and is released when that closes. Items already parked that way are moved at startup.
+- A PR whose diff keeps failing to read is re-read a capped number of times, then waits on a fleet gap; it is still never merged on a diff that was not read.
+- An item parked with no recorded cause is no longer given an invented decision: it waits on its open dependencies, or is left as it is and logged.
+- A failed permission lookup no longer makes a maintainer untrusted. It is "could not read": the opened issue, or the
+  body edit, is checked again on the one retry path, and the pending check is saved in the state directory
+  (`pending-intake.json`) so a restart keeps it. Past the retry cap an opened issue waits on the fleet gap; an edited
+  one keeps its labels and is named on the gap, then checked again once it closes. A real "no write access" answer is
+  still refused.
+- A failure the fleet could not record is no longer posted or labelled, and a failure whose question was cut short (a usage limit, a failed write) is asked again instead of being parked silently as a repeat. `escalate.fail()` no longer rolls back.
+- An item whose record cannot be read is no longer dispatched as if it had no attempts, and an agent whose attempt cannot be charged no longer starts uncharged: the dispatch is left for the next pass or redelivery.
+- An implementer that names a blocker the fleet cannot read is no longer charged with a failure: the work is put back and run again.
+- The `could not read:` log line now redacts the whole of a `ghs_<appid>_<JWT>` installation token, not only the
+  part before its first `.`.
+- Deploy-failure and host-resource causes are no longer cut at 200 characters in the recorded and posted failure, so a
+  lost record is rebuilt as the same failure. Another long cause rebuilt from its comment is recognised as a repeat too.
+- The release workflow checks the tag with a Python 3.13 interpreter from `uv`, so a tag push no longer fails on a runner whose own `python3` lacks `tomllib`.
+- A missing file's path is no longer cut at 200 characters in the recorded and posted failure, so two long paths on
+  one item are told apart when read back from the item's comments, and a lost record is rebuilt as the same failure.
+- Two missing files on one item are no longer treated as the same failure when their paths differ only by a
+  trailing `-` or `:`, and the posted failure shows that character.
+- An unrelated defect the prosecutor finds is added to an open issue with the same cause instead of filed
+  again, one review files at most one new issue, and a failed comment read no longer files the same defects
+  twice. The implementer's list of every instance of the cause is put in the PR body.
+- Two missing files on one item are no longer treated as the same failure when their paths differ only in a hex-like
+  part, or only after the point where a long failure identity is cut.
+- A failure naming a different missing file on the same item is posted again, no longer treated as a repeat of the
+  earlier one.
+- A rebase that resolves a pull request's conflicts and pushes is no longer charged to its attempt budget, so a
+  pull request on a busy file is not parked at `needs-human`. After `[agents] max_consecutive_rebases` (default 5)
+  such rebases in a row it waits on the merge order instead.
+- A re-check whose failure could not be recorded (an unreadable target, or a PR closed without merging) is run
+  again by the next check pass instead of being dropped.
+- An event whose handler could not read its item (so it was left for redelivery) no longer comes back every twenty
+  minutes for the queue's four-day retention, about 290 deliveries, each of which may start a paid agent run first.
+  The source now reports how many times it has delivered a message. From the third delivery, a failed-read deferral is
+  hidden until about twelve hours after it was received instead (SQS's ceiling), so it is tried at most about eleven
+  times; it is still never dropped. A delayed event is not released early
+  by a drain or a usage-limit resume. Owner comments on an epic and unrecorded runs without a verdict count as failed
+  reads. Self-deploy drains and usage-limit pauses are otherwise unchanged.
+- A woken spent timed wait whose closer was deferred because its failure could not be recorded keeps the spent
+  wait, so a later dispatch wakes it again: it was left `waiting` with no condition.
+- An item deferred during a check pass no longer leaves the timer thread marked as deferred, which skipped the
+  no-state check of later open PRs.
+- A failure whose item's fleet record cannot be read is deferred: it is no longer taken for the first failure,
+  and a usage limit can no longer erase the recorded earlier one.
+- A failure cause containing `**` (a glob such as `src/**/x`, a power expression) is read back whole from the
+  "Needs a person" comment: a re-route no longer posts the same decision again or rebuilds a truncated cause.
+- The cause of a failure that parks an item at `needs-human` keeps its numbers in the fleet record, the log and the
+  comment (it read "at the -file cap"). Numbers are still ignored when deciding whether it is the same failure again.
+- A PR whose diff stays unreadable no longer runs the prosecutor every 30 minutes. Nothing is prosecuted until the
+  diff reads; once the timed wait is due each check pass only reads the diff, and writes nothing while that fails, so
+  the dashboard's stalled-chain view ages the wait from its start. A diff GitHub can never serve (too large, with a
+  files list that is empty or at the 3,000-file cap) goes to `needs-human` (`merge DIFF_UNSERVABLE`).
+- A failed PR diff read no longer parks the PR at `needs-human` (`merge DIFF_UNREADABLE`). `gh`'s exit code and
+  stderr are logged, the read is retried with a short backoff, and if it still fails the PR is not merged and is
+  `waiting` on a timed re-check that reads it again.
+- A met PR wait is no longer released when its fleet record cannot be read: a usage limit could then leave the PR
+  with no state and its wait conditions lost. It stays `waiting` and the next check pass re-checks it.
+- A transient `gh` error that quotes a URL containing "404" is no longer read as a missing file, directory,
+  workflow, commit or repo by a check or a wait's validation: only an HTTP status counts.
+- A usage limit that cuts short a failure's recommended action no longer erases the earlier failure from the item's
+  fleet record when that record could not be read at the start.
+- A deferred wait step whose fleet record cannot be read while its waits are put back no longer has what it wrote
+  overwritten by the record from before the step.
+- A wait's next step that is deferred by a draining poller no longer loses what it wrote to the item's fleet
+  record: only the waits dropped before the step are put back.
+- A prosecutor re-run for a missing remaining scope that keeps ending without a verdict is retried once and then
+  waits on a fleet gap: its runs are counted apart from the prosecutor's other runs.
+- An agent run that ends without a verdict is retried only once even when the item's fleet record cannot be read
+  back: the poller also counts these runs in memory.
+- With that one retry used up, a redelivery no longer launches the agent again on the same input while the record
+  stays unreadable or the wait on the fleet gap is unrecorded: the wait is recorded later, without a run.
+- A fleet record that could not be read is unknown, not absent: no new record is posted over it (which dropped the
+  item's waits, reason and other fields), and a `waiting` item is left as it is for the next check pass instead of
+  being released or refused.
+- The triage and planner briefs state the right number of verdict tokens (seven and three), and the planner's
+  verdict list includes `BOUNDS_EXTENSION_NEEDED`.
+- The triage and planner briefs no longer tell an unsure agent that omitting its verdict line leaves the item as it
+  was. They say that the run counts as unfinished (one retry, then a wait on a fleet gap), keep omission for a run
+  that could not finish, and tell a finished run to end with a verdict.
+- A decider with nothing to propose (the owner has already answered, or only the fleet's own work is left) now ends
+  with its verdict line and no options. It was told to write no verdict, so each such run counted as a failed one and
+  the item ended up waiting on a fleet gap.
+- An epic with no milestones that waits only on what its closer named now runs the closer once every check is
+  met, instead of staying `waiting` for ever.
+- An epic with no milestones on a timed re-check now runs its closer once the time has passed, counted like any
+  other epic closer run, instead of staying `waiting` for ever.
+- A checklist or decision option that mentions an ordinary hyphenated name, such as the queue
+  `biffo-fleet-v2-prosecutor-events`, is no longer thrown away as naming a fleet work directory.
+- An owner comment on an owner-action item that is `waiting` or at `needs-human` no longer loses a dependency
+  recorded only in its wait, so its checklist is still not posted while that item is open.
+- A prosecutor run that ends without a verdict (timeout, memory kill, no output, no verdict line) no longer asks a
+  person anything. It is retried once, with more time where the repo's limit allows; a second one leaves the PR
+  waiting on a shared fleet-gap issue.
 - A closer's `UNVERIFIED` in the fleet's own repo reaches the live verifier agent again. A
   self-verification record holding `[unjudgeable]` entries no longer counts as a verifier run. Beside a
   "poller runs the merged commit" item, the agent is given only the items the fleet's code cannot judge.
@@ -70,9 +267,5 @@ has a section below; see `docs/operating/releasing.md`.
 - A stranger's issue no longer counts in the remaining list-and-match lookups (the edge deploy failure,
   core staleness and plugin resync titles, an item covering a missing input, an issue naming a release
   tag): each accepts only the fleet's issues or an owner's.
-
-## [0.1.0]
-
-First public release: the issue -> triage -> implement -> PR -> review -> merge -> verify -> close loop,
-the `biffo-fleet` command (`run`, `init`, `doctor`, `onboard`, `service install`), the Terraform ingress
-module, the extension interface with the optional `biffo` extension, and the documentation site.
+- The closer, prosecutor, implementer, builder and rebaser briefs no longer say that a run which omits its verdict
+  line is as if it never ran. They say that it counts as unfinished: one retry, then a wait on a fleet gap.

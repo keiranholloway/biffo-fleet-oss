@@ -111,6 +111,7 @@ class StalenessWaitTest(unittest.TestCase):
                 patch("consumer.waiting.find_record", return_value=(1, rec)), \
                 patch("consumer.waiting.is_met", return_value=False), \
                 patch("consumer.waiting._gh_json", return_value={"title": "core staleness: biffo-platform is behind biffo-template"}), \
+                patch("consumer.waiting._read", return_value={"title": "core staleness: biffo-platform is behind biffo-template"}), \
                 patch("consumer.extensions.biffo.core_upgrade.supersede_stuck_upgrade", return_value=322) as sup, \
                 patch("consumer.waiting.enter_stateless"), patch("consumer.extensions.biffo.core_wait._core_wait", return_value=""), \
                 patch("consumer.waiting._unreadable_wait", return_value=None), \

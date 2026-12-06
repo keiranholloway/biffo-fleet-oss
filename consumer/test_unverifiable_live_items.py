@@ -46,7 +46,7 @@ def record(*results):
     return format_record(VerificationRecord(tuple(ItemResult(*r) for r in results)))
 
 
-def closer_following_the_record(workdir, brief, repo):
+def closer_following_the_record(workdir, brief, repo, **_):
     """A closer that does what its instructions say: CLOSE only when the record passes the item."""
     return (
         ("CLOSE", "all met\nVERDICT: CLOSE") if f"- [pass] {RUNS}" in brief else ("UNVERIFIED", "VERDICT: UNVERIFIED")
@@ -67,6 +67,7 @@ def closure_world(run_closer):
         patch("consumer.closure.default_branch_ci_evidence", return_value=""),
         patch("consumer.closure._open_milestones", return_value=[]),
         patch("consumer.closure._is_epic", return_value=False),
+        patch("consumer.closure._is_epic_or_defer", return_value=False),
         patch("consumer.closure.run_closure_check", side_effect=run_closer),
         patch("consumer.closure.owner_blocks_close", return_value=None),
         patch("consumer.closure.apply_label", return_value=True),
@@ -208,7 +209,8 @@ class RecordTest(unittest.TestCase):
 
 class RecordGateTest(unittest.TestCase):
     def check(self, evidence, closer_text, token="CLOSE"):
-        with closure_world(lambda *a: (token, closer_text)) as (routes, cannot):
+        with closure_world(lambda *a, **k: (token, closer_text)) as (routes, cannot), \
+                patch("consumer.fail_predates_deploy.predates_deploy", return_value=None):  # its read: not predated
             out = closure.check_issue_closure("owner/repo", 5, "T", "body", "main", extra_evidence=evidence)
         return out, routes, cannot
 
@@ -274,7 +276,7 @@ class VerifierStillOwedTest(unittest.TestCase):
     def world(self, closer=None):
         prs = [{"number": 9, "mergedAt": "2031-01-01T00:00:00Z", "sha": SHA}]
         with (
-            closure_world(closer or (lambda *a: ("UNVERIFIED", self.NO_BROWSER))) as (routes, cannot),
+            closure_world(closer or (lambda *a, **k: ("UNVERIFIED", self.NO_BROWSER))) as (routes, cannot),
             patch("consumer.self_verify.fetch_closing_prs", return_value=prs),
             patch("consumer.self_verify.fetch_comments_since", return_value=[]),
             patch("consumer.self_verify.running_includes", return_value=True),
@@ -339,7 +341,7 @@ class VerifierStillOwedTest(unittest.TestCase):
                 self.assertEqual(record_in(post.call_args[0][2]).results[0].status, UNVERIFIABLE)
 
     def test_beside_a_running_commit_item_the_agent_gets_only_what_the_fleet_cannot_judge(self):
-        def closer(workdir, brief, repo):
+        def closer(workdir, brief, repo, **_):
             passed = f"- [pass] {RUNS}" in brief and f"- [pass] {self.BROWSER}" in brief
             return ("CLOSE", "all met\nVERDICT: CLOSE") if passed else ("UNVERIFIED", self.NO_BROWSER)
 
@@ -417,9 +419,12 @@ class StartupReevaluationTest(unittest.TestCase):
             patch.object(waiting, "recheck_all_waiting", return_value=[]),
             patch.object(waiting, "retry_depth_refusals", return_value=[]),
             patch("consumer.verify.reevaluate_unjudged_items", return_value=[]) as run,
+            patch.object(waiting, "_gh", return_value=None) as gh,
         ):
             poll._startup_waiting_job()
         run.assert_called_once()
+        # #1204: no startup scan of closed issues (it re-fetched every match's comments on each restart)
+        self.assertFalse([c for c in gh.call_args_list if "closed" in c.args[1]])
 
 
 if __name__ == "__main__":

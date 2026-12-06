@@ -92,6 +92,12 @@ class RouteTest(unittest.TestCase):
         link.assert_called_once_with("o/inst", 7, 42)
         self.assertEqual(self._status(), "")  # reverted, nothing to commit
 
+    @patch("consumer.extensions.biffo.template_routing.file_cross_repo_issue", return_value=42)
+    def test_a_failed_fetch_is_said_in_the_filed_text(self, file_issue):
+        self._edit("_skeletons/uv.lock")  # setUp's _fetch_template_head fails: the change could not be checked
+        tr.route_template_owned(self.wd, "o/inst", 7, "Bump")
+        self.assertIn("could not be checked", file_issue.call_args[0][4])
+
     @patch("consumer.extensions.biffo.template_routing.file_cross_repo_issue")
     def test_core_staleness_issue_skips_routing(self, file_issue):
         self._edit("_skeletons/uv.lock")

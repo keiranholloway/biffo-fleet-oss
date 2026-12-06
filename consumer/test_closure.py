@@ -3,19 +3,24 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from consumer._testing import no_decider
 from consumer import issue_state
 from consumer.transition import Item
 from unittest.mock import MagicMock, patch
 from consumer.owner_comments import OwnerInput
 
 from consumer import closure, dispatch
+from consumer.test_no_verdict import Fake
+from consumer import no_verdict, reads
 
 
 # A write to `ready` reads the labels first (a no-op write dispatches nothing), and the pre-claim
 # re-triage reads them and spends the budget: none of that reaches gh or the record in these tests.
 _LABEL_PATCHES = [patch("consumer.transition._labels_of", return_value=set()),
                   patch("consumer.poll.current_issue_labels", return_value={"ready"}),
-                  patch("consumer.budget.allow", return_value=True)]
+                  patch("consumer.budget.allow", return_value=True),
+                  # whether an issue is an epic is read from its labels; unreadable labels now defer, so say "none"
+                  patch("consumer.epic_state.current_issue_labels", return_value=set())]
 
 
 def _start_label_patches():
@@ -209,7 +214,30 @@ class FormatCommentTest(unittest.TestCase):
         self.assertIn("ran out of turns", body)
 
 
+@no_decider
 class PendingClosureTest(unittest.TestCase):
+    def setUp(self):
+        real = closure.fetch_pending_items  # the parser itself is tested here: only an unreadable list is faked
+
+        def pending_items(repo, number):
+            got = real(repo, number)
+            return [] if got is reads.COULD_NOT_READ else got
+
+        for target, fake in (("consumer.closure.fetch_pending_items", pending_items),
+                             ("consumer.closure._covering_item", lambda *a: None)):
+            p = patch(target, side_effect=fake)  # comments readable with no Pending items; nothing covers an input
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch("consumer.closure.owner_blocks_close", return_value=None)  # no owner "Not done" comment
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.update_record", return_value=True)  # ... whose record can be written
+        p.start()
+        self.addCleanup(p.stop)
+
     PENDING = "### Pending\n- live run -- waits on: biffo-template#31\n- deploy -- waits on: next deploy\n"
 
     def _run(self, token, text, repo="o/r", number=78, runs=None, wait=None):
@@ -249,6 +277,17 @@ class PendingClosureTest(unittest.TestCase):
         with patch("consumer.closure._full_sha", return_value=sha):
             outcome, state, dep, close, comment = self._run("UNVERIFIED", text)
         self.assertEqual(dep.call_args.kwargs["checks"], [("workflow_succeeded", ("o/r", "deploy.yml", sha))])
+
+    def test_a_wait_that_could_not_be_recorded_is_retried_and_never_reported_as_waiting(self):
+        text = self.PENDING + "VERDICT: UNVERIFIED"
+        with patch("consumer.waiting.is_met", return_value=False), patch("consumer.escalate.decide") as decide, \
+                patch("consumer.waiting.wait_until", return_value=True) as later:
+            outcome, state, _, _, comment = self._run("UNVERIFIED", text, wait=lambda *a, **k: False)
+        later.assert_called_once_with(Item("o/r", 78), "Waiting on what the closer's pending result names")
+        decide.assert_not_called()
+        state.assert_not_called()
+        self.assertIn("not recorded", outcome)
+        self.assertIn("could not be recorded", comment.call_args.args[2])
 
     def test_a_refused_wait_goes_back_to_the_closer_once_not_to_the_owner(self):
         bad = "### Pending\n- deploy -- waits on: workflow_succeeded(o/r, deploy-typo.yml, abc1234)\nVERDICT: UNVERIFIED"
@@ -544,6 +583,7 @@ class PendingClosureTest(unittest.TestCase):
         # An epic whose milestones closed is checked against its own criteria; what is missing is a new milestone the
         # epic waits on, never `ready` (the implementer works milestones, not epics).
         with patch("consumer.closure._is_epic", return_value=True), \
+                patch("consumer.epic_state.current_issue_labels", return_value={"epic"}), \
                 patch("consumer.epic.file_gap_milestone", return_value="gap milestone [120] filed, waiting on it") as gap:
             state, comment = self._run_gaps()
         state.assert_not_called()
@@ -604,8 +644,22 @@ class PendingClosureTest(unittest.TestCase):
         state.assert_called_once_with(Item("o/r", 78), issue_state.STATE_NEEDS_HUMAN)
 
 
+@no_decider
 class CheckIssueClosureTest(unittest.TestCase):
     def setUp(self):
+        for target, value in (("consumer.closure.fetch_pending_items", []), ("consumer.closure._covering_item", None)):
+            p = patch(target, return_value=value)  # no closer Pending items; no open item covers a missing input
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch("consumer.closure.owner_blocks_close", return_value=None)  # no owner "Not done" comment
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.update_record", return_value=True)  # ... whose record can be written
+        p.start()
+        self.addCleanup(p.stop)
         patcher = patch("consumer.closure.owner_input", return_value=OwnerInput([], ""))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -733,14 +787,17 @@ class CheckIssueClosureTest(unittest.TestCase):
     @patch("consumer.closure.checkout_pr")
     @patch("consumer.closure.cleanup")
     def test_no_verdict_leaves_issue_open(self, mock_cleanup, mock_checkout, mock_run, mock_comment, mock_close, mock_state, mock_install, mock_env):
+        fake = Fake(self)
         mock_checkout.return_value = Path("/tmp/fake-workdir")
         mock_run.return_value = (None, "ran out of turns")
 
         outcome = closure.check_issue_closure("owner/repo", 2110, "title", "body", "main")
 
         mock_close.assert_not_called()
-        self.assertIn("NONE", outcome)
-        self.assertIn("left open", outcome)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertTrue(no_verdict.waited(outcome), outcome)
+        self.assertEqual(fake.labels[("owner/repo", 2110)], {"waiting"})
+        self.assertEqual(fake.needs_human, [])
 
     @patch("consumer.closure.env_for")
     @patch("consumer.closure.install_dependencies")
@@ -872,6 +929,9 @@ class OwnerNotDoneBlocksCloseTest(unittest.TestCase):
 
 class QuietCloserTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.closure.owner_blocks_close", return_value=None)  # no owner "Not done" comment
+        p.start()
+        self.addCleanup(p.stop)
         patcher = patch("consumer.closure.owner_input", return_value=OwnerInput([], ""))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -967,14 +1027,17 @@ class QuietCloserTest(unittest.TestCase):
     @patch("consumer.closure.checkout_pr")
     @patch("consumer.closure.cleanup")
     def test_no_verdict_also_stays_silent(self, mock_cleanup, mock_checkout, mock_run, mock_comment, mock_close, mock_label, mock_install, mock_env):
+        fake = Fake(self)
         mock_checkout.return_value = Path("/tmp/fake-workdir")
         mock_run.return_value = (None, "ran out of turns")
 
         outcome = closure.check_issue_closure("owner/repo", 2110, "title", "body", "main", quiet=True)
 
         mock_comment.assert_not_called()
-        self.assertIn("NONE", outcome)
-        self.assertIn("left untouched", outcome)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertTrue(no_verdict.waited(outcome), outcome)
+        self.assertEqual(fake.labels[("owner/repo", 2110)], {"waiting"})
+        self.assertEqual(fake.needs_human, [])
 
     @patch("consumer.closure.env_for")
     @patch("consumer.closure.install_dependencies")

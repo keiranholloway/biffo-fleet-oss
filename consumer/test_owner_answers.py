@@ -9,6 +9,7 @@ from consumer import decision, epic, implement, owner_comments, poll, triage, wa
 from consumer.decision_options import parse_decision_options
 from consumer.test_owner_reply import deliver
 from consumer.transition import Item
+from consumer.test_no_verdict import Fake
 
 PROPOSAL = decision.format_decision_comment(parse_decision_options(
     "Decision: how to raise the wait\n\n### Option: Raise the wait variables **Recommended**\n"
@@ -41,7 +42,7 @@ class BriefTest(unittest.TestCase):
         self.assertIn(FULL_TEXT, implement.build_implement_brief("t", "b", Path("/w"), "", section))
         seen = {}
         with patch("consumer.decision.owner_input", return_value=MagicMock(section=lambda: section)), \
-             patch("consumer.decision.run_decider", side_effect=lambda w, brief, r: seen.setdefault("b", brief)):
+             patch("consumer.decision.run_decider", side_effect=lambda w, brief, r, **_: seen.setdefault("b", brief)):
             decision._propose("o/r", 5, "ctx", "implementer failed", Path("/w"), None, "issue")
         self.assertIn(FULL_TEXT, seen["b"])
 
@@ -68,6 +69,11 @@ class UnactedTest(unittest.TestCase):
     # a ruling before the newest proposal: the owner answered proposal 1, the fleet then posted proposal 2
     RAW = [fleet(PROPOSAL, "2031-10-04T06:00:00Z"), c("Raise the wait variables", "2031-10-04T06:10:00Z"),
            fleet(PROPOSAL, "2031-10-05T06:00:00Z")]
+
+    def setUp(self):
+        p = patch("consumer.triage.epic_issue_labels", return_value=set())
+        p.start()
+        self.addCleanup(p.stop)
 
     def _unacted(self, *attempts):
         with patch("consumer.owner_comments.fetch_raw_comments", return_value=self.RAW), \
@@ -122,6 +128,7 @@ class SupersedeWaitsTest(unittest.TestCase):
             return True
 
         with patch("consumer.poll.current_issue_labels", return_value=None), \
+             patch("consumer.poll.current_issue_view", return_value=(False, set())), \
              patch("consumer.decide.current_labels", return_value=None), \
              patch("consumer.owner_comments.fetch_raw_comments", return_value=COMMENTS), \
              patch("consumer.waiting.find_record", side_effect=lambda item: state["rec"]), \
@@ -145,6 +152,7 @@ class PlannerTest(unittest.TestCase):
         self.assertIn("second amendment", b)
 
     def test_dispatch_planner_passes_the_latest_plan(self):
+        Fake(self)
         with patch("consumer.epic.find_latest_plan_comment", return_value="LAST PLAN"), \
              patch("consumer.epic.checkout_pr", return_value=Path("/w")), patch("consumer.epic.env_for", return_value={}), \
              patch("consumer.epic.write_dispatch_status"), patch("consumer.epic.cleanup"), \

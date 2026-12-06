@@ -15,12 +15,14 @@ import sys
 import subprocess
 from pathlib import Path
 
+from consumer import no_verdict, pool
+from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.closure import check_issue_closure, fetch_issue, fleet_evidence_for, post_issue_comment
 from consumer.credentials import agent_env_for, env_for, with_browser
 from consumer.dispatch import (
     AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, agent_output_path, checkout_pr, cleanup,
-    install_dependencies, read_result_text, run_bounded, killed, write_dispatch_status,
+    install_dependencies, read_result_text, run_bounded, killed, kill_reason, write_dispatch_status,
 )
 from consumer.issue_ref import find_referenced_issue
 from consumer.issue_state import STATE_WAITING, current_issue_labels
@@ -93,9 +95,13 @@ def build_verifier_brief(issue_title: str, issue_body: str, items: list[str], wo
     )
 
 
-def run_verifier(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None, str]:
+def run_verifier(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+                 result: dict | None = None) -> tuple[str | None, str]:
     """Returns (record_text_or_None, full_text). record_text is the re-formatted record
-    parsed from the agent's output, None when it produced no parseable record."""
+    parsed from the agent's output, None when it produced no parseable record: the record is
+    the verifier's verdict, and result["cause"] then names why (one of no_verdict.CAUSES)."""
+    result = {} if result is None else result
+    timeout = timeout or agent_timeout_for(repo_full_name)
     output_path = agent_output_path("verifier")
     try:
         try:
@@ -103,15 +109,19 @@ def run_verifier(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | 
                 [sys.executable, "-m", "consumer.runner", "verifier", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=with_browser(agent_env_for(repo_full_name, include_live_test=True)),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
+            log(f"verify: verifier {kill_reason(e, timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None, killed("verifier", e)
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the verifier produced no output at all)"
         full_text = read_result_text(output_path)
         record = parse_record(full_text)
         if record is None or not record.results:
+            result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
         if self_verify.is_fleet_repo(repo_full_name):
             # There `[unjudgeable]` is self-verification's alone and calls for this agent (closure.verifier_ran()):
@@ -129,11 +139,14 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
     """Returns None when this PR's issue has no live done-when items (caller then runs the
     ordinary closure check), else a human-readable outcome string (verification and closer
     handoff were handled here, or were skipped as already done). `unverified` (what the prosecutor could not
-    check, closure.unverified_at_merge()) goes to the closer with the record."""
+    check, closure.unverified_at_merge()) goes to the closer with the record. An issue, its comments or its labels that
+    could not be read defer the step (pool.RecordUnread): never "not an issue", "not yet verified" or "still waiting"."""
     issue_number = find_referenced_issue(pr_body, head_ref)
     if issue_number is None:
         return None
-    issue = fetch_issue(repo_full_name, issue_number)
+    issue = fetch_issue(repo_full_name, issue_number, strict=True)
+    if issue is COULD_NOT_READ:  # not "not an issue": the closure check would run in place of the verifier
+        pool.defer(f"{repo_full_name}#{issue_number}: the issue could not be read", pool.RecordUnread)
     if issue is None:
         return None
     body = issue.get("body", "") or ""
@@ -143,11 +156,15 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
         return None
 
     done = already_verified(repo_full_name, issue_number, pr_number)
-    if done is None:
-        return f"issue #{issue_number}: could not read comments to dedupe -- verification not run"
+    if done is None:  # a returned string is acted on as an outcome and not redelivered: defer, never guess
+        pool.defer(f"{repo_full_name}#{issue_number}: its comments could not be read to dedupe the verification",
+                   pool.RecordUnread)
     title = issue.get("title", "")
     if done:
-        if STATE_WAITING not in (current_issue_labels(repo_full_name, issue_number) or {STATE_WAITING}):
+        labels = current_issue_labels(repo_full_name, issue_number)
+        if labels is None:  # not "still waiting": the closer would run again on a handed-on issue
+            pool.defer(f"{repo_full_name}#{issue_number}: its labels could not be read", pool.RecordUnread)
+        if STATE_WAITING not in labels:
             return f"issue #{issue_number}: already verified for PR #{pr_number} and handed on -- skipped (redelivery)"
         closer = check_issue_closure(repo_full_name, issue_number, title, body, base_ref,
                                      extra_evidence=_with(done, unverified))
@@ -157,6 +174,9 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
         # Self-verification mode: the evidence is the fleet's own subsequent dispatches.
         record_text = self_verify.self_verify(
             items, repo_full_name, pr_number, load_enabled_repos() | {repo_full_name})
+        if record_text is COULD_NOT_READ:  # no record: not a "not yet observed" one over comments it never read
+            pool.defer(f"{repo_full_name}#{issue_number}: the comments self-verification judges by could not be read",
+                       pool.RecordUnread)
         if record_text is None:
             return None
         evidence = f"{marker_for(repo_full_name, pr_number)}\n{record_text}"
@@ -177,18 +197,21 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
     write_dispatch_status(workdir, repo_full_name, issue_number, "verifying live")
     try:
         install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
-        owner_text = owner_input(Item(repo_full_name, issue_number)).section()
-        record_text, full_text = run_verifier(
-            workdir, build_verifier_brief(title, body, items, workdir, install_status, owner_text,
-                                 fleet_evidence_for(title, body) + held_note), repo_full_name
-        )
+        owner = owner_input(Item(repo_full_name, issue_number))
+        owner_text = owner.section()
+        brief = build_verifier_brief(title, body, items, workdir, install_status, owner_text,
+                                     fleet_evidence_for(title, body) + held_note)
+        settled = no_verdict.settle(
+            Item(repo_full_name, issue_number), "verifier", no_verdict.input_key(title, body, owner.inputs()),
+            lambda timeout, result: run_verifier(workdir, brief, repo_full_name, timeout=timeout, result=result),
+            resume=no_verdict.RESUME_CLOSER)
+        record_text, full_text = settled.value
     finally:
         cleanup(workdir)
 
-    if record_text is None:
-        # Nothing trustworthy to hand over; post nothing with the PR marker so a
-        # redelivery can retry, and let the ordinary closure check decide.
-        return None
+    if settled.waiting:
+        # Nothing was verified: the issue waits, and no closure check runs on it meanwhile.
+        return f"issue #{issue_number}: {settled.waiting}"
     evidence = f"{marker_for(repo_full_name, pr_number)}\n{record_text}{paid_gate.run_marker(fp, record_text)}"
     if not post_issue_comment(repo_full_name, issue_number, evidence):
         return f"issue #{issue_number}: evidence comment FAILED to post -- closer not invoked"
@@ -215,9 +238,13 @@ def missing_section(verifier_text: str) -> str:
 
 def delivery_gate(repo_full_name: str, issue_number: int) -> str | None:
     """None when no live check may be held back: every merged PR that closes the issue is delivered (checks.delivered),
-    or none can be read. Otherwise the issue now waits on `delivered(repo, merge_sha)` (the closer re-runs when it is
-    met) and the returned outcome says so; "NONE: ..." when the delivery path itself is broken. A live check must not run,
-    and no paid run start, while the change is undelivered. Never raises."""
+    or none is merged. A delivery that cannot be read (the merged PRs, or a `checks.delivered` answer whose evidence
+    starts "error:") is never "delivered": the step is left for redelivery (pool.RecordUnread), so nothing runs now
+    and the check is not stranded without a wait. Otherwise the issue now waits on `delivered(repo, merge_sha)` (the
+    closer re-runs when it is met) and the returned outcome says so; "NONE: ..." when the delivery path itself is broken. A live check must not run,
+    and no paid run start, while the change is undelivered. Never raises, except pool.RecordUnread."""
+    from consumer import pool
+
     try:
         from consumer import checks, self_deploy, waiting
 
@@ -225,29 +252,40 @@ def delivery_gate(repo_full_name: str, issue_number: int) -> str | None:
         if self_verify.is_fleet_repo(repo_full_name) and not self_deploy.release_pending():
             return None
         shas = waiting._merged_referencing_pr_commits(repo_full_name, issue_number)
+        if shas is waiting.COULD_NOT_READ:  # not "nothing undelivered"
+            pool.defer(f"{repo_full_name}#{issue_number}: its delivery could not be read", pool.RecordUnread)
         pending = []
+        unread = None
         for sha in shas:
             res = checks.delivered(repo_full_name, sha)
             if res.get("failed"):
                 return f"NONE: the delivery path is broken: {res['evidence']}"
-            if not res.get("ok") and not str(res.get("evidence", "")).startswith("error:"):
-                pending.append((sha, res["evidence"]))
+            if not res.get("ok"):
+                if str(res.get("evidence", "")).startswith("error:"):
+                    unread = unread or (sha, res["evidence"])  # neither delivered nor pending: unknown
+                else:
+                    pending.append((sha, res["evidence"]))
+        if unread is not None:  # not "delivered": nothing runs now, the step is redelivered
+            pool.defer(f"{repo_full_name}#{issue_number}: the delivery of {unread[0][:10]} could not be read "
+                       f"({unread[1]})", pool.RecordUnread)
         if not pending:
             return None
         sha, why = pending[0]
         refusals: list[str] = []
-        ok = waiting.wait_on(Item(repo_full_name, issue_number), [], waiting.CLOSER_PENDING_REASON,
-                             checks=[("delivered", (repo_full_name, sha))], on_refusal=refusals.append)
+        ok = waiting.wait_or_keep(Item(repo_full_name, issue_number), [], waiting.CLOSER_PENDING_REASON,
+                                  checks=[("delivered", (repo_full_name, sha))], on_refusal=refusals.append)
         if not ok and refusals:
             # The wait was refused: if the change is delivered by now (a transient read, or a deploy landing
             # meanwhile), verification proceeds; any other refusal stands as before.
             if checks.delivered(repo_full_name, sha).get("ok"):
                 return None
-            ok = waiting.wait_on(Item(repo_full_name, issue_number), [], waiting.CLOSER_PENDING_REASON,
-                                 checks=[("delivered", (repo_full_name, sha))])
+            ok = waiting.wait_or_keep(Item(repo_full_name, issue_number), [], waiting.CLOSER_PENDING_REASON,
+                                      checks=[("delivered", (repo_full_name, sha))])
         return (f"WAITING: the change at {sha[:10]} is not delivered yet ({why}); waiting on "
                 f"delivered({repo_full_name}, {sha[:10]}), no live check run" if ok
                 else "NONE: the wait on delivery FAILED to record")
+    except pool.AgentDeferred:
+        raise
     except Exception:  # noqa: BLE001 -- an unreadable delivery state does not block verification
         return None
 
@@ -260,7 +298,10 @@ def core_state_note(repo_full_name: str, issue_number: int) -> str:
 
         if self_verify.is_fleet_repo(repo_full_name):
             return ""
-        for sha in waiting._merged_referencing_pr_commits(repo_full_name, issue_number):
+        shas = waiting._merged_referencing_pr_commits(repo_full_name, issue_number)
+        if shas is waiting.COULD_NOT_READ:
+            return ""
+        for sha in shas:
             res = checks.delivered(repo_full_name, sha)
             if res.get("core_state") == "unverified":
                 return (f"{checks.CORE_STATE_UNVERIFIED}: the plugin reports no reconcile, so a failure that matches "
@@ -319,18 +360,22 @@ def verify_live_issue(repo_full_name: str, issue_number: int, issue_title: str, 
     write_dispatch_status(workdir, repo_full_name, issue_number, "verifying live")
     try:
         install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
-        owner_text = owner_input(Item(repo_full_name, issue_number)).section()
-        record_text, full = run_verifier(
-            workdir, build_verifier_brief(issue_title, issue_body, items, workdir, install_status, owner_text,
-                                          fleet_evidence_for(issue_title, issue_body) + held_note + judged_note),
-            repo_full_name
-        )
+        owner = owner_input(Item(repo_full_name, issue_number))
+        owner_text = owner.section()
+        brief = build_verifier_brief(issue_title, issue_body, items, workdir, install_status, owner_text,
+                                     fleet_evidence_for(issue_title, issue_body) + held_note + judged_note)
+        settled = no_verdict.settle(
+            Item(repo_full_name, issue_number), "verifier",
+            no_verdict.input_key(issue_title, issue_body, owner.inputs()),
+            lambda timeout, result: run_verifier(workdir, brief, repo_full_name, timeout=timeout, result=result),
+            resume=no_verdict.RESUME_CLOSER)
+        record_text, full = settled.value
         if result is not None:
             result["full_text"] = full
     finally:
         cleanup(workdir)
-    if record_text is None:
-        return "NONE: verifier produced no parseable record"
+    if settled.waiting:
+        return settled.waiting
     if judged:
         record_text = format_record(VerificationRecord(judged + parse_record(record_text).results))
     note = core_state_note(repo_full_name, issue_number)
@@ -369,10 +414,14 @@ def _close_on_self_record(repo_full_name: str, issue_number: int, issue_title: s
 REEVALUATION_KEY = "unjudgeable-reevaluation"
 
 
-def _held_by_no_heading(repo_full_name: str, issue_number: int) -> bool:
+def _held_by_no_heading(repo_full_name: str, issue_number: int):
     """True when a fleet record on the item says `[unverifiable]` only because this code could not judge the item:
-    the form written before `unjudgeable` existed."""
-    for comment in trusted_comments(fetch_raw_comments(repo_full_name, issue_number)):
+    the form written before `unjudgeable` existed. COULD_NOT_READ when the item's comments could not be read: never
+    "not held" (the caller skips the item and says so)."""
+    comments = fetch_raw_comments(repo_full_name, issue_number)
+    if comments is None:
+        return COULD_NOT_READ
+    for comment in trusted_comments(comments):
         record = record_in(comment.get("body") or "")
         if record is not None and any(r.status == UNVERIFIABLE and r.evidence == self_verify.NO_HEADING
                                       for r in record.results):
@@ -394,12 +443,18 @@ def reevaluate_unjudged_items() -> list[str]:
     out: list[str] = []
     rows = waiting._gh_json(repo, ["issue", "list", "--repo", repo, "--state", "open", "--label", STATE_WAITING,
                                    "--limit", "200", "--json", "number,labels"])
+    if not isinstance(rows, list):  # not "no waiting issues": logged, and left for the next startup
+        log(f"verify: could not read the waiting issues of {repo}: none is re-evaluated this startup")
     for row in rows if isinstance(rows, list) else []:
         number = int(row["number"])
         if STATE_EPIC in {label.get("name") for label in row.get("labels") or []}:
             continue
         try:
-            if not _held_by_no_heading(repo, number):
+            held = _held_by_no_heading(repo, number)
+            if held is COULD_NOT_READ:
+                out.append(f"{repo}#{number}: its comments could not be read: not re-evaluated this startup")
+                continue
+            if not held:
                 continue
             item = Item(repo, number)
             issue, branch = fetch_issue(repo, number), _default_branch(repo)
@@ -417,7 +472,7 @@ def reevaluate_unjudged_items() -> list[str]:
                 return outcome or "no merged PR could be read: not re-evaluated"
 
             _, rec = waiting.find_record(item)
-            outcome = waiting._next_step(item, rec or {}, step)
+            outcome = waiting._next_step(item, waiting.as_unknown(rec) or {}, step)
             if reached:
                 budget.finish_release(item, REEVALUATION_KEY)
             out.append(f"{repo}#{number}: {outcome}")

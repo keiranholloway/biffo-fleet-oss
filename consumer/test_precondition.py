@@ -1,10 +1,12 @@
 """A failure verdict waits on its precondition, never a bare needs-human (consumer/precondition.py)."""
+import json
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from consumer import implement, precondition
-from consumer._testing import row_comments
+from consumer import implement, pool, precondition
+from consumer._testing import no_decider, pr_names_no_issue, row_comments
 from consumer.decision_options import parse_decision_options
 from consumer.owner_comments import OwnerInput
 from consumer.routes import apply_route
@@ -72,6 +74,8 @@ class ConditionBlockTest(unittest.TestCase):
         self.assertNotEqual(precondition.fingerprint(out), precondition.fingerprint("FAILED consumer/test_c.py::T::test_z"))
 
 
+@no_decider
+@pr_names_no_issue
 class RouteResolutionTest(Base):
     def test_builder_could_not_fix_with_an_event_condition_waits_on_it(self):
         with patch("consumer.escalate.fail") as fail:
@@ -231,7 +235,14 @@ class RetryEvidenceTest(Base):
         self.assertIn("Failing: consumer/test_a.py::T::test_x", briefs[0])
 
 
+@no_decider
 class StartupRerouteTest(Base):
+    def setUp(self):
+        super().setUp()
+        p = patch("consumer.owner_comments.item_answers", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_a_bare_needs_human_item_with_a_resolvable_condition_moves_to_waiting(self):
         self.rec = {"failure": {"agent": "builder", "outcome": "COULD_NOT_FIX", "cause": "x",
                                 "detail": "### Blocked by\nCondition: item(o/other#9)"}}
@@ -312,12 +323,14 @@ class StartupRerouteTest(Base):
 
     def test_a_bare_item_with_no_cause_is_unknown_and_gets_no_decision(self):
         rows = [{"number": 5, "comments": [{"author": {"login": "biffo-fleet[bot]", "type": "Bot"}, "body": "parked"}]}]
-        with row_comments(rows), patch("consumer.waiting._gh_json", side_effect=lambda r, a: rows if a[0] == "issue" else []):
+        with row_comments(rows), patch("consumer.waiting._gh_json",
+                                       side_effect=lambda r, a: rows if a[0] == "issue" else {"body": ""}):
             out = precondition.reroute_needs_human([R])
         self.assertEqual(self.waits, [])
         self.assertEqual(self.comments, [])
         self.assertEqual(self.rec["failure"]["outcome"], "UNKNOWN")
-        self.assertIn("UNKNOWN", out[R][0])
+        self.assertIn("no recorded cause", out[R][0])
+        self.assertIn("left alone", out[R][0])
 
     def test_an_unreadable_record_is_left_alone(self):
         from consumer import waiting
@@ -361,7 +374,9 @@ class StartupRerouteTest(Base):
         ev = [{"event": "labeled", "label": {"name": "needs-human"}, "created_at": "2026-10-15T13:45:00Z"}]
 
         def gh(repo, args):
-            return ev if args[0] == "api" else rows if args[0] == "issue" else []
+            if args[0] == "api":
+                return ev if "/events" in args[1] else {"body": ""}
+            return rows if args[0] == "issue" else []
 
         with row_comments(rows), patch("consumer.waiting._gh_json", side_effect=gh):
             out = precondition.reroute_needs_human([R])
@@ -377,6 +392,273 @@ class StartupRerouteTest(Base):
 
         with row_comments(rows), patch("consumer.waiting._gh_json", side_effect=gh):
             self.assertEqual(precondition.reroute_needs_human([R]), {})
+
+    def _placeholder(self, body, comments=None):
+        """A routing change over an item whose record holds the placeholder UNKNOWN failure."""
+        item = self._parked(rerouted_at_sha="a" * 40)
+        self.rec["failure"] = {"agent": "fleet", "outcome": "UNKNOWN",
+                               "cause": "parked with no recorded cause and no 'Needs a person:' comment to rebuild it from"}
+        if comments is None:
+            comments = [{"author": {"login": "biffo-fleet[bot]", "type": "Bot"}, "body": "### Option: Record the result\nx"}]
+        row = None if body is None else {"body": body}
+        with patch("consumer.waiting._gh_json", return_value=row):
+            return self._run(item, "b" * 40, changed=True, comments=comments)
+
+    OWNER_BODY = "This is an owner action with no code to build, so do not dispatch an implementer."
+
+    def test_a_placeholder_unknown_posts_no_decision_over_an_owner_items_question(self):
+        self.assertEqual(self._placeholder(self.OWNER_BODY), "owner question stands: left alone")
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self.rec["rerouted_at_sha"], "b" * 40)
+
+    def test_a_placeholder_rebuilt_from_its_own_comment_posts_nothing_over_a_newer_owner_question(self):
+        bot = {"login": "biffo-fleet[bot]", "type": "Bot"}
+        old = ("Needs a person: **fleet UNKNOWN: parked with no recorded cause and no 'Needs a person:' comment to "
+               "rebuild it from**")
+        self.rec = {}
+        comments = [{"author": bot, "body": old}, {"author": bot, "body": "### Option: Record the result\nx"}]
+        with patch("consumer.waiting._gh_json", return_value={"body": self.OWNER_BODY}):
+            out = self._run(Item(R, 7), "b" * 40, changed=True, comments=comments)
+        self.assertEqual(out, "owner question stands: left alone")
+        self.assertEqual(self.comments, [])
+
+    def test_an_owner_reply_after_the_question_does_not_let_the_placeholder_post_over_it(self):
+        comments = [{"author": {"login": "biffo-fleet[bot]", "type": "Bot"}, "body": "### Option: Record the result\nx"},
+                    {"author": {"login": "someone", "type": "User"}, "authorAssociation": "OWNER", "body": "Looking."}]
+        self.assertEqual(self._placeholder(self.OWNER_BODY, comments=comments), "owner question stands: left alone")
+        self.assertEqual(self.comments, [])
+
+    def test_a_placeholder_unknown_with_an_unreadable_body_is_left_unmarked(self):
+        self.assertEqual(self._placeholder(None), "item body unreadable: left alone")
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self.rec["rerouted_at_sha"], "a" * 40)
+
+    def test_a_placeholder_unknown_with_nothing_to_derive_is_left_alone_and_never_a_decision(self):
+        # _run() fakes the decider itself: had it been asked, its (empty) proposal would have been formatted
+        with patch("consumer.escalate.format_failure_comment") as asked:
+            self.assertEqual(self._placeholder("Build the thing."),
+                             "no recorded cause and nothing to derive one from: left alone")
+            bare = [{"author": {"login": "biffo-fleet[bot]", "type": "Bot"}, "body": "parked"}]
+            self.assertIn("left alone", self._placeholder(self.OWNER_BODY, comments=bare))
+        asked.assert_not_called()
+        self.assertEqual((self.comments, self.waits), ([], []))
+        with patch("consumer.waiting._gh_json", return_value={"body": "Build the thing."}), \
+                patch("consumer.precondition.log") as lg:
+            precondition._rederive(Item(R, 7))
+        self.assertIn("no recorded cause and no open dependency", lg.call_args.args[0])
+
+    def test_a_placeholder_unknown_with_open_dependencies_waits_on_them_and_is_never_a_decision(self):
+        with patch("consumer.escalate.format_failure_comment") as asked, \
+                patch("consumer.owner_only.open_dependencies", side_effect=lambda deps: deps):
+            out = self._placeholder("Build the thing.\n\nDepends-on: #9")
+        self.assertEqual(out, f"no recorded cause: waiting on {R}#9")
+        self.assertEqual(self.waits[0][:2], (Item(R, 7), [(R, 9)]))
+        asked.assert_not_called()
+        self.assertEqual(self.comments, [])
+
+    def test_an_item_parked_on_a_fleet_fault_waits_on_the_fault_gap_even_with_options(self):
+        item = Item(R, 7)
+        self.rec = {"failure": {"agent": "waiting", "outcome": "REFUSED", "cause": "the wait could not be recorded"}}
+        comments = [{"author": {"login": "biffo-fleet[bot]", "type": "Bot"},
+                     "body": "Needs a person: **waiting REFUSED: x**\n\n### Option: Redesign\nx\n### Option: Close\ny"}]
+        rows = [{"number": item.number, "comments": comments}]
+        with row_comments(rows), patch("consumer.waiting._gh_json", side_effect=lambda r, a: rows if a[0] == "issue" else []), \
+                patch("consumer.retry.fault", return_value=True) as fault, \
+                patch("consumer.escalate._decider_proposal") as decider:
+            self.assertTrue(precondition.parked_by_fleet_fault(item))
+            out = precondition.reroute_needs_human([R])
+        self.assertEqual(out[R], [f"#{item.number}: fleet fault: waiting on the fleet fault gap"])
+        fault.assert_called_once()
+        decider.assert_not_called()
+        self.assertEqual(self.comments, [])
+
+
+class DeferredRerouteTest(Base):
+    """A re-route cut short by a deferral leaves nothing marked as done."""
+
+    def setUp(self):
+        super().setUp()
+        p = patch("consumer.owner_comments.item_answers", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _parked(self, **rec):
+        self.rec = {"rerouted": True, "failure": {"agent": "fleet", "outcome": "parked", "cause": "boom", "detail": "d"}, **rec}
+        return Item(R, 7)
+
+    def test_a_reroute_deferred_by_an_unread_default_branch_runs_again_at_the_next_startup(self):
+        # Base fakes _default_branch as unreadable, so the real _decider_proposal() defers
+        failure = {"agent": "closer", "outcome": "NOT_CLOSE", "cause": "gaps", "detail": "d"}
+        for before in ({}, {"rerouted": True, "rerouted_at_sha": "a" * 40}):
+            self.rec = {"failure": failure, **before}
+            with patch("consumer.precondition._deployed_sha", return_value="b" * 40), \
+                    patch("consumer.self_deploy._git") as git:
+                git.return_value.returncode, git.return_value.stdout = 0, "consumer/routes.py\n"
+                for _ in range(2):
+                    with self.assertRaises(pool.RecordUnread):
+                        precondition.reroute_item(Item(R, 7), [])
+                    self.assertEqual(self.rec.get("rerouted"), before.get("rerouted"))
+                    self.assertEqual(self.rec.get("rerouted_at_sha"), before.get("rerouted_at_sha"))
+            self.assertEqual(self.comments, [])
+
+    def test_a_rederive_of_an_item_with_no_cause_cut_short_by_an_unread_read_runs_again(self):
+        from consumer import waiting
+
+        body = {"body": "Build the thing.\n\nDepends-on: #9"}
+        placeholder = {"agent": "fleet", "outcome": "UNKNOWN",
+                       "cause": "parked with no recorded cause and no 'Needs a person:' comment to rebuild it from"}
+        cuts = {
+            "dependencies": ("consumer.owner_only.dependencies", {"side_effect": pool.RecordUnread("cut")}),
+            "drain": ("consumer.owner_only.dependencies", {"side_effect": pool.AgentDeferred("drain")}),
+            "body": ("consumer.waiting._gh_json", {"return_value": None}),
+            "wait": ("consumer.waiting.wait_on", {"return_value": waiting.UNWRITTEN}),
+        }
+        # no cause yet; a record already holding the placeholder, re-routed under an older routing revision
+        for before in ({}, {"rerouted": True, "rerouted_at_sha": "a" * 40, "failure": placeholder}):
+            for name, (target, kw) in cuts.items():
+                self.rec = dict(before)
+                with patch("consumer.precondition._deployed_sha", return_value="b" * 40), \
+                        patch("consumer.self_deploy._git") as git, \
+                        patch("consumer.waiting._gh_json", return_value=body), \
+                        patch("consumer.owner_only.open_dependencies", side_effect=lambda deps: deps or [(R, 9)]), \
+                        patch(target, **kw):
+                    git.return_value.returncode, git.return_value.stdout = 0, "consumer/routes.py\n"
+                    for _ in range(2):
+                        with self.assertRaises(pool.AgentDeferred, msg=name):
+                            precondition.reroute_item(Item(R, 7), [])
+                        self.assertEqual(self.rec.get("rerouted"), before.get("rerouted"), name)
+                        self.assertEqual(self.rec.get("rerouted_at_sha"), before.get("rerouted_at_sha"), name)
+                self.assertEqual(self.comments, [])
+
+    def test_a_reroute_cut_short_by_any_deferral_is_not_marked(self):
+        for error in (pool.RecordUnread, pool.UsageLimited, pool.AgentDeferred):
+            for at in ("consumer.precondition._resolve", "consumer.escalate._decider_proposal"):
+                item = self._parked(rerouted_at_sha="a" * 40)
+                with patch("consumer.precondition._deployed_sha", return_value="b" * 40), \
+                        patch("consumer.precondition.reroute_due", return_value=True), \
+                        patch("consumer.precondition._resolve", return_value=None), \
+                        patch(at, side_effect=error("cut")):
+                    with self.assertRaises(error):
+                        precondition.reroute_item(item, [])
+                self.assertEqual(self.rec["rerouted_at_sha"], "a" * 40, (error, at))
+
+    def test_a_closed_blocker_release_cut_short_is_not_used_up_and_the_pr_keeps_its_state(self):
+        for error in (pool.RecordUnread, pool.AgentDeferred):
+            self.rec = {}
+            with patch("consumer.waiting.read_target", return_value={"state": "closed"}), \
+                    patch("consumer.waiting.is_met", return_value=True), \
+                    patch("consumer.decide.current_labels", return_value=["needs-human"]), \
+                    patch("consumer.poll.redispatch_pr", side_effect=error("cut")), \
+                    patch("consumer.transition.transition", return_value=True) as moved:
+                with self.assertRaises(error):
+                    precondition.resolve(Item(R, 7, "pr"), "merge", "X",
+                                         detail="### Blocked by\nCondition: item(o/r#9)")
+            self.assertEqual(self.rec["stall"]["released_blockers"], [], error)
+            self.assertEqual([c.args[1] for c in moved.call_args_list], [None, "needs-human"], error)
+            self.assertEqual(self.waits, [])
+
+    def test_a_recommended_action_cut_short_by_a_drain_is_not_taken_for_an_owner_choice(self):
+        with patch("consumer.precondition.recommended_fleet_action", return_value="retry"), \
+                patch("consumer.transition.transition", side_effect=pool.AgentDeferred("drain")):
+            with self.assertRaises(pool.AgentDeferred):
+                precondition.take_recommended(Item(R, 7), "p", "merge", "X")
+
+
+class UnwrittenPutBackTest(unittest.TestCase):
+    """The comment reads still fail when a mark is to be put back: the put-back is kept, and made before the record is
+    next judged. Real record reads and writes over a fake gh."""
+
+    def setUp(self):
+        from consumer import reads, retry
+
+        self.record, self.broken, self.break_on_write = None, False, True
+        retry.reset()
+        self.addCleanup(retry.reset)
+        for target, kw in (("consumer.waiting._gh", dict(side_effect=self._gh)),
+                           ("consumer.precondition._deployed_sha", dict(return_value="b" * 40)),
+                           ("consumer.owner_comments.item_answers", dict(return_value=[]))):
+            p = patch(target, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(reads, "sleep", lambda s: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _gh(self, repo, args, *a, **k):
+        done = subprocess.CompletedProcess
+        if "-f" in args:
+            self.record = next(x for x in args if x.startswith("body="))[len("body="):]
+            self.broken = self.broken or self.break_on_write
+            return done([], 0, "{}", "")
+        if any("/comments" in x for x in args):
+            if self.broken:
+                return done([], 1, "", "HTTP 502")
+            row = {"id": 1, "body": self.record, "user": {"login": "biffo-fleet[bot]", "type": "Bot"}}
+            return done([], 0, json.dumps(row) if self.record else "", "")
+        return done([], 0, json.dumps({"body": "Build it.", "state": "open"}), "")
+
+    def _cut_then_recover(self):
+        from consumer import retry
+
+        with self.assertRaises(pool.RecordUnread):
+            precondition.reroute_item(Item(R, 7), [])
+        pool.clear_deferred()
+        self.assertTrue(retry.kept(Item(R, 7)))
+        self.break_on_write = False
+        retry.restart()  # the next startup reads the kept write back from the state directory
+
+    def test_the_next_reroute_runs_again_before_any_check_pass(self):
+        from consumer import retry, waiting
+
+        self._cut_then_recover()
+        self.assertEqual(precondition.reroute_item(Item(R, 7), []),
+                         "its earlier re-route mark could not be put back: left alone")  # reads still failing
+        self.broken = False
+        self.assertEqual(precondition.reroute_item(Item(R, 7), []),
+                         "no recorded cause and nothing to derive one from: left alone")
+        self.assertEqual(retry.kept(Item(R, 7)), [])
+        self.assertTrue(waiting.find_record(Item(R, 7))[1]["rerouted"])
+        self.assertEqual(precondition.reroute_item(Item(R, 7), []), "already re-routed")
+
+    def test_the_startup_pass_puts_the_mark_back_before_skipping_an_item_with_options(self):
+        self._cut_then_recover()
+        self.broken = False
+        comments = [{"author": {"login": "biffo-fleet[bot]", "type": "Bot"}, "body": "### Option: Close\nx"}]
+        rows = [{"number": 7, "comments": comments}]
+        seen = []
+        with row_comments(rows), \
+                patch("consumer.waiting._gh_json", side_effect=lambda r, a: rows if a[0] == "issue" else []), \
+                patch("consumer.precondition._label_time", return_value=None), \
+                patch("consumer.precondition._has_options", return_value=True), \
+                patch("consumer.precondition.parked_by_push_refusal", return_value=False), \
+                patch("consumer.precondition.parked_by_fleet_fault", return_value=False), \
+                patch("consumer.precondition._stale_reroute",
+                      side_effect=lambda item: seen.append(self.record) and False):
+            precondition.reroute_needs_human([R])
+        self.assertNotIn("rerouted", seen[0].splitlines()[0])
+
+    def test_a_closed_blocker_whose_use_could_not_be_put_back_releases_at_the_next_try(self):
+        from consumer import retry
+
+        def release():
+            return precondition.release_closed_blocker(
+                Item(R, 7, "pr"), "merge X", precondition.Condition("item", (R, 9)), "", "")
+
+        with patch("consumer.waiting.read_target", return_value={"state": "closed"}), \
+                patch("consumer.waiting.is_met", return_value=True):
+            with patch("consumer.precondition._return_to_flow", side_effect=pool.AgentDeferred("drain")), \
+                    self.assertRaises(pool.AgentDeferred):
+                release()
+            pool.clear_deferred()
+            self.assertTrue(retry.kept(Item(R, 7, "pr")))
+            self.break_on_write = False
+            with self.assertRaises(pool.RecordUnread):  # reads still failing
+                release()
+            pool.clear_deferred()
+            self.broken = False
+            with patch("consumer.precondition._return_to_flow", return_value="released"):
+                self.assertEqual(release(), "released")
+        self.assertEqual(retry.kept(Item(R, 7, "pr")), [])
 
 
 class ProseBlockerTest(Base):

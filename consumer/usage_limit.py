@@ -15,10 +15,19 @@ The one record is `<state dir>/usage-limit.json` (every time is ISO 8601, UTC):
     resumed_at    when the poller last cleared the pause, until a run ends without hitting the limit
     hits          when the limit was hit: one entry per pause begun or extended, never one per run
     prs           PRs whose dispatch was cut short, run again on resume
+    epics         epics whose planner was cut short and that no message or re-check would run: run again on resume
+                  or at poller start (waiting.resume_unplanned_epics()); each stays until its planner has run
+    answered      those of `epics` cut off in the startup release of an owner answer, so still `needs-human` (the
+                  others have no state, or are `ready`)
+    targets       per cut-off planner ("owner/repo#N"), the other repos its brief listed: some are named only in
+                  triage's findings, so the run again cannot resolve them from the issue
     decision      the owner's decision issue in the fleet repo, once filed
     ask_pending   when filing or updating that issue last failed; retried
 
-`summary()` gives the facts a dashboard shows: the current pause and the hits of the last 7 days.
+`summary()` gives the facts a dashboard shows: the current pause and the hits of the last 7 days. With `[aws]
+dashboard_bucket` configured, `publish_status()` writes STATUS_FIELDS of them to STATUS_KEY in that bucket: at poller
+start, when a pause is set or extended, on resume and on the 15-minute check pass. The bucket is public, so nothing
+else goes in.
 
 When the limit is hit on USAGE_LIMIT_DECISION_DAYS or more of the last 7 days, or one pause lasts longer than
 USAGE_LIMIT_LONG_PAUSE_SECONDS (both in fleet-bounds.yml), the owner gets one decision issue in the fleet repo. It is
@@ -36,11 +45,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from consumer import bounds, lease, pool
+from consumer import bounds, config, lease, pool
 from consumer.branding import PRODUCT_NAME
 
 RECORD_FILE = "usage-limit.json"
 LOCK_NAME = "usage-limit"
+STATUS_KEY = "fleet-status.json"  # deploy/terraform grants s3:PutObject on this key only
+STATUS_FIELDS = ("paused", "reset_at", "hits_last_7_days")
+S3_TIMEOUT_SECONDS = 5  # publishing runs in the receive loop: a slow S3 must not hold it up
 DEFAULT_PAUSE = timedelta(minutes=30)
 RESUME_DELAY = timedelta(minutes=2)
 # A limit hit this soon after a resume is the first run after it hitting again: the same pause, extended.
@@ -234,20 +246,43 @@ def summary(now: datetime | None = None) -> dict:
             "hits_last_7_days": sum(1 for t in _recent_hits(record, now) if now - t < WEEK)}
 
 
-def record_hit(limit: Limit, now: datetime | None = None) -> datetime:
-    """Sets (or extends) the pause for a run that hit the limit and asks the owner when that is due. Returns the
-    reset time the pause now holds."""
-    now = now or _now()
+def _s3_client():
+    import boto3
+    from botocore.config import Config
+
+    # A session of its own: boto3's default session is not safe to create clients on from several threads.
+    return boto3.session.Session().client("s3", config=Config(
+        connect_timeout=S3_TIMEOUT_SECONDS, read_timeout=S3_TIMEOUT_SECONDS, retries={"total_max_attempts": 2}))
+
+
+def publish_status(now: datetime | None = None) -> None:
+    """Writes the public status object to the dashboard bucket; does nothing when none is configured. Never raises."""
+    try:
+        bucket = config.get().dashboard_bucket
+        if not bucket:
+            return
+        with lease.hold(f"{LOCK_NAME}-publish", wait=True):  # an older status must never overwrite a newer one
+            facts = summary(now)
+            _s3_client().put_object(Bucket=bucket, Key=STATUS_KEY, ContentType="application/json",
+                                    Body=json.dumps({k: facts[k] for k in STATUS_FIELDS}).encode())
+    except Exception as e:  # noqa: BLE001 -- publishing must never break the pause or the poller
+        log(f"usage-limit: could not publish {STATUS_KEY}: {e!r}")
+
+
+def _set_pause(limit: Limit, now: datetime) -> tuple[datetime, bool, bool | None]:
+    """Writes the hit to the record. Returns (the reset time the pause now holds, whether the pause changed, whether
+    a new hit extended an earlier pause -- None when there was no new hit)."""
     reset = limit.reset_at or now + DEFAULT_PAUSE
     with lease.hold(LOCK_NAME, wait=True):
         record = load()
         held = _time(record.get("reset_at"))
         if held is not None and now < held + RESUME_DELAY:  # another run of the same moment: one hit, one pause
-            if limit.reset_at is not None and (not record.get("given") or reset > held):
+            moved = limit.reset_at is not None and (not record.get("given") or reset > held)
+            if moved:
                 record.update(reset_at=_iso(reset), given=True)
                 _save(record)
                 log(f"usage-limit: the pause now holds until the reset at {_iso(reset)}")
-            return _time(record["reset_at"])
+            return _time(record["reset_at"]), moved, None
         # When the last pause ended: when the poller cleared it, or (not cleared yet) when it was due to.
         ended = held + RESUME_DELAY if held is not None else _time(record.get("resumed_at"))
         extended = bool(record.get("since")) and ended is not None and now - ended <= EXTEND_WINDOW
@@ -255,10 +290,22 @@ def record_hit(limit: Limit, now: datetime | None = None) -> datetime:
                       since=record["since"] if extended else _iso(now),
                       hits=[_iso(t) for t in _recent_hits(record, now)] + [_iso(now)])
         _save(record)
-    log(f"usage-limit: {'pause extended' if extended else 'PAUSE'}: no agent starts until "
-        f"{_iso(reset + RESUME_DELAY)} (reset {_iso(reset)}{'' if limit.reset_at else ', none given: 30 minutes'}): "
-        f"{limit.message}")
-    ask_owner_if_due(now)
+    return reset, True, extended
+
+
+def record_hit(limit: Limit, now: datetime | None = None) -> datetime:
+    """Sets (or extends) the pause for a run that hit the limit and, when the pause changed, publishes the status and
+    asks the owner when that is due. Returns the reset time the pause now holds."""
+    now = now or _now()
+    reset, changed, extended = _set_pause(limit, now)
+    if not changed:  # another run of the same moment, with nothing new to say
+        return reset
+    publish_status(now)
+    if extended is not None:  # a new hit; else only the held pause's reset moved
+        stated = "" if limit.reset_at else ", none given: 30 minutes"
+        log(f"usage-limit: {'pause extended' if extended else 'PAUSE'}: no agent starts until "
+            f"{_iso(reset + RESUME_DELAY)} (reset {_iso(reset)}{stated}): {limit.message}")
+    ask_owner_if_due(now)  # a moved reset can be what makes the pause a long one
     return reset
 
 
@@ -302,6 +349,62 @@ def remember_pr(repo: str, number: int) -> None:
         log(f"usage-limit: could not remember {repo}#{number}: {e!r}")
 
 
+def remember_epic(repo: str, number: int, answered: bool = False) -> None:
+    """An epic's planner was cut short: it is run again on resume. `answered`: it was cut off in the startup release
+    of an owner answer, so the epic is still `needs-human` (else it has no state, or is `ready`). Never raises."""
+    try:
+        with lease.hold(LOCK_NAME, wait=True):
+            record = load()
+            added = False
+            for key in ("epics", "answered") if answered else ("epics",):
+                entries = record.get(key) or []
+                if [repo, int(number)] not in entries:
+                    record[key] = entries + [[repo, int(number)]]
+                    added = True
+            if added:
+                _save(record)
+    except Exception as e:  # noqa: BLE001 -- the deferral must still happen
+        log(f"usage-limit: could not remember the epic {repo}#{number}: {e!r}")
+
+
+def remembered_epics() -> list[tuple[str, int]]:
+    return [(r, int(n)) for r, n in load().get("epics") or []]
+
+
+def is_answered_epic(repo: str, number: int) -> bool:
+    return [repo, int(number)] in (load().get("answered") or [])
+
+
+def remember_targets(repo: str, number: int, targets: list[str]) -> None:
+    """The other repos listed in the brief of an epic's cut-off planner, for the run again. Never raises."""
+    try:
+        with lease.hold(LOCK_NAME, wait=True):
+            record = load()
+            kept = record.get("targets") or {}
+            key = f"{repo}#{int(number)}"
+            if kept.get(key, []) != list(targets):
+                kept.pop(key, None)
+                if targets:
+                    kept[key] = list(targets)
+                record["targets"] = kept
+                _save(record)
+    except Exception as e:  # noqa: BLE001 -- the deferral must still happen
+        log(f"usage-limit: could not remember the target repos of the epic {repo}#{number}: {e!r}")
+
+
+def remembered_targets(repo: str, number: int) -> list[str]:
+    return list((load().get("targets") or {}).get(f"{repo}#{int(number)}") or [])
+
+
+def forget_epic(repo: str, number: int) -> None:
+    with lease.hold(LOCK_NAME, wait=True):
+        record = load()
+        for key in ("epics", "answered"):
+            record[key] = [e for e in record.get(key) or [] if e != [repo, int(number)]]
+        (record.get("targets") or {}).pop(f"{repo}#{int(number)}", None)
+        _save(record)
+
+
 def take_resume(now: datetime | None = None) -> dict | None:
     """Clears a pause whose end has passed and returns {"prs": [(repo, number)]} to run again, else None. Only one
     caller gets it."""
@@ -318,6 +421,7 @@ def take_resume(now: datetime | None = None) -> dict | None:
         record.update(reset_at=None, given=None, prs=None, resumed_at=_iso(now))
         _save(record)
     log(f"usage-limit: RESUME: the pause since {record.get('since')} is over, running what was deferred")
+    publish_status(now)
     return {"prs": prs}
 
 

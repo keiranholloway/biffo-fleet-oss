@@ -1,26 +1,33 @@
 name: Release
 
 # Pushing a tag `vMAJOR.MINOR.PATCH` builds the sdist and wheel, proves the wheel installs and runs,
-# and attaches both to a GitHub release. `workflow_dispatch` runs the build and checks only.
+# and attaches both to a GitHub release. With the repository variable PUBLISH_RELEASES=true it also
+# publishes the container image to GHCR and the package to PyPI; without it those two jobs are
+# skipped (docs/operating/releasing.md). `workflow_dispatch` runs the build and checks only.
+# Every action is pinned to a commit SHA, and each job names the only permissions it gets.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   build:
     name: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      # The script needs Python 3.11+ (tomllib), which the runner's own python3 may not be.
       - name: Tag matches pyproject.toml and CHANGELOG.md
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
-        run: python3 scripts/check_release.py "${GITHUB_REF_NAME}"
+        run: uv run --no-project --python 3.13 scripts/check_release.py "${GITHUB_REF_NAME}"
       - name: Build the sdist and wheel
         run: uv build --out-dir dist
       - name: The wheel installs into a fresh venv and runs
@@ -28,7 +35,7 @@ jobs:
           uv venv --python 3.13 "$RUNNER_TEMP/venv"
           uv pip install --python "$RUNNER_TEMP/venv" dist/*.whl
           "$RUNNER_TEMP/venv/bin/biffo-fleet" --help
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
           path: dist/*
@@ -42,7 +49,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist
           path: dist
@@ -53,3 +60,43 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes \
             $(case "${GITHUB_REF_NAME}" in *-*) echo --prerelease;; esac)
+
+  image:
+    name: image
+    if: ${{ startsWith(github.ref, 'refs/tags/') && vars.PUBLISH_RELEASES == 'true' }}
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build the image, check it runs and push it to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A throwaway Docker config: the registry login does not outlive the job on any runner.
+          export DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/docker.XXXXXX")"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          scripts/publish_image.sh "ghcr.io/${GITHUB_REPOSITORY}" "${GITHUB_REF_NAME}"
+
+  pypi:
+    name: pypi
+    if: ${{ startsWith(github.ref, 'refs/tags/') && vars.PUBLISH_RELEASES == 'true' }}
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # PyPI's trusted publisher names this workflow and this environment; no token is stored.
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

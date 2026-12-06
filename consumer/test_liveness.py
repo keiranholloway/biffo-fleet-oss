@@ -50,8 +50,9 @@ class LivenessTest(unittest.TestCase):
         self.fleet = FleetIssues()
         self.stuck = True
         for p in (
-            patch("consumer.liveness.repo_at_capacity", return_value=False),
+            patch("consumer.liveness.in_progress_count", return_value=0),
             patch("consumer.liveness._list", side_effect=self._list),
+            patch("consumer.liveness._list_prs", return_value=[]),  # its read (gh, which fails here) is not the subject
             patch("consumer.liveness._list_items", return_value=[]),
             patch("consumer.capability_gap.list_open_issues", side_effect=self.fleet.list_open),
             patch("consumer.capability_gap.file_capability_gap", side_effect=self.fleet.file),
@@ -102,7 +103,7 @@ class LivenessTest(unittest.TestCase):
         self.assertEqual(liveness.find_stuck(["o/r"], now=NOW - 3 * 3600), [])
 
     def test_ready_is_not_stuck_when_the_repo_is_at_its_cap(self):
-        with patch("consumer.liveness.repo_at_capacity", return_value=True):
+        with patch("consumer.liveness.in_progress_count", return_value=99):
             lines = liveness.find_stuck(["o/r"], now=NOW)
         self.assertFalse([l for l in lines if "unclaimed" in l])
 

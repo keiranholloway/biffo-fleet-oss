@@ -30,8 +30,9 @@ from datetime import datetime, timedelta, timezone
 
 import yaml
 
-from consumer import config
+from consumer import config, reads
 from consumer.credentials import env_for
+from consumer.reads import COULD_NOT_READ
 
 DEV_REF = config.get().base_branch  # [branches] base
 HEADER = re.compile(r"^### Dev workflow dispatch\s*$", re.MULTILINE)
@@ -40,6 +41,7 @@ _FIELD = re.compile(r"^(Repo|Workflow|Input):\s*(.+?)\s*$")
 _WORKFLOW_FILE = re.compile(r"[A-Za-z0-9_.-]+\.ya?ml")
 _FORBIDDEN = {"stage", "staging", "prod", "production"}
 _ENV_LIKE = re.compile(r"^(?:env|environment|stage|target|tier|deploy_?env(?:ironment)?)$", re.IGNORECASE)
+_HTTP_404_RE = re.compile(r"\bHTTP 404\b")
 _UNFINISHED = {"queued", "in_progress", "waiting", "requested", "pending"}
 _sleep = time.sleep  # tests replace it
 
@@ -95,6 +97,26 @@ def _api_json(repo: str, path: str):
         return json.loads(r.stdout)
     except json.JSONDecodeError:
         return None
+
+
+def _get_json(repo: str, path: str):
+    """The JSON at `path`; None when GitHub answers 404 (absent); COULD_NOT_READ for any other failure (_api_json
+    cannot tell the two apart), tried reads.TRIES times."""
+    def run():
+        try:
+            return _run(["gh", "api", path], repo)
+        except RuntimeError:  # no token for the owner: a mint failure can be temporary
+            return None
+
+    def answer(r: subprocess.CompletedProcess):
+        if r.returncode != 0:
+            return None if _HTTP_404_RE.search(r.stderr or "") else COULD_NOT_READ
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            return COULD_NOT_READ
+
+    return reads.read("dev_dispatch._get_json", f"{repo} {path}", run, answer, lambda: "no credentials for the owner")
 
 
 def read_workflow(text: str) -> dict | None:
@@ -274,8 +296,10 @@ def _never_runs(condition, inputs: dict[str, str]) -> bool:
         return False
 
 
-def check_target(d: Dispatch) -> tuple[str | None, str]:
-    """(None, dev head sha) when `d` is safe to dispatch on dev; (why it was refused, "") otherwise."""
+def check_target(d: Dispatch) -> tuple:
+    """(None, dev head sha) when `d` is safe to dispatch on dev; (why it was refused, "") otherwise. (COULD_NOT_READ,
+    "") when the branch or the workflow file could not be read (anything but GitHub's 404): neither a refusal nor
+    a dispatch, and never "has no `dev` branch". Callers defer, or keep their wait."""
     from consumer.repos import load_enabled_repos
 
     if not d.repo or "/" not in d.repo:
@@ -289,11 +313,15 @@ def check_target(d: Dispatch) -> tuple[str | None, str]:
     for name, value in d.inputs.items():
         if _forbidden(value):
             return f"input {name}={value} names staging or production", ""
-    branch = _api_json(d.repo, f"repos/{d.repo}/branches/{DEV_REF}")
-    sha = ((branch or {}).get("commit") or {}).get("sha") if isinstance(branch, dict) else None
+    branch = _get_json(d.repo, f"repos/{d.repo}/branches/{DEV_REF}")
+    if branch is COULD_NOT_READ or not (branch is None or isinstance(branch, dict)):
+        return COULD_NOT_READ, ""
+    sha = ((branch or {}).get("commit") or {}).get("sha")
     if not sha:
         return f"{d.repo} has no `{DEV_REF}` branch to run on", ""
-    content = _api_json(d.repo, f"repos/{d.repo}/contents/.github/workflows/{d.workflow}?ref={DEV_REF}")
+    content = _get_json(d.repo, f"repos/{d.repo}/contents/.github/workflows/{d.workflow}?ref={DEV_REF}")
+    if content is COULD_NOT_READ:
+        return COULD_NOT_READ, ""
     try:
         text = base64.b64decode((content or {}).get("content") or "").decode()
     except (ValueError, TypeError):
@@ -354,16 +382,23 @@ def is_paid(d: Dispatch) -> bool:
     return paid_gate.is_paid("\n".join(parts))
 
 
-def _runs(d: Dispatch, query: str) -> list:
-    data = _api_json(d.repo, f"repos/{d.repo}/actions/workflows/{d.workflow}/runs?{query}&per_page=20")
-    return (data or {}).get("workflow_runs") or [] if isinstance(data, dict) else []
+def _runs(d: Dispatch, query: str):
+    """The workflow's runs for `query`; COULD_NOT_READ when they could not be read (never [], which reads as "none in
+    flight")."""
+    data = _get_json(d.repo, f"repos/{d.repo}/actions/workflows/{d.workflow}/runs?{query}&per_page=20")
+    return (data.get("workflow_runs") or []) if isinstance(data, dict) else COULD_NOT_READ
 
 
 def dispatch(d: Dispatch, sha: str) -> tuple[str | None, str]:
     """(None, the sha its run is for) once a run of `d` on dev is in flight: an unfinished run for the dev head already
     counts, so it never dispatches twice; otherwise it dispatches and finds the new run's head (dev may move
-    in between). (why it failed, "") when the dispatch is refused."""
-    if any(r.get("status") in _UNFINISHED for r in _runs(d, f"head_sha={sha}")):
+    in between). (why it failed, "") when the dispatch is refused. (COULD_NOT_READ, "") when the runs already in flight
+    could not be read: nothing is dispatched (it may be a second run), and the caller defers."""
+    in_flight = _runs(d, f"head_sha={sha}")
+    if in_flight is COULD_NOT_READ:
+        log(f"dev_dispatch: could not read the runs of {d.repo} {d.workflow} at {sha[:10]}: not dispatching")
+        return COULD_NOT_READ, ""
+    if any(r.get("status") in _UNFINISHED for r in in_flight):
         log(f"dev_dispatch: {d.repo} {d.workflow} already has a run in flight at {sha[:10]}, not dispatching again")
         return None, sha
     since = datetime.now(timezone.utc) - timedelta(seconds=5)
@@ -374,7 +409,8 @@ def dispatch(d: Dispatch, sha: str) -> tuple[str | None, str]:
         return f"the dispatch of {d.workflow} in {d.repo} failed: {(r.stderr or r.stdout).strip()[:300]}", ""
     log(f"dev_dispatch: dispatched {d.repo} {d.workflow} on {DEV_REF} with {d.inputs or 'no inputs'}")
     for _ in range(4):
-        for run in _runs(d, f"event=workflow_dispatch&branch={DEV_REF}"):
+        found = _runs(d, f"event=workflow_dispatch&branch={DEV_REF}")
+        for run in [] if found is COULD_NOT_READ else found:  # unread: looked for again, never "no run"
             try:
                 created = datetime.fromisoformat(str(run.get("created_at")).replace("Z", "+00:00"))
             except ValueError:
@@ -464,7 +500,8 @@ def _changed_files(repo: str, sha: str) -> list[str] | None:
 
 def _runs_on(repo: str, events: dict, branch: str, files: list[str] | None, upstream: bool = True) -> bool | None:
     """Whether a workflow with triggers `events` runs for a push of `files` to `branch`: True, False, or None
-    (cannot tell: a schedule, an unreadable chained workflow, or files needed and unknown)."""
+    (cannot tell: a schedule, a chained workflow with no readable triggers, or files needed and unknown).
+    COULD_NOT_READ when the repo's workflow list could not be read (a chained workflow's name cannot be resolved)."""
     answers = []
     if "push" in events:
         answers.append(_push_runs(events["push"], branch, files))
@@ -475,7 +512,10 @@ def _runs_on(repo: str, events: dict, branch: str, files: list[str] | None, upst
             from consumer.checks import list_workflows
 
             names = events["workflow_run"].get("workflows") or []
-            found = {name.strip().lower(): file for file, name in (list_workflows(repo) or [])}
+            listed = list_workflows(repo)
+            if listed is None:
+                return COULD_NOT_READ
+            found = {name.strip().lower(): file for file, name in listed}
             for name in names if isinstance(names, list) else [names]:
                 file = found.get(str(name).strip().lower())
                 doc = _workflow_doc(repo, file, branch) if file else None
@@ -515,7 +555,8 @@ def will_run(repo: str, workflow: str, sha: str) -> bool | None:
     events = triggers(doc) if doc else None
     if not events:
         return None
-    return _runs_on(repo, events, branch, _changed_files(repo, sha))
+    answer = _runs_on(repo, events, branch, _changed_files(repo, sha))
+    return None if answer is COULD_NOT_READ else answer  # cannot be told: waited on as before
 
 
 # Triggers that start a workflow without anyone dispatching it. A workflow with one of these that will not run for a
@@ -541,35 +582,45 @@ def _trigger_events(repo: str, workflow: str) -> dict | None:
     return triggers(doc) if doc else None
 
 
-def _disabled(repo: str, workflow: str) -> bool:
+def _disabled(repo: str, workflow: str):
+    """Whether the workflow is disabled; COULD_NOT_READ when its state could not be read (never "not disabled")."""
     file = _file_of(repo, workflow)
     data = _api_json(repo, f"repos/{repo}/actions/workflows/{file}") if file else None
-    state = str(data.get("state") or "") if isinstance(data, dict) else ""
-    return state.startswith("disabled")
+    if not isinstance(data, dict):
+        return COULD_NOT_READ
+    return str(data.get("state") or "").startswith("disabled")
 
 
 _ANCESTOR_DEPTH = 30  # first-parent commits looked through for one the filter matches
 
 
-def _first_parent_files(repo: str, sha: str) -> tuple[str | None, list[str] | None]:
-    """(first parent of `sha`, the files `sha` changed against it); files None when unknown or possibly cut short."""
+def _first_parent_files(repo: str, sha: str):
+    """(first parent of `sha`, the files `sha` changed against it); files None when possibly cut short (too many to
+    list). The parent is None for a commit with none; it is COULD_NOT_READ when the commit, or the files it changed,
+    could not be read."""
     commit = _api_json(repo, f"repos/{repo}/commits/{sha}")
-    parents = (commit or {}).get("parents") if isinstance(commit, dict) else None
+    if not isinstance(commit, dict):
+        return COULD_NOT_READ, None
+    parents = commit.get("parents")
     if not parents:
         return None, None
     parent = str(parents[0].get("sha") or "") or None
     if parent is None:
         return None, None
     cmp = _api_json(repo, f"repos/{repo}/compare/{parent}...{sha}")
-    files = (cmp or {}).get("files") if isinstance(cmp, dict) else None
-    if not isinstance(files, list) or len(files) >= _MAX_FILES:
+    files = cmp.get("files") if isinstance(cmp, dict) else None
+    if not isinstance(files, list):
+        return COULD_NOT_READ, None
+    if len(files) >= _MAX_FILES:
         return parent, None
     return parent, [str(f.get("filename", "")) for f in files]
 
 
-def _deploy_matching_ancestor(repo: str, workflow: str, sha: str, events: dict) -> str | None:
+def _deploy_matching_ancestor(repo: str, workflow: str, sha: str, events: dict):
     """The newest first-parent ancestor of `sha`, on the default branch's filter, that the workflow's trigger filter
-    matches; None when there is none within reach, or one cannot be told. A wait that targets staging or production
+    matches; None when there is none within reach (or the wait targets staging or production); COULD_NOT_READ when a
+    read of the walk failed (never "no ancestor matches"). A step the triggers cannot tell (a schedule) is not
+    substituted: None, as before. A wait that targets staging or production
     is never looked through: the workflow's file or name names one, the default branch is one, or `sha` is not on
     the default branch (it is on a staging or main branch). Job `environment:`s do not count: a multi-environment
     deploy workflow's dev run is what a dev wait is on (a docs-only merge waited on a deploy
@@ -577,33 +628,49 @@ def _deploy_matching_ancestor(repo: str, workflow: str, sha: str, events: dict) 
     from consumer.checks import full_sha
 
     file = _file_of(repo, workflow)
-    if file is None or _forbidden(file):
+    if file is None:
+        return COULD_NOT_READ
+    if _forbidden(file):
         return None
     info = _api_json(repo, f"repos/{repo}")
     branch = (info or {}).get("default_branch") if isinstance(info, dict) else None
-    if not branch or _forbidden(branch):
+    if not branch:
+        return COULD_NOT_READ
+    if _forbidden(branch):
         return None
     doc = _workflow_doc(repo, file, branch)
-    if doc is None or _forbidden(_text(doc.get("name"))):
+    if doc is None:
+        return COULD_NOT_READ
+    if _forbidden(_text(doc.get("name"))):
         return None
     if len(sha) < 40:
         resolved = full_sha(repo, sha)
         if not isinstance(resolved, str):
-            return None
+            return COULD_NOT_READ
         sha = resolved
     placed = _api_json(repo, f"repos/{repo}/compare/{sha}...{branch}")
-    if not isinstance(placed, dict) or placed.get("status") not in ("behind", "identical"):
+    if not isinstance(placed, dict):
+        return COULD_NOT_READ
+    if placed.get("status") not in ("behind", "identical"):
         return None  # not known to be on the default branch: it may be a staging or main commit
     current, _files = _first_parent_files(repo, sha)  # the commit itself is known not to match
     for _ in range(_ANCESTOR_DEPTH):
+        if current is COULD_NOT_READ:
+            return COULD_NOT_READ
         if current is None:
-            return None
+            return None  # a root commit: none matches
         parent, files = _first_parent_files(repo, current)
+        if parent is COULD_NOT_READ:
+            return COULD_NOT_READ
         answer = _runs_on(repo, events, branch, files)
         if answer is True:
             return current
+        if parent is None:
+            return None  # a root commit does not match and nothing is before it: none matches
+        if answer is COULD_NOT_READ:
+            return COULD_NOT_READ
         if answer is None:
-            return None  # cannot tell, so it is not substituted
+            return None  # cannot tell from the triggers (a schedule, say): not substituted, as before
         current = parent
     return None
 
@@ -612,7 +679,8 @@ def runnable(check: tuple) -> tuple[str, tuple | None, str]:
     """For a `workflow_succeeded` check: (KEEP, check, "") when it is worth waiting on; (MOVED, the new check, what
     was done) after dispatching a workflow that would not have run, so the wait follows the dispatched run;
     (REFUSED, None, why) when it will never run and cannot be dispatched. Any other check, or anything that cannot
-    be read, is KEEP. Decided once per (repo, workflow, sha); never raises."""
+    be read (the workflow's triggers, its state, an ancestor of the change), is KEEP, never REFUSED or a dispatch.
+    Decided once per (repo, workflow, sha), except a KEEP that came of an unreadable read; never raises."""
     primitive, args = check
     if primitive != "workflow_succeeded" or len(args) != 3:
         return KEEP, check, ""
@@ -623,11 +691,16 @@ def runnable(check: tuple) -> tuple[str, tuple | None, str]:
     try:
         runs = will_run(repo, workflow, sha)
         events = _trigger_events(repo, workflow) if runs is False else None
+        disabled = _disabled(repo, workflow) if runs is False else False
+        unread = False  # a KEEP over a read that failed is not remembered: the next call reads again
         if runs is not False:
             if runs is None:
                 log(f"dev_dispatch: cannot tell whether {repo} {workflow} runs for {sha[:10]}: waiting on it as before")
             result = (KEEP, check, "")
-        elif _disabled(repo, workflow):
+        elif events is None or disabled is COULD_NOT_READ:
+            log(f"dev_dispatch: {repo} {workflow}: its triggers or state could not be read: waiting on it as before")
+            result, unread = (KEEP, check, ""), True
+        elif disabled:
             # Nothing starts a disabled workflow and it cannot be dispatched: checks.workflow_succeeded reports the
             # wait failed, and recheck() routes it on.
             result = (KEEP, check, "")
@@ -638,7 +711,10 @@ def runnable(check: tuple) -> tuple[str, tuple | None, str]:
             # A commit that touches no filtered path changes nothing the workflow acts on, so the wait is on the
             # newest ancestor the filter does match (a docs-only PR, say).
             ancestor = _deploy_matching_ancestor(repo, workflow, sha, events)
-            if ancestor is not None:
+            if ancestor is COULD_NOT_READ:  # not "no ancestor matches": never REFUSED over a read that failed
+                log(f"dev_dispatch: {repo} {workflow}: an ancestor of {sha[:10]} could not be read: waiting on it as before")
+                result, unread = (KEEP, check, ""), True
+            elif ancestor is not None:
                 result = (MOVED, ("workflow_succeeded", (repo, workflow, ancestor)),
                           f"{workflow} in {repo} runs only for changes its trigger filter matches and {sha[:10]} "
                           f"matched none, so the wait is on its newest ancestor the filter does match, "
@@ -653,7 +729,11 @@ def runnable(check: tuple) -> tuple[str, tuple | None, str]:
             why, head = check_target(d)
             if why is None:
                 why, head = dispatch(d, head)
-            if why is None:
+            if why is COULD_NOT_READ:  # not REFUSED, not dispatched: waiting on it as before, read again next time
+                log(f"dev_dispatch: {repo} {workflow}: the dev branch, the workflow or its runs could not be read: "
+                    "waiting on it as before")
+                result, unread = (KEEP, check, ""), True
+            elif why is None:
                 result = (MOVED, ("workflow_succeeded", (repo, workflow, head)),
                           f"{workflow} would not run for {sha[:10]}, so the fleet dispatched it on {DEV_REF} ({head[:10]})")
             else:
@@ -661,7 +741,7 @@ def runnable(check: tuple) -> tuple[str, tuple | None, str]:
     except Exception as e:  # noqa: BLE001 -- never let a probe block recording a wait
         log(f"dev_dispatch: could not decide whether {repo} {workflow} runs for {sha[:10]}: {e!r}")
         return KEEP, check, ""
-    if result[0] == KEEP:
+    if result[0] == KEEP and not unread:
         _decided[key] = result
     log(f"dev_dispatch: {repo} {workflow} @ {sha[:10]}: {result[0]} {result[2]}".rstrip())
     return result

@@ -41,6 +41,7 @@ class _Fleet(unittest.TestCase):
         self.labels = {"ready"}
         self.closed = "NOT_CLOSE: left untouched"
         self.comments = []
+        self.existing = []  # the comments already on the item
         patches = {
             "closer": patch.object(owner_only, "check_issue_closure", side_effect=lambda *a, **k: self.closed),
             "labels": patch.object(owner_only, "current_issue_labels", side_effect=lambda *a: set(self.labels)),
@@ -48,6 +49,9 @@ class _Fleet(unittest.TestCase):
             "post": patch.object(owner_only, "post_issue_comment",
                                  side_effect=lambda r, n, body: self.comments.append(body) or True),
             "route": patch.object(owner_only, "apply_route", return_value=True),
+            "record": patch.object(owner_only.waiting, "find_record", return_value=(None, None)),
+            "comments": patch.object(owner_only, "fetch_raw_comments", side_effect=lambda *a: self.existing),
+            "steps": patch.object(owner_only.owner_steps, "work_out", return_value="**You need to:** run the probe."),
             "implement": patch.object(poll, "implement_issue"),
             "claim": patch.object(poll, "claim_ready_issue"),
             "triage_agent": patch.object(triage, "run_triage_check"),
@@ -76,7 +80,8 @@ class DispatchTest(_Fleet):
         self.assert_nothing_built()
         self.mocks["route"].assert_called_once_with("triage", "NOT_READY", "o/r", 914)
         self.assertEqual(len(self.comments), 1)
-        self.assertTrue(self.comments[0].startswith(PROPOSAL_MARKER))
+        self.assertTrue(self.comments[0].startswith("**You need to:** run the probe."))
+        self.assertIn(PROPOSAL_MARKER, self.comments[0])
         self.assertEqual(len(parse_decision_options(self.comments[0]).options), 2)
 
     def test_closer_re_queued_gaps_do_not_override_the_hold(self):
@@ -121,12 +126,14 @@ class TriageTest(_Fleet):
 
     def test_owner_activity_on_a_parked_item_rechecks_without_asking_again(self):
         self.labels = {"needs-human"}
+        self.existing = [{"body": owner_only.format_ask("**You need to:** run the probe."),
+                          "author": {"login": "biffo-fleet[bot]", "type": "Bot"}}]
         outcome = triage.check_ready_for_triage("o/r", 914, "Owner runs the probe", PROBE, "main")
         self.assertIn("stays needs-human", outcome)
         self.assert_nothing_built()
         self.mocks["route"].assert_not_called()
         self.assertEqual(len(self.comments), 1)
-        self.assertFalse(self.comments[0].startswith(PROPOSAL_MARKER))
+        self.assertNotIn(PROPOSAL_MARKER, self.comments[0])
 
 
 if __name__ == "__main__":

@@ -84,12 +84,14 @@ class AlreadyFiledTest(unittest.TestCase):
 
     @patch("consumer.owner_comments.env_for")
     @patch("consumer.owner_comments._run")
-    def test_gh_failure_fails_closed_to_false(self, mock_run, mock_env):
-        # Fail-first target: a broken `gh` call must never look like "already filed" and
-        # silently suppress a real filing.
+    def test_gh_failure_is_neither_filed_nor_not_filed(self, mock_run, mock_env):
+        # A broken `gh` call must never look like "already filed" (silently suppressing a real filing), nor like
+        # "not filed" (filing a duplicate): it is COULD_NOT_READ, and the caller files nothing now (#1164).
+        from consumer.reads import COULD_NOT_READ
+
         mock_env.return_value = FAKE_ENV
         mock_run.return_value = completed(1, stderr="not found")
-        self.assertFalse(prosecutor_remaining_scope.already_filed("owner/repo", 6))
+        self.assertIs(prosecutor_remaining_scope.already_filed("owner/repo", 6), COULD_NOT_READ)
 
 
 class FileDefectIssueTest(unittest.TestCase):
@@ -205,7 +207,7 @@ M = "consumer.prosecutor_remaining_scope."
 class ForkDedupeTest(unittest.TestCase):
     def _run(self, text, parent=108, parent_body="the original issue", existing=None):
         with patch(M + "already_filed", return_value=False), \
-             patch("consumer.dispatch.fetch_issue", return_value={"title": "t", "body": parent_body}), \
+             patch("consumer.closure.fetch_issue", return_value={"title": "t", "body": parent_body}), \
              patch(M + "find_existing_fork", return_value=existing), \
              patch(M + "record_pending", return_value=True) as pend, \
              patch(M + "file_scope_issue", return_value=300) as file_, \
@@ -225,7 +227,7 @@ class ForkDedupeTest(unittest.TestCase):
         # An owner-only remainder was recorded as Pending on its issue, but
         # the PR never got the filed marker, so the SURVIVES-INCOMPLETE merge gate held it for good.
         with patch(M + "already_filed", return_value=False), \
-             patch("consumer.dispatch.fetch_issue", return_value={"title": "t", "body": "the original issue"}), \
+             patch("consumer.closure.fetch_issue", return_value={"title": "t", "body": "the original issue"}), \
              patch(M + "record_pending", return_value=True), \
              patch(M + "file_scope_issue") as file_, \
              patch(M + "post_filed_comment", return_value=True) as marker:
@@ -244,7 +246,7 @@ class ForkDedupeTest(unittest.TestCase):
 
     def test_a_remainder_that_could_not_be_recorded_leaves_no_marker(self):
         with patch(M + "already_filed", return_value=False), \
-             patch("consumer.dispatch.fetch_issue", return_value={"title": "t", "body": "the original issue"}), \
+             patch("consumer.closure.fetch_issue", return_value={"title": "t", "body": "the original issue"}), \
              patch(M + "record_pending", return_value=False), \
              patch(M + "post_filed_comment", return_value=True) as marker:
             prosecutor_remaining_scope.dispatch_prosecutor_remaining_scope("o/r", 202, OWNER_ONLY, "", 108)
@@ -313,7 +315,7 @@ class ClassifyLiveOnlyTests(unittest.TestCase):
         parent = LIVE_BODY_A + "\n\n" + prosecutor_remaining_scope.fork_marker(680, "abc")
         with patch(M + "already_filed", return_value=False), patch(M + "file_scope_issue") as file_, \
                 patch(M + "record_pending", return_value=True), patch(M + "post_filed_comment", return_value=True), \
-                patch("consumer.dispatch.fetch_issue", return_value={"body": parent}):
+                patch("consumer.closure.fetch_issue", return_value={"body": parent}):
             out = prosecutor_remaining_scope.dispatch_prosecutor_remaining_scope(
                 "o/r", 9, "### Remaining scope\nRe-measure usage\nMeasure the usage under load after deploy.\n", "", 773)
         file_.assert_not_called()

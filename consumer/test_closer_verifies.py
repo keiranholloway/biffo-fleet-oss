@@ -13,7 +13,10 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from consumer import ci_evidence, closure, implement, poll, triage
+from consumer.owner_comments import OwnerInput
 from consumer.transition import Item
+from consumer.test_no_verdict import Fake
+from consumer import no_verdict
 
 R = "owner/repo"
 SHA = "e7e824e7" + "0" * 32
@@ -25,6 +28,11 @@ def _done(returncode=0, stdout=""):
 
 
 class TriageLooksDoneUsesTheFullCloserTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.triage.epic_issue_labels", return_value=set())
+        p.start()
+        self.addCleanup(p.stop)
+
     def run_triage(self, closer_outcome):
         with patch("consumer.triage.route_to_open_pr", return_value=None), \
                 patch("consumer.discard_pr.resolved_discards", return_value=()), \
@@ -56,6 +64,14 @@ class TriageLooksDoneUsesTheFullCloserTest(unittest.TestCase):
 
 
 class ImplementerAlreadyDoneUsesTheFullCloserTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.implement.owner_input", return_value=OwnerInput([], ''))
+        p.start()
+        self.addCleanup(p.stop)
+
     def run_implement(self, closer_outcome, labels_after):
         with patch("consumer.implement.route_to_open_pr", return_value=None), \
                 patch("consumer.implement.checkout_new_branch", return_value=(Path("/w"), "fleet/issue-5")), \
@@ -85,6 +101,7 @@ class NewIssueColdCheckTest(unittest.TestCase):
 
     def run_opened(self, closer_outcome):
         with patch("consumer.poll.check_issue_closure", return_value=closer_outcome) as closer, \
+                patch("consumer.poll._is_waiting", return_value=False), \
                 patch("consumer.poll.check_ready_for_triage", return_value="READY") as tri:
             out = poll.dispatch_issue_triage(R, 9, "t", "b", "main", labels=[])
         return out, closer, tri
@@ -125,13 +142,22 @@ class QuietModeTest(unittest.TestCase):
         return out, comment, decide, route
 
     def test_anything_but_close_is_untouched_and_silent(self):
-        for token in ("NOT_CLOSE", "UNVERIFIED", None):
+        for token in ("NOT_CLOSE", "UNVERIFIED"):
             with self.subTest(token):
                 out, comment, decide, route = self.run_quiet(token)
                 self.assertTrue(out.endswith("left untouched"))
                 comment.assert_not_called()
                 decide.assert_not_called()
                 route.assert_not_called()
+
+    def test_no_verdict_is_retried_then_waits_silently(self):
+        fake = Fake(self)
+        out, comment, decide, route = self.run_quiet(None)
+        self.assertTrue(no_verdict.waited(out), out)
+        self.assertEqual(fake.labels[(R, 9)], {"waiting"})
+        comment.assert_not_called()
+        decide.assert_not_called()
+        route.assert_not_called()
 
     def test_a_close_held_back_by_a_live_instance_or_the_owner_is_untouched(self):
         for kw in ({"gate": ["moved?"]}, {"owner_block": "not done"}):
@@ -219,7 +245,7 @@ class DefaultBranchCiEvidenceTest(unittest.TestCase):
                 patch("consumer.closure.env_for", return_value={}), \
                 patch("consumer.closure.owner_input") as owner, \
                 patch("consumer.closure.default_branch_ci_evidence", return_value="\n\nCI-ON-DEV-SECTION") as ci, \
-                patch("consumer.closure.run_closure_check", return_value=(None, "")) as run:
+                patch("consumer.closure.run_closure_check", return_value=("NOT_CLOSE", "")) as run:
             owner.return_value.section.return_value = ""
             closure.check_issue_closure(R, 1596, "t", "b", "dev", quiet=True)
         ci.assert_called_once()

@@ -13,6 +13,7 @@ from consumer import checks, release_cut, waiting
 
 REPO = "o/ui"
 HEAD = "a" * 40
+MOVED = "b" * 40
 TAG_OBJ = "t" * 40
 PUBLISH = "on:\n  push:\n    tags:\n      - 'v*'\n  workflow_dispatch:\n"
 CI = "on:\n  push:\n    branches: [dev]\n  pull_request:\n"
@@ -77,7 +78,7 @@ class Gh:
             self.posted.append((path, json.loads(stdin or "{}")))
             return subprocess.CompletedProcess(args, 0, json.dumps({"sha": TAG_OBJ}), "")
         found, payload = self.respond(args[-1])
-        return subprocess.CompletedProcess(args, 0 if found else 1, json.dumps(payload) if found else "", "" if found else "404")
+        return subprocess.CompletedProcess(args, 0 if found else 1, json.dumps(payload) if found else "", "" if found else "gh: Not Found (HTTP 404)")
 
     def gh(self, args, repo, env=None):  # checks._gh
         return self.run(["gh", *args], repo)
@@ -168,6 +169,49 @@ class CutTest(unittest.TestCase):
 
     def test_other_checks_are_untouched(self):
         self.assertEqual(release_cut.ensure(("workflow_succeeded", ("o/r", "x.yml", HEAD))), (release_cut.KEEP, ""))
+
+
+class MovingHead(Gh):
+    """A push lands on dev right after the guards read its head: later reads of the branch give MOVED."""
+
+    head_reads = 0
+
+    def respond(self, path: str):
+        if path == f"repos/{REPO}/branches/dev":
+            self.head_reads += 1
+            # the first read of dev is integration_branch()'s existence check, the second the guards' head read
+            return True, {"commit": {"sha": HEAD if self.head_reads <= 2 else MOVED}}
+        return super().respond(path)
+
+
+class GainsSelfTagging(Gh):
+    """The checked head carries a core-tag.yml that dev did not have when its workflows were first read."""
+
+    def respond(self, path: str):
+        if path == f"repos/{REPO}/contents/.github/workflows?ref={HEAD}":
+            return True, [{"name": "core-tag.yml"}]
+        if path == f"repos/{REPO}/contents/.github/workflows/core-tag.yml?ref={HEAD}":
+            return True, {"content": b64(CORE_TAG)}
+        return super().respond(path)
+
+
+class MovedHeadTest(unittest.TestCase):
+    def setUp(self):
+        release_cut._cut.clear()
+
+    def test_a_head_that_moves_after_the_guards_read_it_is_never_tagged(self):
+        for releases, field in (((), "object"), (("v1.1.1",), "target_commitish")):
+            with self.subTest(field=field):
+                release_cut._cut.clear()
+                gh = MovingHead(releases=releases)
+                self.assertEqual(ensure(gh)[0], release_cut.CUT)
+                self.assertEqual(gh.posted[0][1][field], HEAD)
+                self.assertEqual(gh.head_reads, 2)  # no read of the head after the guards'
+
+    def test_the_self_tag_check_is_made_at_the_commit_to_be_tagged(self):
+        gh = GainsSelfTagging()
+        self.assertEqual(ensure(gh), (release_cut.KEEP, ""))
+        self.assertEqual(gh.posted, [])
 
 
 class TagOnlyReleaseTest(unittest.TestCase):

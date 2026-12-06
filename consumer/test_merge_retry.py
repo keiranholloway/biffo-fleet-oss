@@ -27,7 +27,7 @@ class MergeRetryTest(unittest.TestCase):
             self.state = state or "none"
             return True
 
-        def merge(repo, pr, **kw):
+        def merge(repo, pr, head, **kw):
             self.merges.append(1)
             return self.merge_results.pop(0)
 

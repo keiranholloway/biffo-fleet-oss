@@ -17,8 +17,10 @@ from pathlib import Path
 from consumer.credentials import cloudwatch_credentials_for, env_for
 from consumer import config, event_state
 from consumer.owner_comments import trusted_issues
+from consumer.reads import COULD_NOT_READ
 
 EDGE_LOG_GROUP = config.get().edge_log_group_name  # [aws] edge_log_group (default /aws/lambda/<edge_lambda_name>)
+_HTTP_404_RE = re.compile(r"\bHTTP 404\b")  # gh's status report; a bare "404" can be part of a quoted URL
 
 
 def _result(ok: bool, evidence: str) -> dict:
@@ -74,6 +76,8 @@ def file_exists(path: str) -> dict:
 def event_received(event_type: str, repo: str, since=None) -> dict:
     last = event_state.last_received(repo, event_type)
     label = f"event_received({event_type}, {repo}, {since or 'ever'})"
+    if last is COULD_NOT_READ:  # not "none recorded": the state file could not be read
+        return _result(False, f"error: {label}: the event state file could not be read")
     if last is None:
         return _result(False, f"{label}: none recorded")
     when = datetime.fromtimestamp(last, timezone.utc).isoformat()
@@ -133,7 +137,7 @@ def workflow_lookup(repo: str, workflow: str) -> tuple[str, str]:
             out = _gh(["api", f"repos/{repo}/actions/workflows/{workflow}"], repo)
             if out.returncode == 0:
                 return "ok", workflow
-            return ("missing" if "404" in (out.stderr or "") + (out.stdout or "") else "error"), workflow
+            return ("missing" if _HTTP_404_RE.search(out.stderr or "") else "error"), workflow
         found = list_workflows(repo)
         if found is None:
             return "error", workflow
@@ -190,7 +194,7 @@ def full_sha(repo: str, sha: str) -> str | bool | None:
         return None
     if out.returncode == 0 and _FULL_SHA.fullmatch(out.stdout.strip()):
         return out.stdout.strip()
-    return False if re.search(r"\b(404|422)\b|No commit found", out.stderr or "") else None
+    return False if re.search(r"\bHTTP (404|422)\b|No commit found", out.stderr or "") else None
 
 
 def _default_branch(repo: str) -> str | None:
@@ -208,7 +212,8 @@ def _compare(repo: str, sha: str, head: str) -> bool | None:
 
 
 def _contains(repo: str, sha: str, head: str) -> bool:
-    """True when `head` is a later commit that contains `sha`."""
+    """True when `head` is a later commit that contains `sha`. An unreadable compare is False here: for a caller
+    that must tell "not contained" from "could not read" (workflow_succeeded), use _compare, which says None."""
     return _compare(repo, sha, head) is True
 
 
@@ -228,7 +233,7 @@ def workflow_succeeded(repo: str, workflow: str, sha: str) -> dict:
         if status == "missing":
             return {**_result(False, f"{label}: no such workflow in the repo"), "unevaluable": True}
         if status != "ok":
-            return _result(False, f"{label}: gh error")
+            return _result(False, f"error: {label}: gh error (the workflow could not be looked up)")
     full = sha if _FULL_SHA.fullmatch(sha) else full_sha(repo, sha)
     if full is None:
         return _result(False, f"error: {label}: the commit could not be read")
@@ -236,21 +241,25 @@ def workflow_succeeded(repo: str, workflow: str, sha: str) -> dict:
         return {**_result(False, f"{label}: no such commit in the repo"), "unevaluable": True}
     out = _gh(["api", f"repos/{repo}/actions/workflows/{ref}/runs?head_sha={full}&per_page=20"], repo)
     if out.returncode != 0:
-        if "404" in (out.stderr or "") + (out.stdout or ""):
+        if _HTTP_404_RE.search(out.stderr or ""):
             return {**_result(False, f"{label}: no such workflow in the repo"), "unevaluable": True}
-        return _result(False, f"{label}: gh error")
+        return _result(False, f"error: {label}: gh error (the runs at the commit could not be read)")
     runs = json.loads(out.stdout).get("workflow_runs", [])
     if any(r.get("conclusion") == "success" for r in runs):
         return _result(True, f"{label}: {len(runs)} runs, success=True")
     if any(r.get("status") != "completed" for r in runs):
         return _result(False, f"{label}: {len(runs)} runs, still running")
-    branch = next((r.get("head_branch") for r in runs if r.get("head_branch")), None) or _default_branch(repo)
+    branch = next((r.get("head_branch") for r in runs if r.get("head_branch")), None)
+    unread = False  # a read the later-runs search rests on failed: the wait is UNKNOWN, never `failed`
+    if not branch:
+        branch = _default_branch(repo)
+        unread = not branch  # not "the later runs are none": they could not be looked for
     in_flight = False
     later_failed: list[str] = []  # conclusion of the newest later run that contains the commit, when it failed
     if branch:
         out = _gh(["api", f"repos/{repo}/actions/workflows/{ref}/runs?branch={branch}&per_page={_LATER_RUNS}"], repo)
         if out.returncode != 0:
-            return _result(False, f"{label}: gh error")
+            return _result(False, f"error: {label}: gh error (the later runs could not be read)")
         seen: set[str] = set()
         for r in json.loads(out.stdout).get("workflow_runs", []):  # newest first
             head = r.get("head_sha") or ""
@@ -261,7 +270,11 @@ def workflow_succeeded(repo: str, workflow: str, sha: str) -> dict:
             if len(seen) >= _COMPARES:
                 break
             seen.add(head)
-            if _contains(repo, full, head):
+            contained = _compare(repo, full, head)
+            if contained is None:  # not "does not contain it": a later success may be what it did not show
+                unread = True
+                continue
+            if contained:
                 if r.get("conclusion") == "success":
                     return _result(True, f"{label}: met by the later successful run at {head[:10]}, which contains it")
                 if done_bad:
@@ -269,6 +282,9 @@ def workflow_succeeded(repo: str, workflow: str, sha: str) -> dict:
                         later_failed = [str(r.get("conclusion"))]
                 else:
                     in_flight = True
+    if unread and not in_flight:
+        return _result(False, f"error: {label}: a later run's containment of the commit (or the default branch) "
+                              f"could not be read, so whether a later run carries it is unknown")
     if not in_flight:
         # A disabled workflow starts nothing: no run is coming, so the wait can never be met (an item
         # once waited on a `disabled_manually` Deploy).
@@ -294,7 +310,7 @@ def _read_file(repo: str, path: str, ref: str | None = None) -> tuple[str, str |
     out = _gh(["api", "-H", "Accept: application/vnd.github.raw", api], repo)
     if out.returncode == 0:
         return "ok", out.stdout
-    return ("absent" if "404" in (out.stderr or "") + (out.stdout or "") else _DELIVERY_ERROR), None
+    return ("absent" if _HTTP_404_RE.search(out.stderr or "") else _DELIVERY_ERROR), None
 
 
 def _last_commit_touching(repo: str, path: str, ref: str) -> str | None:
@@ -303,13 +319,14 @@ def _last_commit_touching(repo: str, path: str, ref: str) -> str | None:
     return sha if _FULL_SHA.fullmatch(sha) else None
 
 
-def _git_contains(clone: Path, sha: str) -> bool | None:
-    """True when the clone's HEAD contains `sha`; False when it does not or the clone has not fetched it."""
+def _git_contains(clone: Path, sha: str):
+    """True when the clone's HEAD contains `sha`; False when it does not or the clone has not fetched it;
+    COULD_NOT_READ when git could not say (self_deploy.ancestry_answer())."""
+    from consumer import self_deploy
+
     out = subprocess.run(["git", "-C", str(clone), "merge-base", "--is-ancestor", sha, "HEAD"],
                          capture_output=True, text=True, timeout=60)
-    if out.returncode in (0, 1):
-        return out.returncode == 0
-    return False if "Not a valid" in (out.stderr or "") or "bad object" in (out.stderr or "") else None
+    return self_deploy.ancestry_answer(out, sha, "HEAD")
 
 
 def _resync_due(plugin_repo: str, sha: str) -> bool:
@@ -346,14 +363,18 @@ def _resync_forget(plugin_repo: str, sha: str) -> None:
 
 def _open_resync_issue(instance: str, names: list[str], plugin_repo: str | None = None, sha: str | None = None) -> bool:
     """True when `instance` has an open plugin-staleness or resync issue naming one of the plugin's names that can
-    deliver `sha`: not waiting or needs-human, and its named commit (if any) is `sha` or contains it."""
+    deliver `sha`: not waiting or needs-human, and its named commit (if any) is `sha` or contains it. Also True when
+    the issues, or the comparison of an issue's commit with `sha`, could not be read: a resync may be open, so none is
+    dispatched (a second one would be a duplicate)."""
     out = _gh(["api", f"repos/{instance}/issues?state=open&per_page=100"], instance)
     if out.returncode != 0:
-        return False
+        print(f"checks: could not read {instance}'s open issues: a resync may be open, none is dispatched", flush=True)
+        return True
     try:
         issues = json.loads(out.stdout or "[]")
     except ValueError:
-        return False
+        print(f"checks: could not read {instance}'s open issues: a resync may be open, none is dispatched", flush=True)
+        return True
     # The template's staleness workflow files as the fleet's App, and owners file resyncs by hand.
     for issue in trusted_issues(issues if isinstance(issues, list) else [], owners=True):
         if issue.get("pull_request"):
@@ -367,7 +388,14 @@ def _open_resync_issue(instance: str, names: list[str], plugin_repo: str | None 
         named = re.search(r"\bat\s+`?([0-9a-f]{7,40})\b", title)
         if named and sha and plugin_repo:
             n = named.group(1)
-            if not (sha.lower().startswith(n) or n.startswith(sha.lower()) or _contains(plugin_repo, sha, n)):
+            if sha.lower().startswith(n) or n.startswith(sha.lower()):
+                return True
+            contained = _compare(plugin_repo, sha, n)
+            if contained is None:  # not "does not contain": that issue may be the resync for this sha
+                print(f"checks: could not compare {sha[:10]} with {n} in {plugin_repo}: a resync may be open, none is "
+                      "dispatched", flush=True)
+                return True
+            if not contained:
                 continue
         return True
     return False
@@ -402,7 +430,7 @@ def _dir_exists(inst: str, name: str) -> bool | None:
             return bool(json.loads(out.stdout or "null"))
         except ValueError:
             return None
-    return False if "404" in (out.stderr or "") + (out.stdout or "") else None
+    return False if _HTTP_404_RE.search(out.stderr or "") else None
 
 
 def _vendoring_scan(plugin_repo: str, names: list[str]) -> tuple[list[tuple[str, str, str]], list[str]]:
@@ -524,6 +552,8 @@ def _delivered_plugin(repo: str, sha: str, label: str, manifest: str) -> dict:
         workflow = deploy_workflow(inst)
         if recorded is None:
             return _result(False, f"error: {label}: the commit that recorded {inst}'s vendored copy could not be read")
+        if workflow is COULD_NOT_READ:  # not "nothing deploys there": the vendored copy is not taken as what runs
+            return _result(False, f"error: {label}: {inst}'s deploy workflows could not be read")
         if workflow is None:
             continue  # nothing deploys there: the vendored copy is what runs
         res = workflow_succeeded(inst, workflow, recorded)
@@ -552,8 +582,13 @@ def _delivered_instance(repo: str, sha: str, label: str, workflow: str) -> dict:
         from consumer import dev_dispatch
 
         if dev_dispatch.will_run(repo, workflow, sha) is False:  # its filter excludes the change: wait on an ancestor
-            events = dev_dispatch._trigger_events(repo, workflow) or {}
+            events = dev_dispatch._trigger_events(repo, workflow)
+            if events is None:  # not "no filter": delivered at merge would be a guess
+                return _result(False, f"error: {label}: the triggers of {workflow} could not be read")
             ancestor = dev_dispatch._deploy_matching_ancestor(repo, workflow, sha, events)
+            if ancestor is COULD_NOT_READ:  # not "no ancestor matches"
+                return _result(False, f"error: {label}: the ancestors of the change could not be read to find the "
+                                      f"{workflow} run that carries it")
             if ancestor is None:
                 return _result(True, f"{label}: {workflow} does not run for the change, so it is delivered at merge")
             moved = workflow_succeeded(repo, workflow, ancestor)
@@ -579,6 +614,8 @@ def _delivery_path(repo: str) -> tuple[str, str]:
     if status == _DELIVERY_ERROR:
         return _DELIVERY_ERROR, ""
     workflow = deploy_workflow(repo)
+    if workflow is COULD_NOT_READ:  # not "has none": nothing is "delivered at merge" over a listing it could not read
+        return _DELIVERY_ERROR, "the repo's deploy workflows"
     return ("instance", workflow) if workflow else ("none", "")
 
 
@@ -604,26 +641,61 @@ def delivered(repo: str, sha: str) -> dict:
     if path == "local":
         clone = detail
         has = _git_contains(Path(clone), sha)
-        if has is None:
+        if has is COULD_NOT_READ:
             return _result(False, f"error: {label}: the deploy clone {clone} could not be read")
         return _result(has, f"{label}: the deploy clone {clone} HEAD {'contains' if has else 'does not yet contain'} it")
     if path == "fleet":
         from consumer import self_deploy
 
         has = self_deploy.running_includes(sha)
+        if has is COULD_NOT_READ:  # not "does not yet contain it"
+            return _result(False, f"error: {label}: whether the running fleet contains it could not be read")
         return _result(has, f"{label}: the running fleet {'contains' if has else 'does not yet contain'} it")
     if path == "plugin":
         return _delivered_plugin(repo, sha, label, detail)
     if path == "instance":
         return _delivered_instance(repo, sha, label, detail)
     if path == _DELIVERY_ERROR:
-        return _result(False, f"error: {label}: the repo's root could not be read")
+        what = detail or "the repo's root"
+        return _result(False, f"error: {label}: {what} could not be read")
     return _result(True, f"{label}: nothing runs this repo's code (no deploy workflow, plugin or local clone): delivered at merge")
+
+
+@_safe
+def agent_ran(agent: str, sha: str) -> dict:
+    """Met when the run journal (consumer/run_journal.py) holds a run of `agent` (an agent type, or `epic_closer`) on
+    fleet code at or after `sha`, a commit of the fleet's repo. An unreadable journal is an error, never met."""
+    from consumer import run_journal, self_deploy
+
+    label = f"agent_ran({agent}, {sha[:10]})"
+    if agent not in run_journal.KINDS:
+        return {**_result(False, f"{label}: no such agent (one of {', '.join(run_journal.KINDS)})"), "unevaluable": True}
+    if self_deploy._git("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:  # not in the clone (yet)
+        repo = config.get().fleet_repo
+        full = full_sha(repo, sha)
+        if full is None:
+            return _result(False, f"error: {label}: the commit could not be read")
+        if full is False:
+            return {**_result(False, f"{label}: no such commit in {repo}, whose code the agents run"),
+                    "unevaluable": True}
+    ran = run_journal.run_commits(agent)
+    unread = False
+    for commit in ran:
+        has = True if commit.startswith(sha) else self_deploy.ancestry(sha, commit)
+        if has is COULD_NOT_READ:  # not "a run on an earlier commit": another run may still show it
+            unread = True
+        elif has:
+            return _result(True, f"{label}: a run on {commit[:10]}")
+    if unread:
+        return _result(False, f"error: {label}: whether a run's commit contains it could not be read")
+    return _result(False, f"{label}: no run on that commit or a later one ({len(ran)} commit(s) with a run)")
 
 
 @_safe
 def tag_exists(repo: str, tag: str) -> dict:
     out = _gh(["api", f"repos/{repo}/git/ref/tags/{tag}"], repo)
+    if out.returncode != 0 and not _HTTP_404_RE.search(out.stderr or ""):  # not "absent": it could not be read
+        return _result(False, f"error: tag_exists({repo}, {tag}): gh error")
     return _result(out.returncode == 0, f"tag_exists({repo}, {tag}): {'present' if out.returncode == 0 else 'absent'}")
 
 
@@ -639,18 +711,27 @@ def release_published(repo: str, tag: str) -> dict:
         rel = json.loads(out.stdout)
         ok = not rel.get("draft") and bool(rel.get("published_at"))
         return _result(ok, f"{label}: draft={bool(rel.get('draft'))}, published_at={rel.get('published_at')}")
+    if not _HTTP_404_RE.search(out.stderr or ""):  # not "absent": the release could not be read
+        return _result(False, f"error: {label}: the release could not be read")
     releases = _gh(["api", f"repos/{repo}/releases?per_page=1"], repo)
-    if releases.returncode != 0 or json.loads(releases.stdout or "[]"):
+    if releases.returncode != 0:
+        return _result(False, f"error: {label}: the repo's releases could not be read")
+    if json.loads(releases.stdout or "[]"):
         return _result(False, f"{label}: absent")
-    if _gh(["api", f"repos/{repo}/git/ref/tags/{tag}"], repo).returncode != 0:
+    tag_ref = _gh(["api", f"repos/{repo}/git/ref/tags/{tag}"], repo)
+    if tag_ref.returncode != 0:
+        if not _HTTP_404_RE.search(tag_ref.stderr or ""):
+            return _result(False, f"error: {label}: the tag could not be read")
         return _result(False, f"{label}: absent (a tag-only repo, and the tag is not pushed)")
     workflows = _tag_push_workflows(repo, tag)
     if workflows is None:
-        return _result(False, f"{label}: the tag is pushed, but its tag-push workflows cannot be read")
+        return _result(False, f"error: {label}: the tag is pushed, but its tag-push workflows cannot be read")
     if not workflows:
         return _result(True, f"{label}: the tag is pushed, and no workflow publishes on it")
     runs_out = _gh(["api", f"repos/{repo}/actions/runs?branch={tag}&per_page=50"], repo)
-    runs = json.loads(runs_out.stdout).get("workflow_runs") or [] if runs_out.returncode == 0 else []
+    if runs_out.returncode != 0:  # not "no run yet": the runs could not be read
+        return _result(False, f"error: {label}: the tag is pushed, but its runs could not be read")
+    runs = json.loads(runs_out.stdout).get("workflow_runs") or []
     pending, failed = [], []
     for wf in workflows:
         mine = [r for r in runs if str(r.get("path") or "").endswith(f"/{wf}")]
@@ -685,14 +766,16 @@ def _tag_push_workflows(repo: str, tag: str) -> list[str] | None:
 
     listing = _gh(["api", f"repos/{repo}/contents/.github/workflows"], repo)
     if listing.returncode != 0:
-        return None
+        return [] if _HTTP_404_RE.search(listing.stderr or "") else None  # 404: no workflows directory, none to run
     out = []
     for entry in json.loads(listing.stdout or "[]"):
         name = str(entry.get("name") or "")
         if not re.search(r"\.ya?ml$", name):
             continue
         doc = dev_dispatch._workflow_doc(repo, name, tag)
-        push = (dev_dispatch.triggers(doc) or {}).get("push") if doc else None
+        if doc is None:  # unreadable (or not YAML): not "does not publish on a tag push"
+            return None
+        push = (dev_dispatch.triggers(doc) or {}).get("push")
         if not isinstance(push, dict):
             continue
         if "tags" in push and dev_dispatch._matches(push["tags"], tag) and not (
@@ -706,7 +789,9 @@ def issue_closed(ref: str) -> dict:
     repo, n = _split_ref(ref)
     out = _gh(["api", f"repos/{repo}/issues/{n}"], repo)
     if out.returncode != 0:
-        return _result(False, f"issue_closed({ref}): gh error")
+        if _HTTP_404_RE.search(out.stderr or ""):
+            return _result(False, f"issue_closed({ref}): not found")
+        return _result(False, f"error: issue_closed({ref}): gh error")
     state = json.loads(out.stdout).get("state")
     return _result(state == "closed", f"issue_closed({ref}): state={state}")
 
@@ -716,7 +801,9 @@ def pr_merged(ref: str) -> dict:
     repo, n = _split_ref(ref)
     out = _gh(["api", f"repos/{repo}/pulls/{n}"], repo)
     if out.returncode != 0:
-        return _result(False, f"pr_merged({ref}): gh error")
+        if _HTTP_404_RE.search(out.stderr or ""):
+            return _result(False, f"pr_merged({ref}): not found")
+        return _result(False, f"error: pr_merged({ref}): gh error")
     pr = json.loads(out.stdout)
     merged = bool(pr.get("merged") or pr.get("merged_at"))
     return _result(merged, f"pr_merged({ref}): merged={merged}")
@@ -732,6 +819,8 @@ def token_expires_within(file: str, days: float) -> dict:
     env = dict(os.environ)
     env["GH_TOKEN"] = p.read_text().strip()
     out = subprocess.run(["gh", "api", "-i", "rate_limit"], capture_output=True, text=True, timeout=60, env=env)
+    if out.returncode != 0:  # not "no expiration": gh could not ask
+        return _result(False, f"error: token_expires_within({file}, {days}): gh error")
     m = re.search(r"^github-authentication-token-expiration:\s*(.+?)\s*$", out.stdout, re.I | re.M)
     if not m:
         return _result(False, f"token_expires_within({file}, {days}): no expiration header (non-expiring or unreadable)")
@@ -746,7 +835,7 @@ CHECKS = {
     "edge_drops": edge_drops, "workflow_succeeded": workflow_succeeded, "tag_exists": tag_exists,
     "release_published": release_published, "issue_closed": issue_closed, "pr_merged": pr_merged,
     "token_expires_within": token_expires_within, "npm_published": npm_published,
-    "delivered": delivered,
+    "delivered": delivered, "agent_ran": agent_ran,
 }
 CHECK_LINE = re.compile(r"^\s*(?:[-*]\s*)?Fleet-Check:\s*(\w+)\((.*)\)\s*$", re.M)
 

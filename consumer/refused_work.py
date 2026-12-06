@@ -1,4 +1,4 @@
-"""Work a pre-push hook refused is kept, and the tests that failed are named.
+"""Work a pre-push hook refused, or a killed run left unfinished, is kept; a refusal's failing tests are named.
 
 An implementer's DONE whose push the repo's pre-push gate refuses used to lose both: the work directory was
 deleted when the dispatch ended, and the output named no failing test (the hook prints a check's tail, and
@@ -7,6 +7,10 @@ deleted when the dispatch ended, and the output named no failing test (the hook 
 - `save()` writes the checkout's commits ahead of the default branch to a `git bundle` under the fleet state
   directory, keyed by repo and issue. Nothing is pushed and no gate is skipped.
 - `restore()` is called by the next attempt's checkout; `delete()` when a PR opens or the issue closes.
+- A run that ends without a verdict (killed at its time limit, say) leaves its work unfinished in the checkout.
+  `after_run()` marks the checkout, so unfinished_note() tells the next run there, and saves the work (uncommitted
+  changes too) to the same bundle. Without this the retry was not told whose the changes were, and the second kill
+  deleted them, so the next dispatch started from nothing and ran out of time again.
 - `name_failing_tests()` re-runs the failed check's own command in the checkout when the hook output names a
   check but no identifiers, bounded by the push timeout, and returns the identifiers from its full output.
 """
@@ -52,8 +56,76 @@ def save(workdir: Path, repo: str, issue_number: int, default_branch: str, env: 
         return None
 
 
-def restore(workdir: Path, repo: str, issue_number: int, branch: str, env: dict | None = None) -> bool:
-    """Checks `branch` out at the saved commits. True when it did; the checkout is left as it was otherwise."""
+# The subject of the throwaway commit that carries uncommitted changes through a bundle; restore() undoes it.
+UNFINISHED_SUBJECT = "fleet: unfinished work of a run without a verdict"
+# Inside .git, so it is never committed: the checkout holds the work of a run that reached no verdict.
+UNFINISHED_MARKER = "fleet-unfinished"
+
+
+def _git(workdir: Path, env: dict | None, *args: str) -> str:
+    done = run_bounded(["git", *args], cwd=workdir, env=env)
+    if done.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed: {done.stderr}")
+    return (done.stdout or "").strip()
+
+
+def _is_checkout(workdir: Path) -> bool:
+    # Never let git search upwards: the commands below would then move some other repository's HEAD.
+    return (Path(workdir) / ".git").is_dir()
+
+
+def mark_unfinished(workdir: Path) -> None:
+    if _is_checkout(workdir):
+        (Path(workdir) / ".git" / UNFINISHED_MARKER).touch()
+
+
+def after_run(workdir: Path, repo: str, number: int, base_branch: str, env: dict | None, cause: str | None) -> None:
+    """Called after each run of an agent that writes in `workdir`. `cause` names why it reached no verdict (None: it
+    reached one). Never raises."""
+    try:
+        if not _is_checkout(workdir):
+            return
+        if cause is None:
+            (Path(workdir) / ".git" / UNFINISHED_MARKER).unlink(missing_ok=True)
+            return
+        mark_unfinished(workdir)
+        save_unfinished(workdir, repo, number, base_branch, env)
+    except Exception as e:  # noqa: BLE001 -- keeping the work is best-effort, never a new failure
+        log(f"refused_work: could not keep the unfinished work of {repo}#{number}: {e!r}")
+
+
+def save_unfinished(workdir: Path, repo: str, number: int, base_branch: str, env: dict | None = None) -> Path | None:
+    """save() including the uncommitted changes. The checkout's HEAD and files are left as they were."""
+    head = _git(workdir, env, "rev-parse", "HEAD")
+    _git(workdir, env, "add", "-A")
+    try:
+        tree = _git(workdir, env, "write-tree")
+        if tree != _git(workdir, env, "rev-parse", "HEAD^{tree}"):
+            # commit-tree runs no hook: unfinished work need not pass one.
+            commit = _git(workdir, env, "-c", "user.name=fleet", "-c", "user.email=fleet@localhost",
+                          "commit-tree", tree, "-p", head, "-m", UNFINISHED_SUBJECT)
+            _git(workdir, env, "reset", "-q", "--soft", commit)
+        return save(workdir, repo, number, base_branch, env)
+    finally:
+        _git(workdir, env, "reset", "-q", head)
+
+
+def unfinished_note(workdir: Path, timeout: int) -> str:
+    """The brief section for a run in a checkout that holds unfinished work; "" otherwise."""
+    if not (Path(workdir) / ".git" / UNFINISHED_MARKER).exists():
+        return ""
+    return ("\n\n## Unfinished work in this checkout\n\nAn earlier run of you on this task ended without a verdict "
+            "(most likely killed at its time limit). Its changes are already in this checkout, uncommitted or as "
+            "local commits (`git status`, `git diff HEAD`, `git log`). They are your own work and nothing else is "
+            "writing here. Do not start again and do not redo what is there: check what is missing, finish it, and "
+            f"end with your verdict line. This run is killed after {timeout} seconds.\n")
+
+
+def restore(workdir: Path, repo: str, issue_number: int, branch: str, env: dict | None = None,
+            only_onto_head: bool = False) -> bool:
+    """Checks `branch` out at the saved work: its commits, and uncommitted changes as uncommitted again. True when it
+    did; the checkout is left as it was otherwise. only_onto_head=True (a PR's branch) refuses work that was not
+    built on the checkout's current HEAD, so commits pushed since are never dropped."""
     path = bundle_path(repo, issue_number)
     try:
         if not path.exists():
@@ -62,8 +134,21 @@ def restore(workdir: Path, repo: str, issue_number: int, branch: str, env: dict 
         if fetched.returncode != 0:
             log(f"refused_work: could not read the saved work of {repo}#{issue_number}: {fetched.stderr}")
             return False
+        if only_onto_head:
+            built_on = run_bounded(["git", "merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"], cwd=workdir, env=env)
+            if built_on.returncode != 0:
+                if built_on.returncode != 1:  # not "not built on it": the saved work is kept for a later run
+                    log(f"refused_work: could not read whether the saved work of {repo}#{issue_number} is built on "
+                        f"HEAD (git exit {built_on.returncode}): not restored")
+                return False
         out = run_bounded(["git", "checkout", "-B", branch, "FETCH_HEAD"], cwd=workdir, env=env)
-        return out.returncode == 0
+        if out.returncode != 0:
+            return False
+        subject = run_bounded(["git", "log", "-1", "--format=%s"], cwd=workdir, env=env)
+        if (subject.stdout or "").strip() == UNFINISHED_SUBJECT:
+            _git(workdir, env, "reset", "-q", "HEAD~1")
+            mark_unfinished(workdir)
+        return True
     except Exception as e:  # noqa: BLE001
         log(f"refused_work: could not restore the work of {repo}#{issue_number}: {e!r}")
         return False

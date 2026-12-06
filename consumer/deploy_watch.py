@@ -13,10 +13,12 @@ import re
 import subprocess
 from pathlib import Path
 
+from consumer import no_verdict, pool, reads
 from consumer import config
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import agent_env_for, env_for
 from consumer.filing_failure import preserve_failed_filing
+from consumer.reads import COULD_NOT_READ
 from consumer.dispatch import AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, checkout_pr, cleanup, read_result_text, write_dispatch_status
 
 DEPLOY_FAILURE_LABEL = "deploy-failure"
@@ -36,20 +38,44 @@ def is_deploy_workflow(name: str) -> bool:
     return "deploy" in (name or "").lower()
 
 
+def _list_open(reader: str, repo_full_name: str, args: list[str], parse):
+    """`gh issue list` of the repo's open deploy-failure issues, read with reads.read()'s tries; `parse(result)` of the
+    first that answers, COULD_NOT_READ when none does (gh failing, no token for the owner, output that does not parse)."""
+    def run():
+        try:
+            env = env_for(repo_full_name)
+        except RuntimeError as e:  # no token for the repo
+            run.why = f"{type(e).__name__}: {e}"
+            return None
+        return _run(["gh", "issue", "list", "--repo", repo_full_name, "--label", DEPLOY_FAILURE_LABEL,
+                     "--state", "open", *args], env=env)
+
+    run.why = ""
+
+    def answer(result: subprocess.CompletedProcess):
+        return COULD_NOT_READ if result.returncode != 0 else parse(result)
+
+    return reads.read(f"deploy_watch.{reader}", repo_full_name, run, answer, lambda: run.why)
+
+
+def _unread(repo_full_name: str, what: str):
+    """Leaves the delivery for redelivery: a lookup that failed is neither "an issue is open" (the failure would be
+    skipped and the event acked) nor "none is" (a duplicate would be filed) nor "nothing to do"."""
+    pool.defer(f"{repo_full_name}: {what} could not be read", pool.RecordUnread)
+
+
 def already_has_open_deploy_failure_issue(repo_full_name: str) -> bool:
-    """Dedup guard, run BEFORE any checkout. On a failed lookup returns True (skip): a
-    broken `gh` call must never turn into a duplicate-issue flood. Open `Workflow: CI` issues are
-    ignored: they belong to the CI watch and must not suppress deploy-failure reporting.
-    """
-    result = _run(
-        ["gh", "issue", "list", "--repo", repo_full_name, "--label", DEPLOY_FAILURE_LABEL,
-         "--state", "open", "--json", "number,body", "--jq",
+    """Dedup guard, run BEFORE any checkout. Open `Workflow: CI` issues are ignored: they belong to the CI watch and
+    must not suppress deploy-failure reporting. A failed lookup defers the delivery (pool.RecordUnread): it is neither
+    "one is open" (the failure skipped and the event acked, never reported) nor "none" (a duplicate-issue flood)."""
+    found = _list_open(
+        "already_has_open_deploy_failure_issue", repo_full_name,
+        ["--json", "number,body", "--jq",
          '.[] | select((.body // "") | test("(?m)^Workflow:[ \\t]*CI[ \\t]*\\r?$") | not) | .number'],
-        env=env_for(repo_full_name),
-    )
-    if result.returncode != 0:
-        return True
-    return bool(result.stdout.strip())
+        lambda result: bool(result.stdout.strip()))
+    if found is COULD_NOT_READ:
+        _unread(repo_full_name, "its open deploy-failure issues")
+    return found
 
 
 @with_safety_rule
@@ -75,10 +101,14 @@ def build_deploy_failure_brief(repo_full_name: str, workflow_name: str, run_id: 
     )
 
 
-def run_deploy_diagnosis(workdir: Path, brief: str, repo_full_name: str) -> str | None:
+def run_deploy_diagnosis(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+                         result: dict | None = None) -> str | None:
     """Runs consumer/runner/ (closer) directly (there is no CLOSE/NOT_CLOSE verdict to extract).
-    Returns the closer's full final text, or None if it produced no output at all.
+    Returns the closer's full final text, or None if it produced no output at all. The diagnosis
+    block is its verdict: without one result["cause"] names why (one of no_verdict.CAUSES).
     """
+    result = {} if result is None else result
+    timeout = timeout or agent_timeout_for(repo_full_name)
     output_path = agent_output_path("closer")
     try:
         try:
@@ -86,16 +116,25 @@ def run_deploy_diagnosis(workdir: Path, brief: str, repo_full_name: str) -> str 
                 [sys.executable, "-m", "consumer.runner", "closer", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=agent_env_for(repo_full_name),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"deploy_watch: closer {kill_reason(e, agent_timeout_for(repo_full_name))}; not retrying")
+            log(f"deploy_watch: closer {kill_reason(e, timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None
-        return read_result_text(output_path)
+        text = read_result_text(output_path)
+        if parse_diagnosis_block(text) is None:
+            result["cause"] = no_verdict.NO_VERDICT_LINE
+        return text
     finally:
         cleanup(output_path.parent)
+
+
+def _no_diagnosis(text: str | None) -> bool:
+    return text is None or parse_diagnosis_block(text) is None
 
 
 def parse_diagnosis_block(text: str) -> tuple[str, str] | None:
@@ -133,17 +172,34 @@ def file_deploy_failure_issue(repo_full_name: str, title: str, body: str, run_ur
     return int(match.group(1)) if match else None
 
 
-def rerun_lost_deploy_jobs(repo_full_name: str, run_id: int | str) -> bool:
-    """True if every failed job of the run lost its runner (on any attempt: spot runners are reclaimed as a matter of
-    course) and was re-run."""
-    from consumer.decide import _api_json, job_failure_cause, rerun_jobs  # lazy: decide imports dispatch
+def _failed_job_ids(repo_full_name: str, run_id: int | str) -> list:
+    """The ids of the run's failed jobs. Defers when the jobs cannot be read: never "no failed job"."""
+    from consumer.decide import _api_json  # lazy: decide imports dispatch
 
     data = _api_json(repo_full_name, f"actions/runs/{run_id}/jobs")
     jobs = data.get("jobs") if isinstance(data, dict) else None
-    failed = [j.get("id") for j in jobs or [] if isinstance(j, dict)
-              and j.get("conclusion") in ("failure", "timed_out", "startup_failure")]
-    if not failed or any((job_failure_cause(repo_full_name, j) or ("",))[0] != "runner" for j in failed):
+    if not isinstance(jobs, list):
+        _unread(repo_full_name, f"the jobs of run {run_id}")
+    return [j.get("id") for j in jobs if isinstance(j, dict)
+            and j.get("conclusion") in ("failure", "timed_out", "startup_failure")]
+
+
+def rerun_lost_deploy_jobs(repo_full_name: str, run_id: int | str) -> bool:
+    """True if every failed job of the run lost its runner (on any attempt: spot runners are reclaimed as a matter of
+    course) and was re-run. Defers when that cannot be told because a job or its annotations could not be read."""
+    from consumer.decide import job_failure_cause, rerun_jobs  # lazy: decide imports dispatch
+
+    failed = _failed_job_ids(repo_full_name, run_id)
+    if not failed:
         return False
+    unread: list = []
+    for job_id in failed:
+        before = len(unread)
+        cause = job_failure_cause(repo_full_name, job_id, unread=unread)
+        if len(unread) == before and (cause or ("",))[0] != "runner":
+            return False  # read, and not a lost runner: whatever the others are, nothing is re-run
+    if unread:
+        _unread(repo_full_name, f"why the failed jobs of run {run_id} failed")
     return rerun_jobs(repo_full_name, [(int(run_id), j) for j in failed])
 
 
@@ -167,9 +223,16 @@ def watch_deploy_failure(repo_full_name: str, workflow_name: str, run_id: int | 
     write_dispatch_status(workdir, repo_full_name, run_id, "diagnosing deploy failure")
     try:
         brief = build_deploy_failure_brief(repo_full_name, workflow_name, run_id, run_url, head_branch, workdir)
-        text = run_deploy_diagnosis(workdir, brief, repo_full_name)
+        settled = no_verdict.settle_unattached(  # a run on no item
+            repo_full_name, "closer", run_url,
+            lambda timeout, result: run_deploy_diagnosis(workdir, brief, repo_full_name, timeout=timeout, result=result),
+            missing=_no_diagnosis)
+        text = settled.value
     finally:
         cleanup(workdir)
+
+    if settled.waiting:
+        return f"{settled.waiting}: nothing filed"
 
     if text is None:
         return "the closer produced no output: nothing filed"
@@ -189,20 +252,20 @@ def _body_field(body: str, name: str) -> str | None:
     return match.group(1) if match else None
 
 
-def open_deploy_failure_issues(repo_full_name: str) -> list[dict]:
-    """Open deploy-failure issues (number/title/body); [] on a failed or unparseable lookup."""
-    result = _run(
-        ["gh", "issue", "list", "--repo", repo_full_name, "--label", DEPLOY_FAILURE_LABEL,
-         "--state", "open", "--json", "number,title,body"],
-        env=env_for(repo_full_name),
-    )
-    if result.returncode != 0:
-        return []
+def _issues_answer(result: subprocess.CompletedProcess):
     try:
         issues = json.loads(result.stdout or "[]")
     except json.JSONDecodeError:
-        return []
+        return COULD_NOT_READ
+    if not isinstance(issues, list):
+        return COULD_NOT_READ
     return [i for i in issues if isinstance(i, dict) and "number" in i]
+
+
+def open_deploy_failure_issues(repo_full_name: str):
+    """Open deploy-failure issues (number/title/body); COULD_NOT_READ on a failed or unparseable lookup: never [],
+    which would read as "nothing to do". The callers defer."""
+    return _list_open("open_deploy_failure_issues", repo_full_name, ["--json", "number,title,body"], _issues_answer)
 
 
 def clear_deploy_failures_on_success(repo_full_name: str, workflow_name: str, run_id: int | str,
@@ -218,7 +281,10 @@ def clear_deploy_failures_on_success(repo_full_name: str, workflow_name: str, ru
     from consumer.closure import check_issue_closure  # lazy: closure -> live_instances imports this module
 
     outcomes = []
-    for issue in open_deploy_failure_issues(repo_full_name):
+    open_issues = open_deploy_failure_issues(repo_full_name)
+    if open_issues is COULD_NOT_READ:  # not "no open deploy-failure issue": the success would clear none
+        _unread(repo_full_name, "its open deploy-failure issues")
+    for issue in open_issues:
         body = issue.get("body") or ""
         # Issues filed before the Workflow/Branch fields existed carry neither; they must still be
         # re-checked (the closer verifies), or they stay open and block new filings forever.
@@ -252,18 +318,24 @@ def is_ci_workflow(name: str) -> bool:
     return (name or "") == CI_WORKFLOW_NAME
 
 
-def open_ci_failure_issues(repo_full_name: str) -> list[dict]:
-    """Open deploy-failure-labelled issues filed for the CI workflow (body `Workflow: CI`)."""
-    return [i for i in open_deploy_failure_issues(repo_full_name)
-            if _body_field(i.get("body") or "", "Workflow") == CI_WORKFLOW_NAME]
+def open_ci_failure_issues(repo_full_name: str):
+    """Open deploy-failure-labelled issues filed for the CI workflow (body `Workflow: CI`); COULD_NOT_READ when they
+    could not be read (never []: the callers defer)."""
+    found = open_deploy_failure_issues(repo_full_name)
+    if found is COULD_NOT_READ:
+        return COULD_NOT_READ
+    return [i for i in found if _body_field(i.get("body") or "", "Workflow") == CI_WORKFLOW_NAME]
 
 
-def _workspace_failure(repo_full_name: str, run_id: int | str) -> bool:
-    """True when the run's failed-step log shows a reused-workspace permission failure (infrastructure)."""
+def _workspace_failure(repo_full_name: str, run_id: int | str):
+    """True when the run's failed-step log shows a reused-workspace permission failure (infrastructure);
+    COULD_NOT_READ when the log could not be read."""
     result = _run(["gh", "run", "view", str(run_id), "--repo", repo_full_name, "--log-failed"],
                   env=env_for(repo_full_name))
     if result.returncode != 0:
-        return False
+        log(f"deploy_watch: could not read the failed-step log of {repo_full_name} run {run_id}: "
+            f"gh_exit={result.returncode} error={reads.error_line(result.stderr)}")
+        return COULD_NOT_READ
     text = (result.stdout or "").lower()
     return "eacces" in text and any(m in text for m in _WORKSPACE_INFRA_MARKERS)
 
@@ -272,21 +344,27 @@ def rerun_infra_ci_failure(repo_full_name: str, run_id: int | str) -> bool:
     """Re-runs the failed jobs ONCE when the failure is infrastructure (any failed job lost its runner, or a
     workspace permission failure). One lost job is enough: a gate job that `needs:` it fails with a real failed
     step and must not veto the re-run. A run already on attempt 2+ is never re-run again: it is filed, so a real
-    failure alongside the lost job is diagnosed then."""
+    failure alongside the lost job is diagnosed then. Defers when the run, its jobs, or (with nothing else showing
+    an infrastructure failure) a job, its annotations or the failed-step log cannot be read: never "not
+    infrastructure", which would skip the one re-run and file an issue for what may be a lost runner."""
     from consumer.decide import _api_json, job_failure_cause, rerun_jobs  # lazy: decide imports dispatch
 
     run = _api_json(repo_full_name, f"actions/runs/{run_id}")
-    if isinstance(run, dict) and int(run.get("run_attempt") or 1) > 1:
+    if not isinstance(run, dict):  # not "a first attempt" (the one-re-run bound) and not "not infrastructure"
+        _unread(repo_full_name, f"run {run_id}")
+    if int(run.get("run_attempt") or 1) > 1:
         return False
-    data = _api_json(repo_full_name, f"actions/runs/{run_id}/jobs")
-    jobs = data.get("jobs") if isinstance(data, dict) else None
-    failed = [j.get("id") for j in jobs or [] if isinstance(j, dict)
-              and j.get("conclusion") in ("failure", "timed_out", "startup_failure")]
+    failed = _failed_job_ids(repo_full_name, run_id)
     if not failed:
         return False
-    lost = any((job_failure_cause(repo_full_name, j) or ("",))[0] == "runner" for j in failed)
-    if not lost and not _workspace_failure(repo_full_name, run_id):
-        return False
+    unread: list = []
+    lost = any((job_failure_cause(repo_full_name, j, unread=unread) or ("",))[0] == "runner" for j in failed)
+    if not lost:
+        workspace = _workspace_failure(repo_full_name, run_id)
+        if workspace is COULD_NOT_READ or (not workspace and unread):
+            _unread(repo_full_name, f"whether run {run_id} failed for an infrastructure reason")
+        if not workspace:
+            return False
     return rerun_jobs(repo_full_name, [(int(run_id), j) for j in failed])
 
 
@@ -301,17 +379,29 @@ def watch_ci_failure(repo_full_name: str, workflow_name: str, run_id: int | str,
     if rerun_infra_ci_failure(repo_full_name, run_id):
         return "infrastructure failure: re-ran the failed jobs once, no closer started"
 
-    if open_ci_failure_issues(repo_full_name) or already_has_open_deploy_failure_issue_lookup_failed(repo_full_name):
-        return "an open CI failure issue already exists (or could not be checked): skipped"
+    if already_has_open_deploy_failure_issue_lookup_failed(repo_full_name):  # defers when it could not be read
+        return "an open CI failure issue already exists: skipped"
+    open_ci = open_ci_failure_issues(repo_full_name)
+    if open_ci is COULD_NOT_READ:
+        _unread(repo_full_name, "its open CI failure issues")
+    if open_ci:
+        return "an open CI failure issue already exists: skipped"
 
     workdir = checkout_pr(repo_full_name, default_branch)
     write_dispatch_status(workdir, repo_full_name, run_id, "diagnosing CI failure")
     try:
         brief = build_deploy_failure_brief(repo_full_name, workflow_name, run_id, run_url, head_branch, workdir)
         brief = brief.replace("A deploy workflow run failed", "A CI workflow run failed", 1)
-        text = run_deploy_diagnosis(workdir, brief, repo_full_name)
+        settled = no_verdict.settle_unattached(  # a run on no item
+            repo_full_name, "closer", run_url,
+            lambda timeout, result: run_deploy_diagnosis(workdir, brief, repo_full_name, timeout=timeout, result=result),
+            missing=_no_diagnosis)
+        text = settled.value
     finally:
         cleanup(workdir)
+
+    if settled.waiting:
+        return f"{settled.waiting}: nothing filed"
 
     if text is None:
         return "the closer produced no output: nothing filed"
@@ -326,13 +416,13 @@ def watch_ci_failure(repo_full_name: str, workflow_name: str, run_id: int | str,
 
 
 def already_has_open_deploy_failure_issue_lookup_failed(repo_full_name: str) -> bool:
-    """True when the open-issue lookup itself fails (never turn a broken `gh` into a duplicate flood)."""
-    result = _run(
-        ["gh", "issue", "list", "--repo", repo_full_name, "--label", DEPLOY_FAILURE_LABEL,
-         "--state", "open", "--json", "number"],
-        env=env_for(repo_full_name),
-    )
-    return result.returncode != 0
+    """False when the open-issue lookup succeeds (its answer is not what this reports); when it itself fails the
+    delivery is deferred (pool.RecordUnread), never skipped as "an issue is open" and never filed over one."""
+    found = _list_open("already_has_open_deploy_failure_issue_lookup_failed", repo_full_name,
+                       ["--json", "number"], lambda result: False)
+    if found is COULD_NOT_READ:
+        _unread(repo_full_name, "its open deploy-failure issues")
+    return False
 
 
 def clear_ci_failures_on_success(repo_full_name: str, workflow_name: str, run_id: int | str,
@@ -346,7 +436,10 @@ def clear_ci_failures_on_success(repo_full_name: str, workflow_name: str, run_id
     from consumer.closure import check_issue_closure  # lazy: closure -> live_instances imports this module
 
     outcomes = []
-    for issue in open_ci_failure_issues(repo_full_name):
+    open_ci = open_ci_failure_issues(repo_full_name)
+    if open_ci is COULD_NOT_READ:  # not "no open CI failure issue": the success would clear none
+        _unread(repo_full_name, "its open CI failure issues")
+    for issue in open_ci:
         evidence = (
             f"A later run of the CI workflow on the default branch {head_branch!r} SUCCEEDED: run {run_id} "
             f"({run_url}). If this issue's diagnosis names a cause that a later green CI run clears, the "

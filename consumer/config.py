@@ -58,9 +58,11 @@ class Config:
     edge_lambda_name: str = ""
     edge_log_group: str = ""
     ingress_url: str = ""  # the public webhook URL; `biffo-fleet doctor` probes it
+    dashboard_bucket: str = ""  # S3 bucket the poller publishes fleet-status.json to; empty = nothing is published
     # [agents]
     agent_timeouts: dict = field(default_factory=dict)
     heavy_hook_repos: tuple[str, ...] = ()
+    max_consecutive_rebases: int = 5  # resolved rebases of one PR in a row before it waits (merge_order.py)
     # [credentials.*]
     cloudwatch_credential_files: dict = field(default_factory=dict)
     live_test_credential_files: dict = field(default_factory=dict)
@@ -69,6 +71,9 @@ class Config:
     # [self_deploy] -- how long a merged fleet release may wait for an idle moment before the restart; 0 = restart
     # after each merge
     restart_window_minutes: int = 60
+    # [retries] -- how often a step on an item that could not be read or written is retried before the item waits on
+    # a fleet gap (consumer/retry.py)
+    item_retries: int = 3
     # [branches]
     base_branch: str = "dev"
     # [extensions] -- names of the optional extensions to enable (consumer/extensions); "biffo" when [repos].template is set, else none
@@ -180,6 +185,13 @@ def from_dict(doc: dict) -> Config:
     window = _typed(deploys, "restart_window_minutes", int, base.restart_window_minutes, "[self_deploy] ")
     if window < 0:
         raise ConfigError(f"config: [self_deploy] restart_window_minutes must be 0 or more, got {window}")
+    rebases = _typed(agents, "max_consecutive_rebases", int, base.max_consecutive_rebases, "[agents] ")
+    if rebases < 1:
+        raise ConfigError(f"config: [agents] max_consecutive_rebases must be 1 or more, got {rebases}")
+    retries = _table(doc, "retries")
+    per_item = _typed(retries, "per_item", int, base.item_retries, "[retries] ")
+    if per_item < 0:
+        raise ConfigError(f"config: [retries] per_item must be 0 or more, got {per_item}")
     source = _typed(events, "source", str, base.event_source, "[events] ")
     if source not in EVENT_SOURCES:
         raise ConfigError(f"config: [events] source must be one of {', '.join(EVENT_SOURCES)}, got {source!r}")
@@ -212,6 +224,7 @@ def from_dict(doc: dict) -> Config:
         edge_lambda_name=_typed(aws, "edge_lambda_name", str, base.edge_lambda_name, "[aws] "),
         edge_log_group=_typed(aws, "edge_log_group", str, base.edge_log_group, "[aws] "),
         ingress_url=_typed(aws, "ingress_url", str, base.ingress_url, "[aws] "),
+        dashboard_bucket=_typed(aws, "dashboard_bucket", str, base.dashboard_bucket, "[aws] "),
         agent_timeouts=timeouts,
         heavy_hook_repos=_str_list(agents, "heavy_hook_repos", base.heavy_hook_repos, "[agents] "),
         cloudwatch_credential_files=_map(doc, ("credentials", "cloudwatch_readonly"), str, _path),
@@ -219,6 +232,8 @@ def from_dict(doc: dict) -> Config:
         live_test_ssm_prefixes=_map(doc, ("credentials", "live_test_ssm_prefixes"), str),
         packages_token_files=_map(doc, ("credentials", "packages_token"), str, _path),
         restart_window_minutes=window,
+        max_consecutive_rebases=rebases,
+        item_retries=per_item,
         base_branch=_typed(branches, "base", str, base.base_branch, "[branches] "),
         extensions=_str_list(extensions, "enabled", default_extensions, "[extensions] "),
         local_deploy_clones=_map(doc, ("delivery", "local_clones"), str, _path),

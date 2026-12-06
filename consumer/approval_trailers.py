@@ -8,7 +8,8 @@ from __future__ import annotations
 import re
 import textwrap
 
-from consumer.owner_comments import fetch_owner_comments
+from consumer.owner_comments import fetch_raw_comments, filter_owner_comments, fleet_bot_login
+from consumer.reads import COULD_NOT_READ
 
 # The one config list of known approval trailers. Add any other trailer a repo's guard documents.
 APPROVAL_TRAILERS = ("Infra-Destroy", "Breaking-Change-Approved")
@@ -60,12 +61,17 @@ def format_trailers(trailers: list[tuple[str, str]]) -> str:
     return out + "\n".join(lines)
 
 
-def collect_trailers(repo_full_name: str, numbers: list[int]) -> list[tuple[str, str]]:
-    """Trailers from owner comments on each of the given PR/issue numbers. Never raises."""
+def collect_trailers(repo_full_name: str, numbers: list[int]):
+    """Trailers from owner comments on each of the given PR/issue numbers (the same owner filter as
+    fetch_owner_comments()). COULD_NOT_READ when any of their comments could not be read: not "no trailers", which
+    would merge or commit without the approval the owner gave. Never raises."""
     comments: list[dict] = []
     for n in numbers:
         try:
-            comments += fetch_owner_comments(repo_full_name, n)
-        except Exception:
-            continue
+            raw = fetch_raw_comments(repo_full_name, n)
+            if raw is None:
+                return COULD_NOT_READ
+            comments += filter_owner_comments(raw, fleet_bot_login(repo_full_name))
+        except Exception:  # noqa: BLE001 -- no token for the repo, gh not runnable: not "none"
+            return COULD_NOT_READ
     return extract_trailers(comments)

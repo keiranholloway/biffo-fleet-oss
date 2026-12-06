@@ -2,18 +2,24 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
+from consumer import gh_app
+from consumer._testing import no_decider
 from consumer.decide import (
     ACTION_BEHIND,
+    ACTION_BLOCKED,
     ACTION_FIX,
     ACTION_REBASE,
+    ACTION_RETRY_MERGE,
     ACTION_REVIEW,
     ACTION_WAIT,
+    CLEAN_MERGE_FAILED,
     decide,
     format_codeql_comment,
+    merge,
     merge_block_reason,
-    open_high_severity_codeql_alerts,
 )
 
+from consumer.no_verdict import Routed
 from consumer.transition import Item
 
 PR_ITEM = Item("owner/repo", 7, "pr")
@@ -27,7 +33,11 @@ def setUpModule():
     _DIFF_PATCHER = patch("consumer.decide.pr_diff", return_value="")
     _DIFF_PATCHER.start()
     # A DECISION posts the decider's proposal or, with none, a comment on the PR: neither reaches gh here.
-    for target, rv in (("consumer.escalate._default_branch", None), ("consumer.escalate.post_issue_comment", True)):
+    # No owner approval trailer: the comments read (which fail here, as every gh call) are not the subject.
+    for target, rv in (("consumer.escalate._default_branch", None), ("consumer.escalate.post_issue_comment", True),
+                       ("consumer.decide.collect_trailers", []),
+                       # First in the merge order: the order's own read (gh, which fails here) is not the subject.
+                       ("consumer.merge_order.ahead_of", None)):
         p = patch(target, return_value=rv)
         p.start()
         _PATCHERS.append(p)
@@ -47,6 +57,7 @@ SHA = "abc123"
 class DecideForbiddingTest(unittest.TestCase):
     @patch("consumer.decide.merge")
     @patch("consumer.transition._write_issue")
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_broken_is_working_the_builder_with_no_label(self, mock_write, mock_merge):
         decision = decide(REPO, PR, "BROKEN", SHA)
         mock_write.assert_not_called()  # WORKING carries no label
@@ -58,6 +69,7 @@ class DecideForbiddingTest(unittest.TestCase):
 
     @patch("consumer.decide.merge")
     @patch("consumer.transition._write_issue")
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_inert_is_working_the_builder_with_no_label(self, mock_write, mock_merge):
         decision = decide(REPO, PR, "INERT", SHA)
         mock_write.assert_not_called()
@@ -70,7 +82,7 @@ class DecideForbiddingTest(unittest.TestCase):
         # gh pr edit --add-label failed (token missing read:org), and decide()
         # logged "labelled" anyway. The reason must reflect what actually happened.
         with patch("consumer.decide.pr_diff", return_value=None), \
-                patch("consumer.escalate.fail", return_value=False):  # fail-closed needs-human whose label failed
+                patch("consumer.waiting.wait_for_diff_retry", return_value=False):  # fail-closed wait that failed
             decision = decide(REPO, PR, "BROKEN", SHA)
         mock_merge.assert_not_called()
         self.assertIn("FAILED", decision.reason)
@@ -93,16 +105,18 @@ class DecideUnverifiedTest(unittest.TestCase):
 class DecideNoProgressTest(unittest.TestCase):
     @patch("consumer.decide.merge")
     @patch("consumer.transition._write_issue", return_value=True)
-    def test_none_token_is_needs_human_never_a_decision_and_does_not_merge(self, mock_write, mock_merge):
-        # no progress: the fleet failed, nothing for the owner to decide -> needs-human.
-        with patch("consumer.escalate.fail", return_value=True) as failed:
-            decision = decide(REPO, PR, None, SHA)
+    def test_none_token_goes_to_the_shared_no_verdict_rule_and_does_not_merge(self, mock_write, mock_merge):
+        with patch("consumer.no_verdict.after_no_verdict", return_value=Routed("retry", "retried once")) as routed, \
+                patch("consumer.escalate.fail") as failed:
+            decision = decide(REPO, PR, None, SHA, no_verdict_cause="timeout")
         mock_write.assert_not_called()
         mock_merge.assert_not_called()
-        self.assertEqual(failed.call_args.args[:3], (PR_ITEM, "prosecutor", "NONE"))
-        self.assertEqual(decision.action, "needs-human")
+        failed.assert_not_called()
+        self.assertEqual(routed.call_args.args[:4], (PR_ITEM, "prosecutor", "timeout", SHA))
+        self.assertEqual(decision.action, ACTION_WAIT)
 
 
+@no_decider
 class DecideSurvivesTest(unittest.TestCase):
     @patch("consumer.decide.open_high_severity_codeql_alerts")
     @patch("consumer.decide.merge")
@@ -110,9 +124,9 @@ class DecideSurvivesTest(unittest.TestCase):
     def test_survives_with_matching_head_merges(self, mock_head, mock_merge, mock_codeql):
         mock_head.return_value = SHA
         mock_merge.return_value = True
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
         decision = decide(REPO, PR, "SURVIVES", SHA)
-        mock_merge.assert_called_once_with(REPO, PR)
+        mock_merge.assert_called_once_with(REPO, PR, SHA)
         self.assertTrue(decision.merged)
         self.assertIsNone(decision.action)
         self.assertIn("merged", decision.reason)
@@ -133,6 +147,7 @@ class DecideSurvivesTest(unittest.TestCase):
 
     @patch("consumer.decide.merge")
     @patch("consumer.decide.current_head_sha")
+    @patch("consumer.waiting.find_record", new=lambda *a, **k: (None, None))  # the fleet record is read: none
     def test_survives_with_unreadable_head_fails_closed(self, mock_head, mock_merge):
         mock_head.return_value = None
         decision = decide(REPO, PR, "SURVIVES", SHA)
@@ -151,7 +166,7 @@ class DecideSurvivesTest(unittest.TestCase):
         mock_head.return_value = SHA
         mock_merge.return_value = False
         mock_reason.return_value = (ACTION_REBASE, "real git merge conflicts -- needs a rebase")
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
 
         decision = decide(REPO, PR, "SURVIVES", SHA)
 
@@ -168,13 +183,14 @@ class DecideSurvivesTest(unittest.TestCase):
     @patch("consumer.decide.merge_block_reason")
     @patch("consumer.decide.merge")
     @patch("consumer.decide.current_head_sha")
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_red_required_checks_are_working_the_builder(
         self, mock_head, mock_merge, mock_reason, mock_write, mock_comment, mock_codeql
     ):
         mock_head.return_value = SHA
         mock_merge.return_value = False
         mock_reason.return_value = (ACTION_FIX, "required check(s) already completed and failed: ci")
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
         decision = decide(REPO, PR, "SURVIVES", SHA)
         mock_write.assert_not_called()
         self.assertEqual(decision.action, ACTION_FIX)
@@ -191,12 +207,14 @@ class DecideSurvivesTest(unittest.TestCase):
         mock_head.return_value = SHA
         mock_merge.return_value = False
         mock_reason.return_value = (ACTION_WAIT, "a required status check is not yet satisfied")
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
         decision = decide(REPO, PR, "SURVIVES", SHA)
         self.assertEqual(mock_wait.call_args[0][0], PR_ITEM)
         self.assertEqual(mock_wait.call_args.kwargs["events"], [("check_suite", SHA)])
         self.assertEqual(decision.action, ACTION_WAIT)
 
+    @patch("consumer.waiting.find_record", new=lambda item: (None, None))
+    @patch("consumer.waiting.update_record", new=lambda item, **kw: True)
     @patch("consumer.decide.open_high_severity_codeql_alerts")
     @patch("consumer.decide.post_comment")
     @patch("consumer.transition._write_issue", return_value=True)
@@ -209,7 +227,7 @@ class DecideSurvivesTest(unittest.TestCase):
         mock_head.return_value = SHA
         mock_merge.return_value = False
         mock_reason.return_value = (ACTION_REVIEW, "a required review is missing")
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
         decision = decide(REPO, PR, "SURVIVES", SHA)
         mock_write.assert_called_once_with(PR_ITEM, "needs-human")
         self.assertEqual(decision.action, "needs-human")
@@ -231,7 +249,7 @@ class DecideSurvivesTest(unittest.TestCase):
         mock_merge.return_value = False
         mock_reason.return_value = (ACTION_BEHIND, "branch protection requires up to date")
         mock_update.return_value = True
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
 
         decision = decide(REPO, PR, "SURVIVES", SHA)
 
@@ -257,7 +275,7 @@ class DecideSurvivesTest(unittest.TestCase):
         mock_merge.return_value = False
         mock_reason.return_value = (ACTION_BEHIND, "branch protection requires up to date")
         mock_update.return_value = False
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
 
         with patch("consumer.escalate.fail", return_value=True) as failed:
             decision = decide(REPO, PR, "SURVIVES", SHA)
@@ -276,7 +294,7 @@ class FailedCheckBehindBaseTest(unittest.TestCase):
         details = [{"name": "Dependency Audit", "runner_lost": None, "attempt": 2}]
         with patch("consumer.decide.current_head_sha", return_value=SHA), \
                 patch("consumer.decide.merge", return_value=False), \
-                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
                 patch("consumer.decide.read_merge_state", return_value=("BLOCKED", "")), \
                 patch("consumer.decide.failed_check_details", return_value=details), \
                 patch("consumer.decide.base_branch_name", return_value="dev"), \
@@ -298,10 +316,33 @@ class FailedCheckBehindBaseTest(unittest.TestCase):
         self.assertEqual(wait.call_args.kwargs["events"], [("check_suite", "newsha1")])
         self.assertEqual(decision.action, ACTION_WAIT)
 
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_failing_again_on_the_new_head_gets_the_builder(self):
         decision, update, wait = self._decide(behind=False)
         update.assert_not_called()
         self.assertEqual(decision.action, ACTION_FIX)
+
+
+class MergePinnedToCheckedHeadTest(unittest.TestCase):
+    def test_gh_is_told_to_merge_only_the_checked_head(self):
+        with patch("consumer.decide.env_for", return_value={}), \
+                patch("consumer.decide._run", return_value=MagicMock(returncode=0)) as run:
+            self.assertTrue(merge(REPO, PR, SHA))
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("--match-head-commit") + 1], SHA)
+
+    def test_a_push_between_the_head_check_and_the_merge_waits_on_the_new_head(self):
+        with patch("consumer.decide.current_head_sha", side_effect=[SHA, "def456"]), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
+                patch("consumer.decide.squash_body_with_trailers", return_value=None), \
+                patch("consumer.decide.merge", return_value=False) as refused, \
+                patch("consumer.decide.merge_block_reason") as why, \
+                patch("consumer.decide.wait_for_checks") as wait:
+            decision = decide(REPO, PR, "SURVIVES", SHA)
+        refused.assert_called_once_with(REPO, PR, SHA)
+        why.assert_not_called()  # the new head's state is not a block on the verdict's head
+        self.assertEqual(wait.call_args.args[:3], (REPO, PR, "def456"))
+        self.assertIs(decision, wait.return_value)
 
 
 class DecideCodeqlGatingTest(unittest.TestCase):
@@ -310,6 +351,7 @@ class DecideCodeqlGatingTest(unittest.TestCase):
     @patch("consumer.decide.open_high_severity_codeql_alerts")
     @patch("consumer.decide.merge")
     @patch("consumer.decide.current_head_sha")
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_open_high_severity_alerts_block_merge_even_when_mergeable(
         self, mock_head, mock_merge, mock_codeql, mock_set_hold, mock_comment
     ):
@@ -340,66 +382,8 @@ class DecideCodeqlGatingTest(unittest.TestCase):
 
         decision = decide(REPO, PR, "SURVIVES", SHA)
 
-        mock_merge.assert_called_once_with(REPO, PR)
+        mock_merge.assert_called_once_with(REPO, PR, SHA)
         self.assertTrue(decision.merged)
-
-    @patch("consumer.decide.open_high_severity_codeql_alerts")
-    @patch("consumer.decide.merge")
-    @patch("consumer.decide.current_head_sha")
-    def test_unreadable_codeql_status_fails_open_not_closed(self, mock_head, mock_merge, mock_codeql):
-        # Deliberately the OPPOSITE default from current_head_sha()'s fail-closed check:
-        # most enabled repos have no CodeQL analysis configured at all, so treating an
-        # unreadable result as "block" would stall merges fleet-wide, not just on repos
-        # that actually run CodeQL and have a real finding.
-        mock_head.return_value = SHA
-        mock_codeql.return_value = None
-        mock_merge.return_value = True
-
-        decision = decide(REPO, PR, "SURVIVES", SHA)
-
-        mock_merge.assert_called_once_with(REPO, PR)
-        self.assertTrue(decision.merged)
-
-
-class OpenHighSeverityCodeqlAlertsTest(unittest.TestCase):
-    @patch("consumer.decide.env_for")
-    @patch("consumer.decide._run")
-    def test_filters_to_blocking_severities_only(self, mock_run, mock_env):
-        mock_env.return_value = {**os.environ, "GH_TOKEN": "fake"}
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout=(
-                '[{"rule": {"security_severity_level": "high"}}, '
-                '{"rule": {"security_severity_level": "medium"}}, '
-                '{"rule": {"security_severity_level": "critical"}}]'
-            ),
-        )
-        alerts = open_high_severity_codeql_alerts(REPO, PR)
-        self.assertEqual(len(alerts), 2)
-        self.assertTrue(all(a["rule"]["security_severity_level"] in ("high", "critical") for a in alerts))
-
-    @patch("consumer.decide.env_for")
-    @patch("consumer.decide._run")
-    def test_api_failure_returns_none_not_empty_list(self, mock_run, mock_env):
-        # None (unknown) and [] (confirmed clean) must stay distinguishable -- decide()
-        # only skips merging on a real, confirmed list of alerts.
-        mock_env.return_value = {**os.environ, "GH_TOKEN": "fake"}
-        mock_run.return_value = MagicMock(returncode=1, stdout="")
-        self.assertIsNone(open_high_severity_codeql_alerts(REPO, PR))
-
-    @patch("consumer.decide.env_for")
-    @patch("consumer.decide._run")
-    def test_malformed_json_returns_none(self, mock_run, mock_env):
-        mock_env.return_value = {**os.environ, "GH_TOKEN": "fake"}
-        mock_run.return_value = MagicMock(returncode=0, stdout="not json")
-        self.assertIsNone(open_high_severity_codeql_alerts(REPO, PR))
-
-    @patch("consumer.decide.env_for")
-    @patch("consumer.decide._run")
-    def test_no_alerts_returns_empty_list_not_none(self, mock_run, mock_env):
-        mock_env.return_value = {**os.environ, "GH_TOKEN": "fake"}
-        mock_run.return_value = MagicMock(returncode=0, stdout="[]")
-        self.assertEqual(open_high_severity_codeql_alerts(REPO, PR), [])
 
 
 class FormatCodeqlCommentTest(unittest.TestCase):
@@ -421,6 +405,43 @@ def _status_json(status, review=""):
     return json.dumps({"mergeStateStatus": status, "reviewDecision": review})
 
 
+def _check(name, conclusion="SUCCESS", status="COMPLETED"):
+    return {"name": name, "status": status, "conclusion": conclusion if status == "COMPLETED" else ""}
+
+
+def _github(rollup, status="BLOCKED", review="", suites=("completed",), required='["unit-suite"]', then=None,
+            reviews=()):
+    """A fake `gh` for one PR. `required` None: unreadable. `then`: the merge state on every read after the first."""
+    import json
+    reads = []
+
+    def fake(args, env=None):
+        joined = " ".join(args)
+        out = None
+        if "/reviews" in joined:
+            out = None if reviews is None else "\n".join(json.dumps(r) for r in reviews)
+        elif "statusCheckRollup" in joined:
+            out = json.dumps(rollup)
+        elif "mergeStateStatus" in joined:
+            out = _status_json(then if then and reads else status, review)
+            reads.append(1)
+        elif "headRefOid" in joined:
+            out = SHA + "\n"
+        elif "baseRefName" in joined:
+            out = "main\n"
+        elif "/protection" in joined:
+            out = required
+        elif "check-suites" in joined:
+            out = json.dumps({"check_suites": [{"status": x, "latest_check_runs_count": 1} for x in suites]})
+        elif "check-runs?" in joined:
+            out = json.dumps({"total_count": len(rollup), "check_runs": [{"name": c.get("name")} for c in rollup]})
+        elif "/status" in joined:
+            out = json.dumps({"statuses": [{"context": c["context"]} for c in rollup if "context" in c]})
+        return MagicMock(returncode=0 if out is not None else 1, stdout=out or "", stderr="")
+
+    return fake
+
+
 class MergeBlockReasonTest(unittest.TestCase):
     def setUp(self):
         # Default: the PR is up to date with its base; tests that need a PR behind it patch this to True.
@@ -432,7 +453,9 @@ class MergeBlockReasonTest(unittest.TestCase):
         with patch("consumer.decide._run") as mock_run, patch("consumer.decide.env_for") as mock_env:
             mock_env.return_value = {**os.environ, "GH_TOKEN": "fake"}
             mock_run.return_value = MagicMock(returncode=0, stdout=_status_json(status, review))
-            return merge_block_reason(REPO, PR)
+            # The same output answers every read; the rollup is not the subject here (no failed checks).
+            with patch("consumer.decide.failed_check_details", return_value=[]):
+                return merge_block_reason(REPO, PR)
 
     def test_dirty_is_a_real_conflict(self):
         label, reason = self._run_with_status("DIRTY")
@@ -510,6 +533,63 @@ class MergeBlockReasonTest(unittest.TestCase):
         label, _ = self._blocked_no_failures(suites, ["lint"])
         self.assertEqual(label, ACTION_WAIT)
 
+    def _reason(self, rollup, **kw):
+        required = kw.pop("required", '["unit-suite"]')
+        with patch("consumer.decide._run", side_effect=_github(rollup, required=required, **kw)), \
+                patch("consumer.decide.env_for", return_value={}), \
+                patch("consumer.decide.job_failure_cause", return_value=None):
+            return merge_block_reason(REPO, PR)
+
+    def test_blocked_with_every_required_check_green_is_a_decision_naming_the_state(self):
+        for rollup in ([_check("unit-suite")], [_check("unit-suite", "SKIPPED")],
+                       [{"context": "unit-suite", "state": "SUCCESS"}],
+                       [_check("unit-suite"), _check("slow-optional", status="IN_PROGRESS")]):
+            with self.subTest(rollup=rollup):
+                action, reason = self._reason(rollup, suites=("completed", "in_progress"))
+                self.assertEqual(action, ACTION_BLOCKED)
+                self.assertIn("mergeStateStatus=BLOCKED", reason)
+                self.assertNotIn("may resolve", reason)
+
+    def test_a_required_check_being_re_run_still_waits(self):
+        # gh gives an unfinished run a zero completedAt, which sorts it before the run it replaces.
+        rerun = {**_check("unit-suite", status="IN_PROGRESS"), "completedAt": "0001-01-01T00:00:00Z"}
+        done = {**_check("unit-suite"), "completedAt": "2031-01-01T00:00:00Z"}
+        self.assertEqual(self._reason([done, rerun])[0], ACTION_WAIT)
+
+    def test_a_pending_required_status_still_waits(self):
+        self.assertEqual(self._reason([{"context": "unit-suite", "state": "PENDING"}])[0], ACTION_WAIT)
+
+    def test_without_a_required_list_only_a_finished_green_head_is_a_decision(self):
+        green = [_check("unit-suite")]
+        self.assertEqual(self._reason(green, required=None)[0], ACTION_BLOCKED)
+        self.assertEqual(self._reason(green, required=None, suites=("in_progress",))[0], ACTION_WAIT)
+        self.assertEqual(self._reason([], required=None)[0], ACTION_WAIT)
+
+    def test_other_states_with_nothing_pending_are_a_decision_and_wait_while_ci_runs(self):
+        for status in ("UNSTABLE", "HAS_HOOKS", "DRAFT"):
+            with self.subTest(status=status):
+                green = [_check("unit-suite")]
+                self.assertEqual(self._reason(green, status=status)[0], ACTION_BLOCKED)
+                self.assertEqual(self._reason(green, status=status, suites=("in_progress",))[0], ACTION_WAIT)
+
+    def test_a_state_that_turned_clean_while_the_checks_were_read_is_merged_again(self):
+        self.assertEqual(self._reason([_check("unit-suite")], then="CLEAN")[0], ACTION_RETRY_MERGE)
+
+    def test_a_blocked_green_pr_goes_to_needs_human_not_a_check_suite_wait(self):
+        with patch("consumer.decide.pr_diff", return_value=_diff("consumer/foo.py", "+x")), \
+                patch("consumer.decide._run", side_effect=_github([_check("unit-suite")])), \
+                patch("consumer.decide.env_for", return_value={}), \
+                patch("consumer.decide.merge", return_value=False), \
+                patch("consumer.decide.current_head_sha", return_value=SHA), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
+                patch("consumer.decide.squash_body_with_trailers", return_value=None), \
+                patch("consumer.decide.wait_for_checks") as wait, \
+                patch("consumer.decide.needs_human") as hold:
+            decide(REPO, PR, "SURVIVES", SHA)
+        wait.assert_not_called()
+        self.assertEqual(hold.call_args.args[3:5], ("merge", "MERGE_FAILED"))
+        self.assertIn("BLOCKED", hold.call_args.args[5])
+
     def test_a_required_context_reported_as_a_status_still_waits(self):
         suites = [{"status": "completed", "latest_check_runs_count": 1}]
         label, _ = self._blocked_no_failures(suites, [], statuses=["unit-suite"])
@@ -586,7 +666,10 @@ class MergeBlockReasonTest(unittest.TestCase):
                 patch("consumer.decide.log") as mock_log:
             mock_env.return_value = {**os.environ, "GH_TOKEN": "fake"}
             mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="GraphQL: Resource not accessible by integration")
-            self.assertEqual(failed_check_details(REPO, PR), [])
+            # Not [] either: no failed checks would read as "pending" over a rollup it never saw (#1165).
+            from consumer.reads import COULD_NOT_READ
+
+            self.assertIs(failed_check_details(REPO, PR), COULD_NOT_READ)
         mock_log.assert_called_once()
         self.assertIn("Resource not accessible by integration", mock_log.call_args[0][0])
 
@@ -645,13 +728,17 @@ class MergeBlockReasonTest(unittest.TestCase):
         self.assertEqual(label, ACTION_WAIT)
         self.assertIn("UNSTABLE", reason)
 
-    def test_unreadable_status_still_returns_a_generic_reason_not_raises(self):
+    def test_unreadable_status_is_left_for_redelivery_not_a_generic_reason(self):
+        # A generic "could not merge (UNKNOWN)" wait was retried twice and then parked at needs-human with a cause
+        # that was never the PR's: an unreadable merge state is left for redelivery (#1165).
+        from consumer import pool
+
         with patch("consumer.decide._run") as mock_run, patch("consumer.decide.env_for") as mock_env:
             mock_env.return_value = {**os.environ, "GH_TOKEN": "fake"}
             mock_run.return_value = MagicMock(returncode=1, stdout="")
-            label, reason = merge_block_reason(REPO, PR)
-        self.assertEqual(label, ACTION_WAIT)
-        self.assertIn("UNKNOWN", reason)
+            with self.assertRaises(pool.RecordUnread):
+                merge_block_reason(REPO, PR)
+        pool.clear_deferred()
 
 
 if __name__ == "__main__":
@@ -672,9 +759,9 @@ class DecideConfidenceMergeTest(unittest.TestCase):
         # What the prosecutor could not check goes to the issue's post-merge step (closure.unverified_at_merge()).
         mock_head.return_value = SHA
         mock_merge.return_value = True
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
         decision = decide(REPO, PR, "UNVERIFIED", SHA, "HIGH", pr_body=LINKED)
-        mock_merge.assert_called_once_with(REPO, PR)
+        mock_merge.assert_called_once_with(REPO, PR, SHA)
         self.assertTrue(decision.merged)
         mock_comment.assert_not_called()
         mock_update.assert_not_called()
@@ -700,6 +787,7 @@ class DecideConfidenceMergeTest(unittest.TestCase):
 
     @patch("consumer.decide.merge")
     @patch("consumer.decide.current_head_sha")
+    @patch("consumer.waiting.find_record", new=lambda *a, **k: (None, None))  # the fleet record is read: none
     def test_unverified_high_with_unreadable_head_fails_closed(self, mock_head, mock_merge):
         mock_head.return_value = None
         decision = decide(REPO, PR, "UNVERIFIED", SHA, "HIGH", pr_body=LINKED)
@@ -711,6 +799,7 @@ class DecideConfidenceMergeTest(unittest.TestCase):
     @patch("consumer.decide.open_high_severity_codeql_alerts")
     @patch("consumer.decide.merge")
     @patch("consumer.decide.current_head_sha")
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_unverified_high_with_codeql_alert_blocks(self, mock_head, mock_merge, mock_codeql, mock_set_hold, mock_comment):
         mock_head.return_value = SHA
         mock_codeql.return_value = [{"rule": {"security_severity_level": "high", "id": "r"}}]
@@ -728,11 +817,23 @@ class DecideConfidenceMergeTest(unittest.TestCase):
     def test_unverified_high_merge_failure_uses_merge_block_reason(self, mock_head, mock_merge, mock_codeql, mock_reason, mock_comment, mock_wait):
         mock_head.return_value = SHA
         mock_merge.return_value = False
-        mock_codeql.return_value = None
+        mock_codeql.return_value = []
         mock_reason.return_value = (ACTION_WAIT, "checks pending")
         decision = decide(REPO, PR, "UNVERIFIED", SHA, "HIGH", pr_body=LINKED)
         self.assertEqual(mock_wait.call_args.kwargs["events"], [("check_suite", SHA)])
         self.assertEqual(decision.action, ACTION_WAIT)
+
+    def test_unverified_high_on_a_clean_pr_that_would_not_merge_is_retried_not_left_on_a_finished_suite(self):
+        with patch("consumer.decide.current_head_sha", return_value=SHA), \
+                patch("consumer.decide.merge", return_value=False), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
+                patch("consumer.decide.squash_body_with_trailers", return_value=None), \
+                patch("consumer.decide.merge_block_reason", return_value=(ACTION_WAIT, CLEAN_MERGE_FAILED)), \
+                patch("consumer.decide.retry_clean_merge") as retry, \
+                patch("consumer.decide.wait_for_checks") as wait:
+            decide(REPO, PR, "UNVERIFIED", SHA, "HIGH", pr_body=LINKED)
+        retry.assert_called_once()
+        wait.assert_not_called()
 
     @patch("consumer.decide.merge")
     @patch("consumer.transition._write_issue")
@@ -751,6 +852,7 @@ class DecideConfidenceMergeTest(unittest.TestCase):
 
     @patch("consumer.decide.merge")
     @patch("consumer.transition._write_issue")
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_high_confidence_never_upgrades_other_tokens(self, mock_set_hold, mock_merge):
         decision = decide(REPO, PR, "BROKEN", SHA, "HIGH", pr_body=LINKED)
         mock_set_hold.assert_not_called()
@@ -822,7 +924,20 @@ def _diff(path, *lines):
     return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,3 @@\n{body}\n"
 
 
+def _review(login="theowner", state="APPROVED", commit=SHA, at="1"):
+    return {"id": 7, "user": {"login": login, "type": "User"}, "state": state, "commit_id": commit, "submitted_at": at}
+
+
+@no_decider
 class DecideBoundsOwnedTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.update_record", return_value=True)  # ... whose record can be written
+        p.start()
+        self.addCleanup(p.stop)
+
     PATHS = ["fleet-bounds.yml", "CODEOWNERS", "consumer/test_bounds.py", "consumer/bounds.py"]
     BODY = "### Bounds change\nAdds label x.\nWhy: none fits.\nLive: #1.\nCost: low.\n\n### Other\nz"
 
@@ -830,8 +945,9 @@ class DecideBoundsOwnedTest(unittest.TestCase):
         with patch("consumer.decide.pr_diff", return_value=_diff(path, *diff_lines)), \
              patch("consumer.decide.merge") as mock_merge, \
              patch("consumer.decide.current_head_sha", return_value=SHA), \
-             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
              patch("consumer.decide.read_merge_state", return_value=("CLEAN", "")), \
+             patch("consumer.decide.owner_approval", return_value=""), \
              patch("consumer.decide.post_comment") as mock_comment, \
              patch("consumer.dispatch.post_comment", new=mock_comment), \
              patch("consumer.transition._write_issue", return_value=True) as mock_hold:
@@ -884,8 +1000,9 @@ class DecideBoundsOwnedTest(unittest.TestCase):
         with patch("consumer.decide.pr_diff", return_value=_diff("fleet-bounds.yml", "+new")), \
              patch("consumer.decide.merge") as mock_merge, \
              patch("consumer.decide.current_head_sha", return_value=SHA), \
-             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
              patch("consumer.decide.read_merge_state", return_value=("BLOCKED", "")), \
+             patch("consumer.decide.owner_approval", return_value=""), \
              patch("consumer.decide.merge_block_reason",
                    return_value=("fix", "required check(s) already completed and failed: unit-suite")), \
              patch("consumer.decide.work_on") as work, \
@@ -895,22 +1012,166 @@ class DecideBoundsOwnedTest(unittest.TestCase):
         hold.assert_not_called()
         self.assertEqual(work.call_args.args[2], "fix")
 
+    def _blocked_bounds(self, rollup, status="BLOCKED", review="", suites=("completed",), behind=False):
+        """decide() on a bounds PR as GitHub reports it under code-owner review, merge_block_reason() unstubbed."""
+        fake = _github(rollup, status=status, review=review, suites=suites)
+        with patch("consumer.decide.pr_diff", return_value=_diff("fleet-bounds.yml", "+new")), \
+             patch("consumer.decide._run", side_effect=fake), \
+             patch("consumer.decide.env_for", return_value={}), \
+             patch("consumer.decide.merge") as mock_merge, \
+             patch("consumer.decide.current_head_sha", return_value=SHA), \
+             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
+             patch("consumer.decide.squash_body_with_trailers", return_value=None), \
+             patch("consumer.decide.behind_base", return_value=behind), \
+             patch("consumer.decide.job_failure_cause", return_value=None), \
+             patch("consumer.decide.post_comment"), \
+             patch("consumer.decide.work_on") as work, \
+             patch("consumer.decide.wait_for_checks") as wait, \
+             patch("consumer.merge_order.ahead_of", return_value=3), \
+             patch("consumer.merge_order.wait_for_turn") as turn, \
+             patch("consumer.decide.needs_human") as hold:
+            decide(REPO, PR, "SURVIVES", SHA, pr_body=self.BODY)
+        mock_merge.assert_not_called()
+        return hold, work, wait, turn
+
+    def _assert_sign_off(self, calls):
+        hold, work, wait, _ = calls
+        wait.assert_not_called()
+        work.assert_not_called()
+        self.assertEqual(hold.call_args.args[3:5], ("merge", "BOUNDS_SIGN_OFF"))
+
+    def test_blocked_bounds_pr_with_green_checks_and_no_review_decision_asks_for_sign_off(self):
+        self._assert_sign_off(self._blocked_bounds([_check("unit-suite")]))
+
+    def test_a_missing_code_owner_review_is_the_sign_off(self):
+        self._assert_sign_off(self._blocked_bounds([_check("unit-suite")], review="REVIEW_REQUIRED"))
+
+    def test_the_sign_off_is_asked_whatever_the_merge_state(self):
+        for status in ("DRAFT", "UNKNOWN", ""):
+            with self.subTest(status=status), patch("consumer.decide.UNKNOWN_RETRIES", 0):
+                self._assert_sign_off(self._blocked_bounds([_check("unit-suite")], status=status))
+
+    def test_blocked_bounds_pr_with_a_conflict_goes_to_the_rebaser(self):
+        hold, work, _, _ = self._blocked_bounds([_check("unit-suite")], status="DIRTY")
+        hold.assert_not_called()
+        self.assertEqual(work.call_args.args[2], ACTION_REBASE)
+
+    def test_blocked_bounds_pr_with_a_failed_required_check_goes_to_the_builder(self):
+        hold, work, _, _ = self._blocked_bounds([_check("unit-suite", "FAILURE")], review="REVIEW_REQUIRED")
+        hold.assert_not_called()
+        self.assertEqual(work.call_args.args[2], ACTION_FIX)
+
+    def test_bounds_pr_behind_its_base_takes_its_turn_to_be_updated(self):
+        hold, _, _, turn = self._blocked_bounds([_check("unit-suite")], status="BEHIND")
+        hold.assert_not_called()
+        turn.assert_called_once()
+
+    def test_bounds_pr_with_ci_still_running_waits_for_it(self):
+        for review in ("", "REVIEW_REQUIRED"):
+            with self.subTest(review=review):
+                hold, _, wait, _ = self._blocked_bounds([_check("unit-suite", status="IN_PROGRESS")], review=review,
+                                                        suites=("in_progress",))
+                hold.assert_not_called()
+                wait.assert_called_once()
+
+    def _approved(self, reviews, status="CLEAN", merges=True, review="APPROVED"):
+        """decide() on a bounds PR carrying `reviews`, with owner_approval() and merge() unstubbed."""
+        fake = _github([_check("unit-suite")], status=status, review=review, reviews=reviews)
+        commands = []
+
+        def run(args, env=None):
+            if args[:3] == ["gh", "pr", "merge"]:
+                commands.append(args)
+                return MagicMock(returncode=0 if merges else 1, stdout="", stderr="")
+            return fake(args, env)
+
+        with patch("consumer.owner_comments.OWNER_LOGINS", ("TheOwner",)), \
+             patch("consumer.decide.pr_diff", return_value=_diff("fleet-bounds.yml", "+new")), \
+             patch("consumer.decide._run", side_effect=run), \
+             patch("consumer.decide.env_for", return_value={}), \
+             patch("consumer.decide.current_head_sha", return_value=SHA), \
+             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+             patch("consumer.decide.squash_body_with_trailers", return_value=None), \
+             patch("consumer.decide.behind_base", return_value=False), \
+             patch("consumer.decide.post_comment"), \
+             patch("consumer.transition.transition", return_value=True), \
+             patch("consumer.decide.needs_human") as hold:
+            decision = decide(REPO, PR, "SURVIVES", SHA, pr_body=self.BODY)
+        return decision, commands, hold
+
+    def test_an_owner_approval_of_the_current_head_is_merged_at_that_head(self):
+        for status in ("CLEAN", "BLOCKED"):
+            with self.subTest(status=status):
+                decision, commands, hold = self._approved([_review()], status=status)
+                self.assertTrue(decision.merged)
+                hold.assert_not_called()
+                self.assertEqual(commands[0][commands[0].index("--match-head-commit") + 1], SHA)
+
+    def test_a_later_comment_leaves_the_approval_standing(self):
+        decision, _, _ = self._approved([_review(), _review(state="COMMENTED", at="2")])
+        self.assertTrue(decision.merged)
+
+    def test_without_the_owners_approval_of_this_head_it_stays_at_needs_human(self):
+        cases = {
+            "none": [],
+            "earlier head": [_review(commit="0" * 40)],
+            "not the owner": [_review(login="someone")],
+            "a bot": [_review(login=gh_app.BOT_LOGIN)],
+            "comment only": [_review(state="COMMENTED")],
+            "dismissed": [_review(state="DISMISSED")],
+            "changes requested after": [_review(), _review(state="CHANGES_REQUESTED", at="2")],
+        }
+        for name, reviews in cases.items():
+            for status in ("CLEAN", "BLOCKED"):
+                with self.subTest(name, status=status):
+                    _, commands, hold = self._approved(reviews, status=status, review="")
+                    self.assertEqual(commands, [])
+                    self.assertEqual(hold.call_args.args[3:5], ("merge", "BOUNDS_SIGN_OFF"))
+                    self.assertIn("Approving this PR is the sign-off", hold.call_args.args[6])
+
+    def test_unreadable_reviews_defer_and_nothing_is_merged_or_asked(self):
+        with patch("consumer.reads.sleep"), \
+             patch("consumer.pool.defer", side_effect=RuntimeError("deferred")) as defer, \
+             self.assertRaisesRegex(RuntimeError, "deferred"):
+            self._approved(None, status="BLOCKED")
+        self.assertIn("reviews could not be read", defer.call_args.args[0])
+
+    def test_an_approved_pr_github_still_refuses_is_not_asked_for_sign_off_again(self):
+        _, commands, hold = self._approved([_review()], status="BLOCKED", merges=False)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(hold.call_args.args[3:5], ("merge", "MERGE_FAILED"))
+
+    def test_a_push_after_the_approved_head_was_checked_waits_on_the_new_head(self):
+        with patch("consumer.decide.pr_diff", return_value=_diff("fleet-bounds.yml", "+new")), \
+             patch("consumer.decide.current_head_sha", side_effect=[SHA, "def456"]), \
+             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+             patch("consumer.decide.squash_body_with_trailers", return_value=None), \
+             patch("consumer.decide.owner_approval", return_value="7"), \
+             patch("consumer.decide.merge", return_value=False) as refused, \
+             patch("consumer.decide.merge_block_reason") as why, \
+             patch("consumer.decide.wait_for_checks") as wait:
+            decide(REPO, PR, "SURVIVES", SHA, pr_body=self.BODY)
+        refused.assert_called_once_with(REPO, PR, SHA)
+        why.assert_not_called()
+        self.assertEqual(wait.call_args.args[:3], (REPO, PR, "def456"))
+
     def test_unreadable_diff_fails_closed(self):
         with patch("consumer.decide.pr_diff", return_value=None), \
              patch("consumer.decide.merge") as mock_merge, \
-             patch("consumer.escalate.fail", return_value=True) as failed, \
-             patch("consumer.transition._write_issue", return_value=True) as mock_hold:
+             patch("consumer.escalate.fail") as failed, \
+             patch("consumer.waiting.wait_for_diff_retry", return_value=True) as waited:
             decision = decide(REPO, PR, "SURVIVES", SHA)
         mock_merge.assert_not_called()
-        mock_hold.assert_not_called()
-        self.assertEqual(failed.call_args.args[1:3], ("merge", "DIFF_UNREADABLE"))
+        failed.assert_not_called()
+        self.assertEqual(waited.call_args.args[0], PR_ITEM)
+        self.assertEqual(decision.action, ACTION_WAIT)
         self.assertFalse(decision.merged)
 
     def test_unowned_path_still_merges(self):
         with patch("consumer.decide.pr_diff", return_value=_diff("consumer/foo.py", "+x")), \
              patch("consumer.decide.merge", return_value=True) as mock_merge, \
              patch("consumer.decide.current_head_sha", return_value=SHA), \
-             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None):
+             patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]):
             decision = decide(REPO, PR, "SURVIVES", SHA)
         mock_merge.assert_called_once()
         self.assertTrue(decision.merged)

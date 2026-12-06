@@ -29,6 +29,15 @@ def deliver(labels, text, pr=False, number=5):
 @patch("consumer.poll.fleet_bot_login", return_value="fleet-bot")
 class OwnerReplyTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.poll.current_issue_view", return_value=(False, set()))  # open: its live read is not the subject
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.open_waits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
         for name in ("consumer.poll.current_issue_labels", "consumer.decide.current_labels"):
             p = patch(name, return_value=None)  # unreadable live: the delivery's labels are used
             p.start()
@@ -150,6 +159,12 @@ def _raw(proposal, reply):
 @patch("consumer.poll.fleet_bot_login", return_value="fleet-bot")
 class OutsideFleetChoiceTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.poll.current_issue_view", return_value=(False, set()))  # open: its live read is not the subject
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.open_waits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         for name in ("consumer.poll.current_issue_labels", "consumer.decide.current_labels"):
             p = patch(name, return_value=None)
             p.start()
@@ -214,6 +229,12 @@ DISCARD_NAME = "Re-dispatch builder on the current default branch, re-scoped"
 @patch("consumer.poll.fleet_bot_login", return_value="fleet-bot")
 class DiscardStuckPrTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.poll.current_issue_view", return_value=(False, set()))  # open: its live read is not the subject
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.open_waits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         for name in ("consumer.poll.current_issue_labels", "consumer.decide.current_labels"):
             p = patch(name, return_value=None)
             p.start()
@@ -242,5 +263,5 @@ class DiscardStuckPrTest(unittest.TestCase):
     @patch("consumer.discard_pr.resolved_discards", return_value=[694])
     def test_triage_never_waits_on_a_discarded_pr(self, _d, _prs, wait_on, *_):
         from consumer import open_pr_dependency as opd
-        self.assertIsNone(opd.route_to_open_pr("owner/repo", 5, "t", "b", exclude=[694]))
+        self.assertIsNone(opd.route_to_open_pr("owner/repo", 5, "t", "b", exclude=[694], on_failed=self.fail))
         wait_on.assert_not_called()

@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from consumer._testing import no_decider
 from consumer import abilities, closure, decide as D, escalate, poll, routes, verify, waiting
 from consumer.owner_comments import OwnerInput
 from consumer.routes import FAILURE, ROUTES
@@ -117,6 +118,7 @@ class CloserBase(FailBase):
             ("consumer.closure.default_branch_ci_evidence", ""), ("consumer.closure.fetch_pending_items", []),
             ("consumer.closure.live_instance_gate", None), ("consumer.closure.owner_blocks_close", None),
             ("consumer.routes.finish_route", None),
+            ("consumer.epic_state.current_issue_labels", set()),  # not an epic; unreadable labels now defer
         ):
             p = patch(target, return_value=value)
             p.start()
@@ -149,7 +151,15 @@ class CloserBase(FailBase):
         self.assertEqual(self.posted, [])  # the one comment is fail()'s
 
 
+@no_decider
 class CloserUnverifiedTest(CloserBase):
+    def setUp(self):
+        super().setUp()
+        for target, value in (("consumer.closure.fetch_pending_items", []), ("consumer.closure._covering_item", None)):
+            p = patch(target, return_value=value)  # no closer Pending items; no open item covers a missing input
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_no_missing_ability_is_needs_human_at_once_with_no_retry(self):
         text = "Could not tell whether the panel renders.\nVERDICT: UNVERIFIED"
         first = self.close(text)
@@ -231,6 +241,7 @@ class CloserUnverifiedTest(CloserBase):
         self.assertNotIn("needs-human", out)
 
 
+@no_decider
 class CloserNotCloseTest(CloserBase):
     BLOCK = ("\n\n### Out-of-scope blocker\nService: title audit cards\nRepo: example-org/example-service\n"
              "Evidence: FieldAuditRunner reads templateNames\nProposed fix: render audit.template_name\n")
@@ -295,9 +306,13 @@ class CloserNotCloseTest(CloserBase):
         self.assertIn("re-queued as work (`ready`)", self.posted[0])
 
 
+@no_decider
 class VerifierNoneTest(FailBase):
     def setUp(self):
         super().setUp()
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         for target in ("consumer.routes.finish_route", "consumer.pool.submit_background"):
             p = patch(target)
             p.start()
@@ -336,6 +351,7 @@ class VerifierNoneTest(FailBase):
         self.decide.assert_not_called()
 
 
+@no_decider
 class ProsecutorUnverifiedTest(FailBase):
     LOW = "Could not run the pg lane.\n\n### Confidence\nLOW\nno Postgres here\n"
 
@@ -435,6 +451,7 @@ class ProsecutorCiEvidenceTest(unittest.TestCase):
         self.assertFalse([c for c in calls if "/commits?" in c])  # no look-back over the branch
 
 
+@no_decider
 class WorkflowNameTest(CloserBase):
     """`workflow_succeeded(<repo>, deploy.yml, <sha>)`; the repo's
     deploy is `deploy-app.yml`, named "Deploy Application"."""
@@ -495,10 +512,11 @@ class WorkflowNameTest(CloserBase):
             out = closure.check_issue_closure(R, 5, "t", "b", "main")
         self.assertEqual(run.call_count, 2)  # the hand-back
         self.assertEqual(w.call_count, 2)
-        self.assertEqual(self.states(Item(R, 5)), ["needs-human"])
-        self.assertIn("nightly.yml", self.rec.failure(Item(R, 5))["cause"])
+        fault = self.gap.call_args.args[3]  # the fleet's own failure: needs-human with no options
+        self.assertEqual((fault.kind, self.gap.call_args.args[0]), (escalate.FAULT_FLEET_STEP, Item(R, 5)))
+        self.assertIn("nightly.yml", fault.key)
         self.assertIn("needs-human", out)
-        self.assert_no_decision()
+        self.decide.assert_not_called()
 
 
 class DevWriteTest(unittest.TestCase):
@@ -566,6 +584,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@no_decider
 class SignatureIsPerItemTest(CloserBase):
     """A failure's cause is its identity. A fixed sentence per route ("the closer could not verify the outcome") would
     read the same on unrelated items and say nothing about any of them (a "budget SPENT" cause once grouped items with nothing in

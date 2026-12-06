@@ -99,10 +99,13 @@ class BuilderWaitsForCiTest(unittest.TestCase):
         wait.assert_not_called()
         comment.assert_called_once()
 
-    def test_unreadable_ci_lets_the_builder_run(self):
-        out, wait, _ = self._work_on(None)
-        self.assertEqual(out.action, D.ACTION_FIX)
-        wait.assert_not_called()
+    def test_unreadable_ci_sends_no_builder_and_is_left_for_redelivery(self):
+        # Not "no CI running": the builder's push would cancel a suite that may still be running (#1165).
+        from consumer import pool
+
+        with self.assertRaises(pool.RecordUnread):
+            self._work_on(None)
+        pool.clear_deferred()
 
     def test_the_rebaser_never_waits(self):
         with patch("consumer.decide._head_with_ci_running") as running, patch("consumer.decide.post_comment"):
@@ -120,6 +123,36 @@ class CiFailureBriefTest(unittest.TestCase):
         self.assertIn(f"gh run view 9 --repo {REPO} --job 5 --log-failed", brief)
         self.assertIn("FAILED test_lms_remediation_enrolment_pg.py - 403", brief)
         self.assertNotIn("Run tests\t", brief)
+
+    def _brief_of(self, lines):
+        log = "".join(f"Python\tUNKNOWN STEP\t{line}\n" for line in lines)
+        with patch("consumer.decide.failed_check_details", return_value=[_failed("Python")]), \
+                patch("consumer.decide._run", return_value=MagicMock(returncode=0, stdout=log)):
+            return D.ci_failure_brief(REPO, PR)
+
+    def test_an_error_pushed_out_of_the_tail_by_later_steps_is_still_in_the_brief(self):
+        # biffo-platform#437: the audit's error was followed by other steps, so three builder runs saw no error,
+        # reported FIXED on the warnings they found themselves, and spent the PR's budget.
+        error = "##[error]pip-audit (workspace: .): pypdf@6.20.1 -- upgraded by this diff"
+        brief = self._brief_of(["##[warning]pip-audit: dnspython@2.8.0 is pre-existing", error, '"name": "pypdf"']
+                               + [f"upload artifact {n}" for n in range(200)] + ["Cleaning up orphan processes"])
+        self.assertIn(error, brief)
+        self.assertIn('"name": "pypdf"', brief)
+        self.assertIn("Cleaning up orphan processes", brief)
+        self.assertNotIn("upload artifact 100\n", brief)
+
+    def test_every_error_line_survives_long_output_around_it(self):
+        noise = ["x" * 1000] * 60
+        brief = self._brief_of(noise + ["##[error]first"] + noise + ["##[error]second"] + noise)
+        self.assertIn("##[error]first", brief)
+        self.assertIn("##[error]second", brief)
+        self.assertIn("\n...\n", brief)
+        self.assertLess(len(brief), D.CI_BRIEF_ERROR_CHARS + D.CI_BRIEF_CHARS + 600)
+
+    def test_an_error_the_tail_already_shows_is_not_repeated(self):
+        brief = self._brief_of(["setup", "FAILED test_x", "##[error]Process completed with exit code 1."])
+        self.assertEqual(brief.count("##[error]Process completed"), 1)
+        self.assertNotIn("The end of the log", brief)
 
     def test_no_failure_is_no_brief(self):
         with patch("consumer.decide.failed_check_details", return_value=[]):

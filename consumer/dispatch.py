@@ -19,10 +19,10 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from consumer import config, usage_limit
+from consumer import config, pool, usage_limit
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import agent_env_for, env_for
-from consumer.tmp_hygiene import agent_tmp_env, make_fleet_dir, remove_dir
+from consumer.tmp_hygiene import agent_tmp_env, make_fleet_dir, remove_dir, is_npx_rename_fault
 from consumer.environment_brief import build_environment_section
 from consumer.issue_ref import find_referenced_issue
 from consumer.owner_comments import owner_input
@@ -40,9 +40,12 @@ ORCHESTRATOR_HOME = Path(__file__).resolve().parent.parent
 
 # Wall-clock cap on every `claude -p` dispatch. Comfortably under the SQS queue's 1200s
 # VisibilityTimeout even after install_dependencies()'s own 300s allowance plus
-# checkout/comment overhead. On expiry the agent is killed, logged, and the message is
-# deleted like any other failure -- no retry, per this consumer's no-retry/no-DLQ rule.
+# checkout/comment overhead. On expiry the agent is killed and logged; a run without a
+# verdict is routed by consumer/no_verdict.py.
 AGENT_TIMEOUT_SECONDS = 600
+# The ceiling for a run given more time: the SQS 1200s VisibilityTimeout minus
+# install_dependencies()'s 300s allowance.
+AGENT_TIMEOUT_CEILING_SECONDS = 900
 
 # Per-repo override of the agent wall-clock cap, for repos whose own verification genuinely
 # needs longer (a repo's gate can include a pg-test lane of up to 960s). Keyed by
@@ -65,15 +68,19 @@ def run_bounded(args: list[str], cwd: Path | None = None, env: dict | None = Non
     then subprocess.TimeoutExpired is raised for the caller to handle. An agent run (`python -m consumer.runner`)
     first takes an agent slot (pool.agent_slot()), so only agents are bounded by FLEET_MAX_CONCURRENCY, and runs in
     its own memory-capped scope (_run_bounded()): an OOM kill raises AgentMemoryExceeded, a TimeoutExpired. The end
-    of every agent run is read for a usage limit (usage_limit.end_of_run()): such a run raises pool.UsageLimited."""
+    of every agent run is read for a usage limit (usage_limit.end_of_run()): such a run raises pool.UsageLimited. Any
+    other run that ended is noted in the run journal (run_journal.record())."""
     if _is_agent_run(args):
         with agent_slot(), agent_tmp_env(env) as agent_env:
             try:
                 result = _run_bounded(args, cwd, agent_env, timeout)
             except subprocess.TimeoutExpired:
                 _end_of_agent_run(args)
+                _journal_agent_run(args)
                 raise
             _end_of_agent_run(args)
+            if result.returncode == 0:  # else the runner got no output at all: no run to note
+                _journal_agent_run(args)
             return result
     if _runs_repo_hooks(args):
         # The poller itself has no TMPDIR, so a repo's pre-commit/pre-push gate (pytest basetemp, node/tsx compile
@@ -86,6 +93,13 @@ def run_bounded(args: list[str], cwd: Path | None = None, env: dict | None = Non
 def _end_of_agent_run(args: list[str]) -> None:
     if len(args) > 5 and args[1] == "-m":  # <python> -m <runner module> agent brief output dir
         usage_limit.end_of_run(args[5])
+
+
+def _journal_agent_run(args: list[str]) -> None:
+    from consumer import run_journal  # lazy: run_journal imports the runner
+
+    if len(args) > 3 and args[1] == "-m":  # <python> -m <runner module> agent ...
+        run_journal.record(args[3])
 
 
 def _runs_repo_hooks(args: list[str]) -> bool:
@@ -124,7 +138,7 @@ _scopes_available: bool | None = None
 
 class AgentMemoryExceeded(subprocess.TimeoutExpired):
     """The agent's scope was OOM-killed at AGENT_MEMORY_MAX. A TimeoutExpired, so every agent call site's
-    "killed; not retrying" handling applies; killed() words the outcome."""
+    handling of a killed run applies; killed() words the outcome."""
 
     def __str__(self) -> str:
         return f"agent exceeded its {AGENT_MEMORY_MAX} memory cap and was killed"
@@ -483,6 +497,46 @@ def commit_failure_detail(result: subprocess.CompletedProcess) -> str:
     return "\n".join(verdict + [l for l in lines if l not in verdict]) or process_failure_detail(result)
 
 
+# A commit or push site's failure reason that is the fleet's own git step or its environment failing, as opposed to a
+# hook or a server rule refusing the change itself (step_failed()).
+PUSH_SETUP_FAILED = "git push failed: the push environment could not be set up:"
+GIT_STEP_FAILED = "git step failed:"
+_STEP_PREFIXES = ("git add failed:", "git status failed:", "git rev-list failed:", "gh pr create failed:",
+                  GIT_STEP_FAILED, PUSH_SETUP_FAILED)
+# git's own reasons a commit cannot be made, whatever it holds
+_COMMIT_FAULT = re.compile(r"^(Author identity unknown|(fatal|error): .*(Unable to create '.*\.lock'|"
+                           r"unable to auto-detect email address|No space left on device))", re.MULTILINE)
+_REF_REFUSAL = re.compile(r"(?:remote )?rejected \((.*?)\)(?::|$)")  # push_failure_detail()'s cause line
+_CONTENT_REFUSAL = re.compile(r"declined|rule violation")  # a server hook or repository rule refused what was pushed
+_TRANSPORT_FAULT = re.compile(r"^(fatal|error|ssh|send-pack|remote): .*(unable to access|"
+                              r"Could not read from remote repository|Authentication failed|could not read Username|"
+                              r"Could not resolve host|RPC failed|remote end hung up|unexpected disconnect|"
+                              r"Connection (timed out|refused|reset)|Repository not found)", re.MULTILINE)
+
+
+def step_failed(reason: str) -> bool:
+    """A commit/push site's failure `reason` is a fault in the fleet's own git step or environment: never a question
+    about the item's scope or approach (escalate.step_fault()). False when a commit hook, the pre-push hook or a server
+    rule refused the change, and for a reason that says neither."""
+    reason = reason or ""
+    if reason.startswith(_STEP_PREFIXES):
+        return True
+    step, _, text = reason.partition(": ")
+    if step not in ("git commit failed", "git push failed"):
+        return False
+    if is_npx_rename_fault(text):
+        return True
+    if step == "git commit failed":
+        return bool(_COMMIT_FAULT.search(text))
+    cause = (text.splitlines() or [""])[0]
+    if cause.startswith("the repo's pre-push hook refused"):
+        return False
+    ref = _REF_REFUSAL.match(cause)
+    if ref:  # a moved branch, a locked ref, a missing permission
+        return not _CONTENT_REFUSAL.search(ref[1])
+    return bool(_TRANSPORT_FAULT.search(text))
+
+
 DISPATCH_STATUS_FILENAME = "fleet-dispatch.json"  # lives in <workdir>/.git/, never tracked
 
 
@@ -556,7 +610,8 @@ def read_result_text(output_path: Path) -> str:
     return result if isinstance(result, str) else "(no 'result' field in captured output)"
 
 
-def run_prosecution(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None, str]:
+def run_prosecution(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+                    result: dict | None = None) -> tuple[str | None, str]:
     """Runs consumer/runner/ and bin/extract_verdict.py from ORCHESTRATOR_HOME,
     pointing the prosecutor at `workdir` (the checked-out subject repo) as a separate,
     explicit argument -- never by relying on `workdir` itself carrying a copy of this
@@ -569,11 +624,19 @@ def run_prosecution(workdir: Path, brief: str, repo_full_name: str) -> tuple[str
     live symptom on a deployed instance, and reading what the issue quotes is not the
     same as checking it.
 
-    Returns (token, full_text). `token` is None if none was found -- callers must treat
-    that identically to "the prosecutor never ran at all", never as a default verdict.
+    Returns (token, full_text). `token` is None if none was found -- the run then has no
+    verdict, never a default one. It is still counted: decide._no_progress() routes it by
+    consumer/no_verdict.py (one retry at the same head, then the PR waits on a fleet gap).
     `full_text` is always returned, even when nothing else worked, so a caller always has
     real reasoning to show -- never just a bare token nobody can act on.
+
+    `timeout` overrides the repo's wall-clock cap. When there is no token and `result` is
+    given, result["cause"] names why (one of no_verdict.CAUSES).
     """
+    from consumer import no_verdict  # lazy: no_verdict imports this module
+
+    result = {} if result is None else result
+    timeout = timeout or agent_timeout_for(repo_full_name)
     output_path = agent_output_path("prosecutor")
     try:
         try:
@@ -581,12 +644,14 @@ def run_prosecution(workdir: Path, brief: str, repo_full_name: str) -> tuple[str
                 [sys.executable, "-m", "consumer.runner", "prosecutor", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=agent_env_for(repo_full_name),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"dispatch: prosecutor {kill_reason(e, agent_timeout_for(repo_full_name))}; not retrying")
+            log(f"dispatch: prosecutor {kill_reason(e, timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None, killed("prosecutor", e)
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the prosecutor produced no output at all)"
 
         full_text = read_result_text(output_path)
@@ -596,6 +661,7 @@ def run_prosecution(workdir: Path, brief: str, repo_full_name: str) -> tuple[str
             cwd=ORCHESTRATOR_HOME,
         )
         if extract.returncode != 0:
+            result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
         return extract.stdout.strip(), full_text
     finally:
@@ -638,21 +704,25 @@ def fetch_issue(repo_full_name: str, issue_number: int) -> dict | None:
 
 def fetch_claim_text(repo_full_name: str, pr_title: str, pr_body: str | None) -> str:
     """The claim to verify: the referenced issue's own title and body when the PR names
-    one (`Refs #N`) and it can be fetched, else the PR title alone. Never raises."""
-    try:
-        issue_number = find_referenced_issue(pr_body)
-        if issue_number is None:
-            return pr_title
-        issue = fetch_issue(repo_full_name, issue_number)
-        if not issue:
-            return pr_title
-        title = (issue.get("title") or "").strip()
-        body = (issue.get("body") or "").strip()
-        if not title and not body:
-            return pr_title
-        return f"{title}\n\n{body}".strip()
-    except Exception:
+    one (`Refs #N`) and it can be fetched, else the PR title alone (the reference is not an issue, or has no text).
+    Raises only a deferral (pool.AgentDeferred) when the issue could not be read: the prosecutor is never given the
+    PR title as the claim over an issue that is there but unread."""
+    from consumer import closure  # lazy: closure imports this module
+    from consumer.reads import COULD_NOT_READ
+
+    issue_number = find_referenced_issue(pr_body)
+    if issue_number is None:
         return pr_title
+    issue = closure.fetch_issue(repo_full_name, issue_number, strict=True)
+    if issue is COULD_NOT_READ:
+        pool.defer(f"{repo_full_name}#{issue_number}: the issue the PR refers to could not be read", pool.RecordUnread)
+    if not isinstance(issue, dict):
+        return pr_title
+    title = (issue.get("title") or "").strip()
+    body = (issue.get("body") or "").strip()
+    if not title and not body:
+        return pr_title
+    return f"{title}\n\n{body}".strip()
 
 
 OWNER_CONTRADICTION_RULE = (
@@ -666,12 +736,16 @@ OWNER_CONTRADICTION_RULE = (
 
 def pr_owner_input_section(repo_full_name: str, pr_number: int) -> str:
     """The owner's input on the PR and its linked issue (owner_input()) as a brief section, with the
-    precedence and contradiction rule, or "" when there is none. Never raises."""
+    precedence and contradiction rule, or "" when there is none. Raises only a deferral (pool.AgentDeferred, as
+    owner_input()'s pool.RecordUnread for input it could not read), which must reach the handler: an agent never
+    runs on a brief that is missing the owner's input."""
     try:
         from consumer.transition import Item
 
         section = owner_input(Item(repo_full_name, pr_number, "pr")).section()
         return f"{section}{OWNER_CONTRADICTION_RULE}" if section else ""
+    except pool.AgentDeferred:
+        raise
     except Exception:
         return ""
 
@@ -733,7 +807,9 @@ def build_brief(pr_title: str, workdir: Path, install_status: str = "", issue_te
         "<a short, specific title for the new issue>\n"
         "<the body to file there -- state the actual defect, not just a restatement of "
         "this claim's own text>\n\n"
-        "One block per distinct defect found, if there's more than one.\n\n"
+        "One block per distinct defect found, if there's more than one. Before writing a block, search the "
+        "open issues for one with the same cause; if one exists, put `Same cause as #N` on its own line in "
+        "the block's body and the finding is added there instead of filed. Name the cause in the title.\n\n"
         "If (and only if) your verdict is SURVIVES-INCOMPLETE, you must also state exactly "
         "what is still missing in exactly one block of this format, so a deterministic step "
         "can file a follow-up issue for it:\n\n"
@@ -759,7 +835,8 @@ def build_brief(pr_title: str, workdir: Path, install_status: str = "", issue_te
     )
 
 
-def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: str, pr_body: str | None = None, result: dict | None = None) -> str | None:
+def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: str, pr_body: str | None = None, result: dict | None = None,
+                 scope_rerun: bool = False) -> str | None:
     """The whole pipeline for one PR event: checkout, dispatch, extract, comment, clean up.
 
     Always posts a comment, with the prosecutor's full reasoning -- not just a bare token
@@ -769,7 +846,14 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
     confused with "no verdict was reached".
 
     If `result` is given, the raw prosecutor text is stored in result["full_text"] so the
-    caller can hand it to the confidence parser for decide().
+    caller can hand it to the confidence parser for decide(); with no verdict, result["cause"]
+    says why. A run that follows one without a verdict on this head gets more time
+    (no_verdict.run_timeout()); a run that reaches a verdict clears that count (no_verdict.forget()).
+    With the retry on this head already used up nothing is launched: result["waiting"] says the PR now waits
+    (no_verdict.held_without_a_run()), and None is returned.
+    `scope_rerun` marks decide()'s second run for a missing remaining scope, whose runs without a verdict are
+    counted apart (no_verdict.SCOPE_RERUN): only its own verdict, or one other than SURVIVES-INCOMPLETE, clears
+    that count.
 
     Also dispatches any unrelated-defect blocks the prosecutor found (see
     consumer/prosecutor_defects.py) -- deliberately AFTER posting the verdict comment,
@@ -778,6 +862,15 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
     never influence -- or be influenced by -- the merge decision a caller makes with the
     returned token.
     """
+    from consumer import no_verdict  # lazy: no_verdict imports this module
+    from consumer.transition import Item
+
+    item = Item(repo_full_name, pr_number, "pr")
+    held = no_verdict.held_without_a_run(item, no_verdict.SCOPE_RERUN if scope_rerun else "prosecutor", head_sha)
+    if held:
+        if result is not None:
+            result["waiting"] = held
+        return None
     workdir = checkout_pr(repo_full_name, head_sha)
     write_dispatch_status(workdir, repo_full_name, pr_number, "prosecuting")
     try:
@@ -788,9 +881,26 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
 
         ci = pr_head_ci_evidence(repo_full_name, head_sha, claim)
         token, full_text = run_prosecution(workdir, build_brief(pr_title, workdir, install_status, claim, repo_full_name, owner_comments_text,
-                                                                ci_evidence=ci), repo_full_name)
+                                                                ci_evidence=ci), repo_full_name,
+                                           timeout=max(no_verdict.run_timeout(item, key, head_sha)
+                                                       for key in ("prosecutor", no_verdict.SCOPE_RERUN)),
+                                           result=result)
+        if token is not None:
+            no_verdict.forget_after_verdict(item, "prosecutor")
+            if scope_rerun or token != "SURVIVES-INCOMPLETE":
+                no_verdict.forget_after_verdict(item, no_verdict.SCOPE_RERUN)
         if token == "BROKEN":
-            overridden, closer_text = verify_broken_verdict_independently(repo_full_name, claim, workdir, install_status, owner_comments_text)
+            second: dict = {}
+            overridden, closer_text = verify_broken_verdict_independently(
+                repo_full_name, claim, workdir, install_status, owner_comments_text,
+                pr_number=pr_number, head_sha=head_sha, result=second)
+            if second.get("waiting"):
+                # The second opinion got no verdict twice: the PR waits, and BROKEN is not acted on.
+                if result is not None:
+                    result["waiting"] = second["waiting"]
+                post_comment(repo_full_name, pr_number, format_comment(token, f"{full_text}\n\n---\n\n{second['waiting']}"))
+                dispatch_prosecutor_defects(repo_full_name, pr_number, full_text)
+                return None
             if overridden:
                 token = "SURVIVES"
                 full_text = (
@@ -810,7 +920,8 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
         cleanup(workdir)
 
 
-def verify_broken_verdict_independently(repo_full_name: str, claim: str, workdir: Path, install_status: str = "", owner_comments_text: str = "") -> tuple[bool, str]:
+def verify_broken_verdict_independently(repo_full_name: str, claim: str, workdir: Path, install_status: str = "", owner_comments_text: str = "",
+                                        *, pr_number: int, head_sha: str, result: dict | None = None) -> tuple[bool, str]:
     """When the prosecutor's own verdict is BROKEN, get a second, independently-framed
     opinion from the closer before trusting it -- mirrors triage.py's own LOOKS_DONE ->
     closer pattern exactly, for the same reason: the prosecutor's own
@@ -830,12 +941,22 @@ def verify_broken_verdict_independently(repo_full_name: str, claim: str, workdir
     confirmation from the closer -- anything else (NOT_CLOSE, UNVERIFIED, no verdict)
     leaves the original BROKEN verdict standing. Fails toward keeping the block, never
     toward silently overriding a real defect.
+
+    A closer run without a verdict is routed by no_verdict.settle() on the PR; when it leaves
+    the PR waiting, result["waiting"] says so.
     """
+    from consumer import no_verdict
     from consumer.closure import build_closure_brief, run_closure_check
+    from consumer.transition import Item
 
     brief = build_closure_brief(
         "Claim under independent review (prosecutor verdict: BROKEN)", claim, workdir, install_status,
         owner_comments_text=owner_comments_text,
     )
-    token, full_text = run_closure_check(workdir, brief, repo_full_name)
+    settled = no_verdict.settle(
+        Item(repo_full_name, pr_number, "pr"), "closer", head_sha,
+        lambda timeout, run: run_closure_check(workdir, brief, repo_full_name, timeout=timeout, result=run))
+    if settled.waiting and result is not None:
+        result["waiting"] = settled.waiting
+    token, full_text = settled.value
     return token == "CLOSE", full_text

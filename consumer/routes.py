@@ -63,17 +63,42 @@ def route_for(agent: str, outcome: str) -> Route:
     return ROUTES[(agent, outcome)]
 
 
+_UNREAD = object()  # originating_issue() has not run yet
+
+
+def originating_issue(agent: str, outcome: str, repo: str, number: int) -> int | None:
+    """The issue a `release` route releases; None when the route releases none or the PR references none. A PR that
+    cannot be read is not "references none" (its issue would never be released): the step is left for redelivery
+    (pool.RecordUnread)."""
+    if not route_for(agent, outcome).release:
+        return None
+    from consumer import pool
+    from consumer.issue_ref import find_referenced_issue
+    from consumer.poll import fetch_pr
+
+    try:
+        pr = fetch_pr(repo, number)
+    except (OSError, RuntimeError):  # gh could not be run, or there is no token for the repo
+        pr = None
+    if pr is None:
+        pool.defer(f"{repo}#{number}: the PR could not be read, so the issue {agent} {outcome} releases is unknown",
+                   pool.RecordUnread)
+    return find_referenced_issue(pr.get("body"), pr.get("headRefName"))
+
+
 def apply_route(agent: str, outcome: str, repo: str, number: int, *, human: str | None = None,
                 fault=None, item_kind: str | None = None, cause: str = "", detail: str = "",
-                repeated: bool = False) -> bool:
+                repeated: bool = False, identity: str | None = None, released=_UNREAD) -> bool:
     """The route's one transition. A DECISION route writes the label (the caller posted the ask). A FAILURE route
-    goes through escalate.fail() with the failure's `cause` (one line) and `detail`, or, given the `fault` (an
+    goes through escalate.fail() with the failure's `cause` (one line), `detail` and `identity` (an already readable
+    `cause`, kept as written), or, given the `fault` (an
     escalate.Fault) its own code detected, escalate.fail_on_fault(). A fault on any other route, or
     `human=DECISION` on a FAILURE route, is an error. `item_kind` overrides the route's item kind (a PR the
     budget refused). A FAILURE route resolves in order (consumer/precondition.py): the condition the agent named in
     `detail` (`### Blocked by` / `Condition:`) -> WAITING on it; a missing capability (a `gap:` condition, or
     `repeated`: the evidence matches the failed attempt's) -> WAITING on a fleet-gap issue; a check suite still
-    running on the PR head -> WAITING on it; none -> `needs-human`, written as a DECISION (escalate.fail)."""
+    running on the PR head -> WAITING on it; none -> `needs-human`, written as a DECISION (escalate.fail). A `release`
+    route reads the originating issue (`released`, when the caller already has) before writing anything."""
     from consumer.transition import Item, transition
 
     route = route_for(agent, outcome)
@@ -82,6 +107,8 @@ def apply_route(agent: str, outcome: str, repo: str, number: int, *, human: str 
     if route.human == FAILURE and human == DECISION:
         raise ValueError(f"route {(agent, outcome)} is a FAILURE: the fleet failed, there is nothing for the owner to decide")
     item = Item(repo, number, item_kind or route.kind)
+    if released is _UNREAD:
+        released = originating_issue(agent, outcome, repo, number)
     if fault is not None:
         from consumer.escalate import fail_on_fault
 
@@ -92,28 +119,27 @@ def apply_route(agent: str, outcome: str, repo: str, number: int, *, human: str 
 
         waited = precondition.resolve(item, agent, outcome, cause, detail, repeated=repeated)
         if waited:
-            finish_route(agent, outcome, repo, number)
+            finish_route(agent, outcome, repo, number, released=released)
             return True
-        ok = fail(item, agent, outcome, cause or f"{agent} {outcome}", detail)
+        ok = fail(item, agent, outcome, cause or f"{agent} {outcome}", detail, identity=identity)
     else:
         ok = transition(item, route.state)
-    finish_route(agent, outcome, repo, number, fault=fault is not None)
+    finish_route(agent, outcome, repo, number, fault=fault is not None, released=released)
     return ok
 
 
-def finish_route(agent: str, outcome: str, repo: str, number: int, fault: bool = False) -> None:
+def finish_route(agent: str, outcome: str, repo: str, number: int, fault: bool = False, released=_UNREAD) -> None:
     """What follows a route's transition: the budget's outcome record (`fault`: an environment fault the
-    fleet detected, not charged as an attempt) and, for a `release` route, the release of the originating issue."""
+    fleet detected, not charged as an attempt) and, for a `release` route, the release of the originating issue
+    (`released`, else originating_issue(), which defers before the record when the PR cannot be read)."""
     route = route_for(agent, outcome)
+    if released is _UNREAD:
+        released = originating_issue(agent, outcome, repo, number)
     if (route.kind == "issue" and agent != "budget") or agent in ("builder", "rebaser"):
         from consumer import budget
 
         budget.record_outcome(repo, number, agent, outcome, route.kind, fault=fault)
-    if route.release:
-        from consumer.issue_ref import find_referenced_issue
-        from consumer.poll import fetch_pr, release_issue
+    if released is not None:
+        from consumer.poll import release_issue
 
-        pr = fetch_pr(repo, number) or {}
-        issue = find_referenced_issue(pr.get("body"), pr.get("headRefName"))
-        if issue is not None:
-            release_issue(repo, issue, f"{agent} {outcome} {repo}#{number}", number)
+        release_issue(repo, released, f"{agent} {outcome} {repo}#{number}", number)

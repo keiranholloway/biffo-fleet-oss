@@ -5,8 +5,8 @@ formatted comment text -- callable on its own (e.g. from a future route_blocked(
 branch) without depending on the triage or planner call sites. `post_decision_proposal()` is
 the thin wrapper those two call sites share: propose, post, park at `needs-human`.
 
-No decider verdict (or an unparseable proposal) means None / nothing posted, so the caller
-falls back to its existing diagnosis path. No state or `decision-option-*` labels are added.
+No decider verdict, a decider that declined to propose, or an unparseable proposal means None / nothing posted,
+so the caller falls back to its existing diagnosis path. No state or `decision-option-*` labels are added.
 """
 from __future__ import annotations
 from consumer.branding import PRODUCT_NAME
@@ -17,11 +17,14 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from consumer import config, no_verdict, pool
+from consumer.reads import COULD_NOT_READ
 from consumer.credentials import env_for
-from consumer.decision_options import RECOMMENDED_MARKER, DecisionOptions, parse_decision_options
+from consumer.decision_options import ACTION_LEAD, RECOMMENDED_MARKER, DecisionOptions, parse_decision_options
 from consumer.dispatch import AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, agent_output_path, checkout_pr, cleanup, read_result_text, run_bounded, killed, kill_reason, write_dispatch_status
 from consumer.issue_state import STATE_NEEDS_HUMAN
 from consumer.owner_comments import owner_input
+from consumer.tmp_hygiene import FLEET_PREFIXES
 from consumer.transition import Item, transition
 from verdict.decider_tokens import extract as extract_decider_verdict
 
@@ -61,15 +64,30 @@ def build_decider_brief(context: str, reserved_text: str, workdir: Path, owner_c
     )
 
 
-# A fleet checkout (`~/.cache/<fleet>/work/implementer-<id>`) is deleted when its dispatch ends: no option may send
-# the owner to one.
-_FLEET_WORKDIR = re.compile(r"(?:/work/|\b)(?:implementer|builder|rebaser|decider|prosecutor|closer)-[a-z0-9_]{6,}\b"
-                            r"|biffo-fleet[\w.-]*/work\b")
+# A fleet checkout (`<work root>/implementer-<id>`) is deleted when its dispatch ends: no option and no checklist may
+# send the owner to one. Ordinary hyphenated names (the queue `<fleet>-prosecutor-events`) are not checkouts.
+_ROLES = r"(?:implementer|builder|rebaser|decider|prosecutor|closer|verifier)-(?:output-)?"
+_DIR_PREFIXES = "|".join([_ROLES, *(re.escape(p) for p in FLEET_PREFIXES)])
+# a checkout's name on its own: a whole token ending as tempfile.mkdtemp() ends it (8 characters), not all letters
+_BARE_CHECKOUT = rf"(?<![\w./-]){_ROLES}(?=[a-z_]*[0-9_])[a-z0-9_]{{8}}(?![\w-])"
 
 
-def run_decider(workdir: Path, brief: str, repo_full_name: str) -> DecisionOptions | None:
+def names_fleet_checkout(text: str) -> bool:
+    """True when `text` names a fleet work directory: a path to one under a `work` directory or the configured work
+    root, or the bare name of a checkout."""
+    parents = rf"(?:\bwork|{re.escape(str(config.get().work_root))})/"
+    path = rf"{parents}(?:{_DIR_PREFIXES})[a-z0-9_]{{6,}}\b"
+    return re.search(f"{path}|{_BARE_CHECKOUT}", text) is not None
+
+
+def run_decider(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+                result: dict | None = None) -> DecisionOptions | None:
     """Runs consumer/runner/ (decider); returns the parsed proposal only if the final verdict is
-    OPTIONS and the proposal satisfies the parser's contract, else None."""
+    OPTIONS and the proposal satisfies the parser's contract, else None (a verdict with no option
+    blocks is the decider declining to propose). For a run without a verdict result["cause"] names
+    why (one of no_verdict.CAUSES)."""
+    result = {} if result is None else result
+    timeout = timeout or agent_timeout_for(repo_full_name)
     output_path = agent_output_path("decider")
     try:
         try:
@@ -77,23 +95,47 @@ def run_decider(workdir: Path, brief: str, repo_full_name: str) -> DecisionOptio
                 [sys.executable, "-m", "consumer.runner", "decider", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=env_for(repo_full_name),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"decision: decider {kill_reason(e, agent_timeout_for(repo_full_name))}; not retrying")
+            log(f"decision: decider {kill_reason(e, timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None
         text = read_result_text(output_path)
         if extract_decider_verdict(text) != "OPTIONS":
+            result["cause"] = no_verdict.NO_VERDICT_LINE
             return None
         parsed = parse_decision_options(text)
-        if parsed and any(_FLEET_WORKDIR.search(f"{o.name}\n{o.body}") for o in parsed.options):
+        if parsed and any(names_fleet_checkout(f"{o.name}\n{o.body}") for o in parsed.options):
             log("decision: a proposed option names a fleet work directory, which does not outlive its dispatch; dropped")
             return None
         return parsed
     finally:
         cleanup(output_path.parent)
+
+
+def action_line(kind: str = "issue", options: bool = True) -> str:
+    """The first line of a comment posted with `needs-human`: one sentence naming what the owner does, and what the
+    fleet does with it (poll.owner_reply(): on an issue a chosen option is recorded and triage runs again with the
+    reply; on a PR any reply runs the prosecutor again)."""
+    if options and kind == "pr":
+        return f"{ACTION_LEAD} reply with the name of one option below; any reply makes the fleet review this PR again."
+    if options:
+        return f"{ACTION_LEAD} reply with the name of one option below; triage runs again with your choice."
+    if kind == "pr":
+        return f"{ACTION_LEAD} deal with what is named below, then reply here; your reply makes the fleet review this PR again."
+    return f"{ACTION_LEAD} deal with what is named below, then reply here; triage runs again with your reply."
+
+
+def with_action(body: str, kind: str = "issue") -> str:
+    """`body` with its action line first (action_line(); options when it carries `### Option:` blocks). A body that
+    already starts with one is returned as it is."""
+    if (body or "").lstrip().startswith(ACTION_LEAD):
+        return body
+    return f"{action_line(kind, '### Option:' in (body or ''))}\n\n{body}"
 
 
 def format_decision_comment(proposal: DecisionOptions) -> str:
@@ -111,7 +153,8 @@ def format_decision_comment(proposal: DecisionOptions) -> str:
 
 
 def _propose(repo_full_name: str, number: int, context: str, reserved_text: str,
-             workdir: Path | None, default_branch: str | None, kind: str) -> DecisionOptions | None:
+             workdir: Path | None, default_branch: str | None, kind: str) -> no_verdict.Settled:
+    """The decider's run under the shared no-verdict rule (no_verdict.settle()): its value is the proposal or None."""
     own_workdir = None
     if workdir is None:
         if default_branch is None:
@@ -119,8 +162,14 @@ def _propose(repo_full_name: str, number: int, context: str, reserved_text: str,
         own_workdir = workdir = checkout_pr(repo_full_name, default_branch)
     write_dispatch_status(workdir, repo_full_name, number, "deciding")
     try:
-        owner_text = owner_input(Item(repo_full_name, number, kind)).section()
-        return run_decider(workdir, build_decider_brief(context, reserved_text, workdir, owner_text), repo_full_name)
+        owner = owner_input(Item(repo_full_name, number, kind))
+        owner_text = owner.section()
+        brief = build_decider_brief(context, reserved_text, workdir, owner_text)
+        return no_verdict.settle(
+            Item(repo_full_name, number, kind), "decider", no_verdict.input_key(context, reserved_text, owner.inputs()),
+            lambda timeout, result: run_decider(workdir, brief, repo_full_name, timeout=timeout, result=result),
+            missing=lambda proposal: False,  # no proposal is a missing verdict only when the run names a cause
+            resume=None if kind == "pr" else no_verdict.RESUME_DECIDER, unrun=None)
     finally:
         if own_workdir is not None:
             cleanup(own_workdir)
@@ -129,10 +178,12 @@ def _propose(repo_full_name: str, number: int, context: str, reserved_text: str,
 def propose_decision(repo_full_name: str, number: int, context: str, reserved_text: str,
                      workdir: Path | None = None, default_branch: str | None = None, kind: str = "issue") -> str | None:
     """Runs the decider and returns the comment text, or None if it produced no usable
-    proposal. Posts nothing and labels nothing. Pass `workdir` (a checkout the caller
+    proposal, or the no_verdict.waited() outcome when the item now waits instead. Posts nothing and labels nothing. Pass `workdir` (a checkout the caller
     already has) or `default_branch` (checked out here, and cleaned up here)."""
-    proposal = _propose(repo_full_name, number, context, reserved_text, workdir, default_branch, kind)
-    return format_decision_comment(proposal) if proposal else None
+    settled = _propose(repo_full_name, number, context, reserved_text, workdir, default_branch, kind)
+    if settled.waiting:
+        return settled.waiting
+    return format_decision_comment(settled.value) if settled.value else None
 
 
 def _post_comment(repo_full_name: str, number: int, body: str) -> bool:
@@ -145,11 +196,14 @@ def _post_comment(repo_full_name: str, number: int, body: str) -> bool:
 
 def _newer_owner_comment(repo_full_name: str, number: int, since: str, kind: str = "issue") -> dict | None:
     """The newest owner comment on the item if it is newer than `since` (an ISO-8601 UTC
-    timestamp, as GitHub writes createdAt), else None. Never raises."""
+    timestamp, as GitHub writes createdAt), else None. Owner input that cannot be read is never "no newer comment" (the
+    proposal would be posted over an answer that may be there): the step is left for redelivery (pool.RecordUnread)."""
     try:
         comments = owner_input(Item(repo_full_name, number, kind)).comments
+    except pool.AgentDeferred:
+        raise
     except Exception:  # noqa: BLE001
-        return None
+        pool.defer(f"{repo_full_name}#{number}: the owner's input could not be read", pool.RecordUnread)
     newest = max(comments, key=lambda c: c.get("createdAt") or "", default=None)
     if newest and (newest.get("createdAt") or "") > since:
         return newest
@@ -161,7 +215,8 @@ def post_decision_proposal(repo_full_name: str, number: int, context: str, reser
                            detail: str = "", since: str | None = None) -> str | None:
     """propose + post + park at needs-human. Returns an outcome string, or None when the
     decider gave no proposal or the comment could not be posted (nothing parked; the caller
-    falls back to its existing diagnosis path).
+    falls back to its existing diagnosis path). A decider without a verdict twice leaves the item
+    `waiting` and returns that outcome (no_verdict.waited()).
 
     Immediately before posting, the owner's comments are read: if the newest is newer than
     `since` (when the outcome that called for a decision happened; default: when this call
@@ -171,11 +226,16 @@ def post_decision_proposal(repo_full_name: str, number: int, context: str, reser
     from consumer import waiting
 
     answer = waiting.unacted_answer(Item(repo_full_name, number, kind)) if kind == "issue" else None
+    if answer is COULD_NOT_READ:  # never a new proposal over an answer that may be there
+        pool.defer(f"{repo_full_name}#{number}: its owner answers could not be read", pool.RecordUnread)
     if answer is not None:
         # The owner answered and no agent but triage has run since: asking again only loops the owner.
         log(f"decision: {repo_full_name}#{number} has an owner answer from {answer['at']} not yet acted on -- no proposal posted")
         return "proposal skipped, the owner's answer is not yet acted on"
-    proposal = _propose(repo_full_name, number, context, reserved_text, workdir, default_branch, kind)
+    settled = _propose(repo_full_name, number, context, reserved_text, workdir, default_branch, kind)
+    if settled.waiting:
+        return settled.waiting
+    proposal = settled.value
     if proposal is None:
         return None
     comment = format_decision_comment(proposal)
@@ -187,7 +247,7 @@ def post_decision_proposal(repo_full_name: str, number: int, context: str, reser
         handled = owner_reply(Item(repo_full_name, number, kind), {**newer, "html_url": newer.get("url")},
                               context="owner answered before proposal")
         return f"proposal skipped, owner already answered: {handled}"
-    comment = with_detail(comment, detail)
+    comment = with_action(with_detail(comment, detail), kind)
     if not _post_comment(repo_full_name, number, comment):
         return None
     labelled = transition(Item(repo_full_name, number, kind), STATE_NEEDS_HUMAN)

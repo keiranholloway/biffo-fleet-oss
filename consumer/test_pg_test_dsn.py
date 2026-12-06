@@ -50,7 +50,8 @@ class PushSiteDsnTest(unittest.TestCase):
     def run_site(self, name):
         mod, call = self.sites()[name]
         calls = []
-        with patch(f"{mod}.env_for", return_value=dict(FAKE_ENV)), patch(f"{mod}._run", side_effect=_git_runner(calls)):
+        with patch(f"{mod}.env_for", return_value=dict(FAKE_ENV)), patch(f"{mod}._run", side_effect=_git_runner(calls)), \
+                patch("consumer.implement.collect_trailers", return_value=[]):
             if hasattr(__import__(mod, fromlist=["x"]), "agent_tmp_env"):
                 with patch(f"{mod}.agent_tmp_env", _plain_tmp_env):
                     result = call()

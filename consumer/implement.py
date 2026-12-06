@@ -18,6 +18,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from consumer import no_verdict
+from consumer import pool
+from consumer.reads import COULD_NOT_READ
 from consumer import config
 from consumer.environment_brief import with_safety_rule
 from consumer.closure import check_issue_closure
@@ -25,7 +28,7 @@ from consumer.credentials import harden_agent_env, env_for
 from consumer.tmp_hygiene import agent_tmp_env, is_npx_rename_fault, make_fleet_dir
 from consumer.out_of_scope import BLOCKED_BY_BRIEF, ELSEWHERE_BRIEF, OOS_BRIEF
 from consumer.ci_evidence import default_branch_ci_evidence
-from consumer.dispatch import untrack_dispatch_status, AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, cleanup, install_dependencies, commit_failure_detail, process_failure_detail, push_failure_detail, read_result_text, write_dispatch_status
+from consumer.dispatch import untrack_dispatch_status, AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, cleanup, install_dependencies, commit_failure_detail, process_failure_detail, push_failure_detail, read_result_text, write_dispatch_status, step_failed, GIT_STEP_FAILED, PUSH_SETUP_FAILED
 from consumer.closure_gaps import fetch_gaps_section, fetch_requeued_gaps
 from consumer import precondition, refused_work
 from consumer.routes import apply_route
@@ -93,11 +96,11 @@ def checkout_new_branch(repo_full_name: str, issue_number: int, default_branch: 
         checkout = _run(["git", "checkout", "-B", branch, f"origin/{default_branch}"], cwd=workdir, env=env)
         if checkout.returncode != 0:
             raise RuntimeError(f"checkout_new_branch: checkout of {branch} failed: {checkout.stderr}")
-        # A push the pre-push gate refused left its commits in a bundle: this attempt starts from them.
+        # A refused push, or a run without a verdict, left its work in a bundle: this attempt starts from it.
         if not resume:
             refused_work.delete(repo_full_name, issue_number)
         elif refused_work.restore(workdir, repo_full_name, issue_number, branch, env):
-            log(f"implement: {repo_full_name}#{issue_number} resumes the commits saved from a refused push")
+            log(f"implement: {repo_full_name}#{issue_number} resumes the work saved from an earlier attempt")
         return workdir, branch
     except Exception:
         cleanup(workdir)
@@ -176,11 +179,15 @@ def build_retry_brief(issue_title: str, issue_body: str, workdir: Path, failure_
     )
 
 
-def run_implement(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None, str]:
+def run_implement(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+                  result: dict | None = None) -> tuple[str | None, str]:
     """Runs consumer/runner/ (implementer) and bin/extract_verdict.py implementer from
     ORCHESTRATOR_HOME, exactly as run_fix()/run_closure_check()/run_rebase() do for their
-    own agents.
+    own agents. `timeout` overrides the repo's wall-clock cap; with no token, result["cause"] names why (one of
+    no_verdict.CAUSES, or DEFERRED for a run the poller's restart interrupted).
     """
+    result = {} if result is None else result
+    timeout = timeout or agent_timeout_for(repo_full_name)
     output_path = agent_output_path("implementer")
     try:
         try:
@@ -188,14 +195,17 @@ def run_implement(workdir: Path, brief: str, repo_full_name: str) -> tuple[str |
                 [sys.executable, "-m", "consumer.runner", "implementer", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=harden_agent_env(dict(env_for(repo_full_name)), repo_full_name),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"implement: implementer {kill_reason(e, agent_timeout_for(repo_full_name))}; not retrying")
+            log(f"implement: implementer {kill_reason(e, timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None, killed("implementer", e)
         if run.returncode < 0:
+            result["cause"] = no_verdict.DEFERRED
             return None, INTERRUPTED_AGENT
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the implementer produced no output at all)"
 
         full_text = read_result_text(output_path)
@@ -205,6 +215,7 @@ def run_implement(workdir: Path, brief: str, repo_full_name: str) -> tuple[str |
             cwd=ORCHESTRATOR_HOME,
         )
         if extract.returncode != 0:
+            result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
         return extract.stdout.strip(), full_text
     finally:
@@ -236,6 +247,24 @@ def extract_post_merge_items(full_text: str) -> str:
     return "\n".join(kept).strip() or "(the implementer did not itemise the remaining post-merge work)"
 
 
+INSTANCES_HEADING = "### Instances of this cause"
+
+
+def extract_instances(full_text: str) -> str:
+    """The implementer's list of every instance of the issue's cause it found, under a `### Instances of this
+    cause` heading in its final message, or "" if absent. It goes into the PR body (biffo-fleet#1144)."""
+    lines = full_text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().lower() == INSTANCES_HEADING.lower():
+            section = []
+            for nxt in lines[i + 1:]:
+                if re.match(r"#{1,6}\s", nxt) or nxt.strip().startswith("VERDICT:"):
+                    break
+                section.append(nxt)
+            return "\n".join(section).strip()
+    return ""
+
+
 PR_TITLE_HEADING = "### PR title"
 
 
@@ -256,7 +285,7 @@ def extract_decided_title(full_text: str) -> str:
 
 def build_pr_title_and_body(
     issue_number: int, issue_title: str, issue_body: str, post_merge_items: str = "",
-    owner_comments: list[dict] | None = None, decided_title: str = "", lead: str = "",
+    owner_comments: list[dict] | None = None, decided_title: str = "", lead: str = "", instances: str = "",
 ) -> tuple[str, str]:
     """PR title and body. The PR text is the prosecutor's claim, so when owner comments exist
     the body leads with a "Decided scope (from owner comment <link>)" section quoting the
@@ -284,6 +313,8 @@ def build_pr_title_and_body(
         title = issue_title
         if issue_body and issue_body.strip():
             body += f"{issue_body.strip()}\n\n"
+    if instances.strip():
+        body += f"{INSTANCES_HEADING}\n\n{instances.strip()}\n\n"
     if post_merge_items.strip():
         body += f"{POST_MERGE_HEADING}\n\n{post_merge_items.strip()}\n\n"
     body += f"Implemented by {PRODUCT_NAME}'s implementer agent."
@@ -317,7 +348,10 @@ def abandoned_branch_lease(workdir: Path, branch: str, repo_full_name: str, env:
     sha, so a branch that moved since the clone is never overwritten."""
     seen = _run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}"], cwd=workdir, env=env)
     sha = (seen.stdout or "").strip() if seen.returncode == 0 else ""
-    if not sha or _run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=workdir, env=env).returncode == 0:
+    if not sha:
+        return []
+    ancestor = _run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=workdir, env=env).returncode
+    if ancestor != 1:  # 0: built on it; above 1 (or a signal): an error, which is not "not an ancestor": a plain push
         return []
     prs = _run(["gh", "pr", "list", "--repo", repo_full_name, "--head", branch, "--state", "open", "--json", "number"], env=env)
     try:
@@ -332,18 +366,18 @@ def abandoned_branch_lease(workdir: Path, branch: str, repo_full_name: str, env:
 
 def commit_push_and_open_pr(
     workdir: Path, branch: str, repo_full_name: str, issue_number: int, issue_title: str, default_branch: str, issue_body: str = "", post_merge_items: str = "",
-    owner_comments: list[dict] | None = None, decided_title: str = "", lead: str = "",
+    owner_comments: list[dict] | None = None, decided_title: str = "", lead: str = "", instances: str = "",
 ) -> tuple[str | None, str]:
     """Runs _commit_push_and_open_pr with its own npm cache directory, so a commit hook's `npx` never installs into
     the directory another run is using (the download cache stays shared)."""
     with agent_tmp_env(env_for(repo_full_name)) as env:
         return _commit_push_and_open_pr(workdir, branch, repo_full_name, issue_number, issue_title, default_branch, issue_body,
-                                        post_merge_items, owner_comments, decided_title, lead, env)
+                                        post_merge_items, owner_comments, decided_title, lead, env, instances)
 
 
 def _commit_push_and_open_pr(
     workdir: Path, branch: str, repo_full_name: str, issue_number: int, issue_title: str, default_branch: str, issue_body: str,
-    post_merge_items: str, owner_comments: list[dict] | None, decided_title: str, lead: str, env: dict,
+    post_merge_items: str, owner_comments: list[dict] | None, decided_title: str, lead: str, env: dict, instances: str = "",
 ) -> tuple[str | None, str]:
     """The deterministic act the implementer itself never performs. Refuses to commit an
     empty diff -- a DONE verdict with nothing actually changed on disk is not a real
@@ -357,28 +391,38 @@ def _commit_push_and_open_pr(
     if add.returncode != 0:
         return None, f"git add failed: {process_failure_detail(add)}"
     status = _run(["git", "status", "--porcelain", "--", ".", ":(exclude,glob)**/.fleet-dispatch.json"], cwd=workdir, env=env)
+    if status.returncode != 0:  # a failed read is not "nothing changed"
+        return None, f"git status failed: {process_failure_detail(status)}"
     if not status.stdout.strip():
         # A retry after a failed push may change nothing (the hook failure was transient, or
         # already fixed by the earlier commit). The earlier local commit is still real work:
         # push it rather than discard it. Only a branch with nothing ahead of the default
         # branch is a genuinely empty diff.
         ahead = _run(["git", "rev-list", "--count", f"origin/{default_branch}..HEAD"], cwd=workdir, env=env)
-        if ahead.returncode != 0 or not ahead.stdout.strip().isdigit() or int(ahead.stdout.strip()) == 0:
+        if ahead.returncode != 0 or not ahead.stdout.strip().isdigit():  # not "nothing ahead"
+            return None, f"git rev-list failed: {process_failure_detail(ahead)}"
+        if int(ahead.stdout.strip()) == 0:
             return None, NO_DIFF_REASON
     else:
         untrack_dispatch_status(_run, workdir, env)
-        trailer_block = format_trailers(collect_trailers(repo_full_name, [issue_number]))
+        trailers = collect_trailers(repo_full_name, [issue_number])
+        if trailers is COULD_NOT_READ:  # not "no trailers": the commit would drop the approval the owner gave
+            pool.defer(f"{repo_full_name}#{issue_number}: the owner's approval comments could not be read",
+                       pool.RecordUnread)
+        trailer_block = format_trailers(trailers)
         trailer_part = f"{trailer_block}\n\n" if trailer_block else ""
         commit_args = ["git", "commit", "-m", f"feat: implement #{issue_number}\n\nRefs #{issue_number}\n\n{trailer_part}Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>"]
         commit = _run(commit_args, cwd=workdir, env=env)
         if commit.returncode != 0 and is_npx_rename_fault(commit_failure_detail(commit)):
             commit = _run(commit_args, cwd=workdir, env=env)  # an npx rename race in the hook: once more, never a decision
+        if commit.returncode < 0:
+            return None, f"git commit {INTERRUPTED_PREFIX} (signal {-commit.returncode}); the fleet was restarting"
         if commit.returncode != 0:
             return None, f"git commit failed: {commit_failure_detail(commit)}"
     push_timeout = push_timeout_for(repo_full_name)
     push_environment, pg_failure = push_env(workdir, env)
     if pg_failure:
-        return None, f"{PUSH_FAILED_PREFIX} {pg_failure}"
+        return None, f"{PUSH_SETUP_FAILED} {pg_failure}"
     lease = abandoned_branch_lease(workdir, branch, repo_full_name, env)
     try:
         push = _run(["git", "push", *lease, "origin", f"HEAD:{branch}"], cwd=workdir, env=push_environment, timeout=push_timeout)
@@ -390,7 +434,7 @@ def _commit_push_and_open_pr(
         return None, f"{PUSH_FAILED_PREFIX} {push_failure_detail(push)}"
 
     pr_title, pr_body = build_pr_title_and_body(
-        issue_number, issue_title, issue_body, post_merge_items, owner_comments, decided_title, lead
+        issue_number, issue_title, issue_body, post_merge_items, owner_comments, decided_title, lead, instances
     )
     pr = _run(
         [
@@ -410,26 +454,60 @@ def _commit_push_and_open_pr(
 
 def _release_claim(outcome: str, repo_full_name: str, issue_number: int) -> None:
     """Routes the outcome (releasing the claim to ready) unless wait_on() already moved the issue
-    out of fleet-in-progress (to waiting, or needs-human for an invalid wait)."""
-    from consumer.issue_state import current_issue_labels, is_in_progress
+    out of fleet-in-progress (to waiting, or needs-human for an invalid wait). A claim whose wait is still to be
+    written (retry.holds_wait()) stays held: released to `ready`, the issue would only be claimed again."""
+    from consumer import retry
+    from consumer.issue_state import current_issue_labels
 
-    labels = current_issue_labels(repo_full_name, issue_number)
-    if labels is None or is_in_progress(labels):
+    if retry.holds_wait(Item(repo_full_name, issue_number)):
+        return
+
+    if _claim_held(repo_full_name, issue_number, current_issue_labels(repo_full_name, issue_number)):
         apply_route("implementer", outcome, repo_full_name, issue_number)
+
+
+def _claim_held(repo_full_name: str, issue_number: int, labels, release: str = "released") -> bool:
+    """True only when the labels were read and carry in-progress (poll._holds_claim()'s rule). Labels that could not
+    be read (None) do not release the claim: nothing is written (logged), and recover_leaked_claims frees it. Never
+    "not in progress", and never routed blind."""
+    from consumer.issue_state import is_in_progress
+
+    if labels is None:
+        log(f"implement: claim on {repo_full_name}#{issue_number} could not be {release}: labels unreadable; "
+            "recover_leaked_claims frees it")
+        return False
+    return is_in_progress(labels)
+
+
+def _open_pr_wait_failed(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str,
+                         targets: list[str], ok: list[bool]) -> str:
+    """The wait on the open PR(s) could not be recorded: releasing the claim to `ready` would only claim the
+    issue again, so it is routed as triage routes it (triage._blocked_outcome()). A deferred decider puts the
+    claim back to `ready` for the redelivery, with no hand-off."""
+    from consumer.issue_state import STATE_READY, current_issue_labels
+    from consumer.transition import transition
+    from consumer.triage import _blocked_outcome
+
+    try:
+        return _blocked_outcome(repo_full_name, issue_number, issue_title, issue_body, targets, ok, "", None,
+                                claimed=True)
+    except pool.AgentDeferred:
+        if _claim_held(repo_full_name, issue_number, current_issue_labels(repo_full_name, issue_number), "put back"):
+            transition(Item(repo_full_name, issue_number), STATE_READY, handoff=False)
+        raise
 
 
 def requeue_interrupted(repo_full_name: str, issue_number: int, where: str) -> str:
     """The implementer (or its push) was killed mid-run: put the issue back to ready with a comment
     naming the interruption. Never needs-human, never silent."""
-    from consumer.issue_state import STATE_READY, current_issue_labels, is_in_progress
+    from consumer.issue_state import STATE_READY, current_issue_labels
     from consumer.transition import transition
 
     from consumer import budget
 
     # Charged: a child killed by a signal may be the OOM killer, every run (a loop only the budget stops).
     budget.record_outcome(repo_full_name, issue_number, "implementer", f"interrupted by a signal ({where})")
-    labels = current_issue_labels(repo_full_name, issue_number)
-    if labels is None or is_in_progress(labels):
+    if _claim_held(repo_full_name, issue_number, current_issue_labels(repo_full_name, issue_number), "re-queued"):
         post_comment_on_issue(
             repo_full_name, issue_number,
             f"The implementer was interrupted ({where}) by a signal, most likely a poller restart or "
@@ -453,13 +531,24 @@ def _saved_work_section(workdir: Path, default_branch: str, env: dict | None) ->
     return ""
 
 
+def _run_keeping_work(workdir: Path, brief: str, repo_full_name: str, issue_number: int, default_branch: str,
+                      timeout: int, result: dict) -> tuple[str | None, str]:
+    """run_implement(), told of any unfinished work in the checkout, and keeping its own when it reaches no verdict."""
+    value = run_implement(workdir, brief + refused_work.unfinished_note(workdir, timeout), repo_full_name,
+                          timeout=timeout, result=result)
+    refused_work.after_run(workdir, repo_full_name, issue_number, default_branch, env_for(repo_full_name),
+                           result.get("cause"))
+    return value
+
+
 def _prior_failure_section(repo_full_name: str, issue_number: int) -> str:
     """The item's recorded implementer failure when it names failing tests: new evidence for this attempt
     (ADR-0020 Amendment 1 A5). Empty otherwise. Never raises."""
     try:
         from consumer import waiting
 
-        failure = (waiting.find_record(Item(repo_full_name, issue_number))[1] or {}).get("failure") or {}
+        record = waiting.as_unknown(waiting.find_record(Item(repo_full_name, issue_number))[1])
+        failure = (record or {}).get("failure") or {}
         ids = precondition.failing_identifiers(failure.get("detail"))
         if failure.get("agent") != "implementer" or not ids:
             return ""
@@ -499,6 +588,17 @@ def _escalate_exhausted(repo_full_name: str, issue_number: int, workdir: Path, f
                 detail=f"{transcripts}{failure_detail}", repeated=repeated)
 
 
+def _escalate_step_failure(repo_full_name: str, issue_number: int, reason: str, preserved: list) -> None:
+    """RETRIES_EXHAUSTED on the fleet's own git or filing step (dispatch.step_failed()): not the issue's scope or
+    approach, so `needs-human` with no options and no decider (escalate.step_fault())."""
+    from consumer.escalate import step_fault
+
+    what = "The implementer's work could not be delivered by the fleet's own step"
+    transcripts = "".join(f"\n\nImplementer transcript preserved at `{p}`" for p in preserved)
+    apply_route("implementer", "RETRIES_EXHAUSTED", repo_full_name, issue_number,
+                fault=step_fault(what, f"{what}: {reason}{transcripts}"))
+
+
 def _route_gaps_elsewhere(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str,
                           default_branch: str, full_text: str) -> str | None:
     """The implementer, on gaps the closer re-queued, named where the work goes (`### Out-of-scope blocker` blocks with
@@ -507,7 +607,7 @@ def _route_gaps_elsewhere(repo_full_name: str, issue_number: int, issue_title: s
     follow-up issue filed here (cross_repo.file_followups). The issue waits on all of them with the closer as its next
     step. None when there is no block, so the verdict routes as before."""
     from consumer import waiting  # lazy: waiting reaches poll, which imports this module
-    from consumer.closure import _not_close, _route_elsewhere
+    from consumer.closure import _fleet_step_failed, _route_elsewhere
     from consumer.cross_repo import file_followups, parse_elsewhere_blocks
 
     blocks = parse_elsewhere_blocks(full_text)
@@ -520,17 +620,15 @@ def _route_gaps_elsewhere(repo_full_name: str, issue_number: int, issue_title: s
         refs, failed = file_followups(repo_full_name, issue_number, own)
         refusals: list[str] = []
         if failed or not refs:
-            return "COULD_NOT_COMPLETE: " + _not_close(
-                repo_full_name, issue_number, issue_title, issue_body, default_branch,
-                f"Filing follow-up issues in this repo failed ({', '.join(failed)}).\n\n{full_text}", "",
-                "filing follow-up issues in this repo failed")
-        if not waiting.wait_on(Item(repo_full_name, issue_number), refs, waiting.CLOSER_PENDING_REASON,
-                               on_refusal=refusals.append, until_closed=True):
-            return "COULD_NOT_COMPLETE: " + _not_close(
-                repo_full_name, issue_number, issue_title, issue_body, default_branch,
+            return "COULD_NOT_COMPLETE: " + _fleet_step_failed(
+                repo_full_name, issue_number, "NOT_CLOSE", "filing follow-up issues in this repo failed",
+                f"Filing follow-up issues in this repo failed ({', '.join(failed)}).\n\n{full_text}")
+        if not waiting.wait_or_keep(Item(repo_full_name, issue_number), refs, waiting.CLOSER_PENDING_REASON,
+                                    on_refusal=refusals.append, until_closed=True):
+            return "COULD_NOT_COMPLETE: " + _fleet_step_failed(
+                repo_full_name, issue_number, "NOT_CLOSE", "the wait on follow-up issues cannot be recorded",
                 f"Filed {', '.join(refs)}, but the wait on it cannot be recorded: "
-                f"{refusals[0] if refusals else 'unknown'}.\n\n{full_text}", "",
-                "the wait on follow-up issues cannot be recorded")
+                f"{refusals[0] if refusals else 'unknown'}.\n\n{full_text}")
         notes.append(f"follow-up issue(s) filed in this repo ({', '.join(refs)}), waiting on them")
     if other:
         notes.append(_route_elsewhere(repo_full_name, issue_number, issue_title, issue_body, default_branch, full_text,
@@ -544,9 +642,12 @@ _BLOCKED_BY = re.compile(
 
 def _route_blocked_by(repo_full_name: str, issue_number: int, full_text: str) -> str | None:
     """A `### Blocked by` block naming an open item, or a closed fleet one whose change is not running yet: record a
-    wait on it (no retry, no park). None when there is no block, the target is otherwise closed or unreadable, or the
-    wait cannot be recorded: the COULD_NOT_COMPLETE handling runs."""
-    from consumer import waiting  # lazy: waiting reaches poll, which imports this module
+    wait on it (no retry, no park). None when there is no block, the target is otherwise closed, or the wait is
+    refused: the COULD_NOT_COMPLETE handling runs. A target that could not be read is not the implementer's
+    failure: the work defers (pool.RecordUnread puts the claim back for the redelivery), charging no attempt. Nor
+    is a wait that could not be written: it is kept for the retry path, the claim stays held until it is written,
+    and the attempt is a fleet fault."""
+    from consumer import budget, retry, waiting  # lazy: waiting reaches poll, which imports this module
 
     m = _BLOCKED_BY.search(full_text or "")
     if not m:
@@ -555,11 +656,25 @@ def _route_blocked_by(repo_full_name: str, issue_number: int, full_text: str) ->
     if target == (repo_full_name, issue_number):
         return None
     state = waiting.read_target(target)
-    if not isinstance(state, dict) or (state.get("state") != "open" and not waiting.fleet_fix_pending(target)):
+    if state is waiting.COULD_NOT_READ:
+        pool.defer(f"{repo_full_name}#{issue_number} is blocked by {target[0]}#{target[1]}, which could not be read",
+                   pool.RecordUnread)
+    if not isinstance(state, dict):
         return None
+    if state.get("state") != "open":
+        pending = waiting.fleet_fix_pending(target)
+        if pending is COULD_NOT_READ:  # not "no fix pending": the work is not told it is unblocked
+            pool.defer(f"{repo_full_name}#{issue_number} is blocked by {target[0]}#{target[1]}, whose fix could not be "
+                       "read", pool.RecordUnread)
+        if not pending:
+            return None
     ref = f"{target[0]}#{target[1]}"
-    if not waiting.wait_on(Item(repo_full_name, issue_number), [target], f"blocked by open {ref}", until_closed=True):
+    item = Item(repo_full_name, issue_number)
+    if not waiting.wait_or_keep(item, [target], f"blocked by open {ref}", until_closed=True):
         return None
+    if retry.holds_wait(item):
+        budget.record_outcome(repo_full_name, issue_number, "implementer", "BLOCKED", fault=True)
+        return f"COULD_NOT_COMPLETE: blocked by open {ref}, the wait could not be written: retried by the check pass"
     _release_claim("BLOCKED", repo_full_name, issue_number)
     return f"COULD_NOT_COMPLETE: blocked by open {ref}, waiting on it"
 
@@ -572,9 +687,18 @@ def _file_followups_alongside(repo_full_name: str, issue_number: int, full_text:
     own = [b for b in parse_elsewhere_blocks(full_text) if b[0].lower() == repo_full_name.lower()]
     if not own:
         return ""
-    refs, failed = file_followups(repo_full_name, issue_number, own)
+    # Past the PR and its wait: a follow-up whose existence check cannot be read is not filed, and is reported failed.
+    refs, failed = file_followups(repo_full_name, issue_number, own, defer_unread=False)
     return (f"; follow-up issue(s) filed: {', '.join(refs)}" if refs else "") + (
         f"; follow-up filing FAILED: {', '.join(failed)}" if failed else "")
+
+
+def _first_of(classified, implementer) -> tuple:
+    """(token, full_text, the classified run's (token, full_text, branch) or None): the classified run when there
+    is one, else `implementer()`."""
+    if classified:
+        return classified[0], classified[1], classified
+    return (*implementer(), None)
 
 
 def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str, default_branch: str) -> str:
@@ -591,7 +715,9 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
     """
     kind = extensions.classify_issue(repo_full_name, issue_title, issue_body)
     blocked = extensions.wait_before_implement(kind, repo_full_name, issue_number) or route_to_open_pr(
-        repo_full_name, issue_number, issue_title, issue_body)
+        repo_full_name, issue_number, issue_title, issue_body,
+        on_failed=lambda targets, ok: _open_pr_wait_failed(
+            repo_full_name, issue_number, issue_title, issue_body, targets, ok))
     if blocked:
         # The wait moved the issue out of in-progress; release the claim only if it did not.
         _release_claim("BLOCKED", repo_full_name, issue_number)
@@ -606,26 +732,42 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
         owner_comments = owner.comments
         owner_comments_text = owner.section()
         owner_comments_text += fetch_referenced_specs_section(repo_full_name, issue_number, issue_body)
-        owner_comments_text += fetch_gaps_section(repo_full_name, issue_number)
+        gaps_section = fetch_gaps_section(repo_full_name, issue_number)
+        if gaps_section is COULD_NOT_READ:  # not "no gaps": the implementer would build without them
+            pool.defer(f"{repo_full_name}#{issue_number}: its closure gaps could not be read", pool.RecordUnread)
+        owner_comments_text += gaps_section
         owner_comments_text += _prior_failure_section(repo_full_name, issue_number)
         owner_comments_text += _saved_work_section(workdir, default_branch, env_for(repo_full_name))
         # Gaps the closer re-queued are product work the verified Done-when asks for: one that belongs in another repo
         # is filed there (out_of_scope.ELSEWHERE_BRIEF).
-        gap_routing = ELSEWHERE_BRIEF if fetch_requeued_gaps(repo_full_name, issue_number) else ""
+        requeued = fetch_requeued_gaps(repo_full_name, issue_number)
+        if requeued is COULD_NOT_READ:
+            pool.defer(f"{repo_full_name}#{issue_number}: its closer verdict could not be read", pool.RecordUnread)
+        gap_routing = ELSEWHERE_BRIEF if requeued else ""
         ci = default_branch_ci_evidence(repo_full_name, default_branch, f"{issue_title}\n{issue_body}\n{owner_comments_text}")
         brief = build_implement_brief(issue_title, issue_body, workdir, install_status, owner_comments_text, ci, gap_routing)
         preserved: list[Path] = []
         lead = ""
         attempt_evidence: list[str] = []  # precondition.fingerprint() of each failed attempt's evidence
 
+        key = no_verdict.input_key(issue_title, issue_body, owner.inputs())
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            classified = kind and attempt == 1 and extensions.run_classified(
-                kind, workdir, repo_full_name, default_branch, owner_comments_text)
+            # A classified run that failed with output is a real failure: only a cause it names is a missing verdict.
+            settled = no_verdict.settle(
+                Item(repo_full_name, issue_number), "implementer", key,
+                lambda timeout, result: _first_of(
+                    kind and attempt == 1 and extensions.run_classified(
+                        kind, workdir, repo_full_name, default_branch, owner_comments_text, result=result,
+                        timeout=timeout),
+                    lambda: _run_keeping_work(workdir, brief, repo_full_name, issue_number, default_branch,
+                                              timeout, result)),
+                missing=lambda v: v[0] is None and not v[2], unrun=(None, "", None))
+            token, full_text, classified = settled.value
+            if settled.waiting:
+                return settled.waiting
             if classified:
-                token, full_text, branch = classified
+                branch = classified[2]
                 lead = full_text
-            else:
-                token, full_text = run_implement(workdir, brief, repo_full_name)
             if token is None and full_text == INTERRUPTED_AGENT:
                 return requeue_interrupted(repo_full_name, issue_number, "the agent run")
 
@@ -651,10 +793,9 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
             if token == "ALREADY_DONE":
                 # A closure question, not a human one: hand straight to the closer.
                 outcome = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, default_branch, extra_evidence=full_text)
-                from consumer.issue_state import is_in_progress
                 from consumer.transition import _labels_of
                 labels = None if outcome.startswith("CLOSE: closed") else _labels_of(Item(repo_full_name, issue_number))
-                if not outcome.startswith("CLOSE: closed") and (labels is None or is_in_progress(labels)):
+                if not outcome.startswith("CLOSE: closed") and _claim_held(repo_full_name, issue_number, labels):
                     # The full closer routes its own outcome (waiting, verifier, gaps re-queued); one that left
                     # the issue claimed releases it, so fleet-in-progress doesn't block the whole repo.
                     apply_route("implementer", "ALREADY_DONE", repo_full_name, issue_number)
@@ -671,16 +812,21 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                     if attempt < MAX_ATTEMPTS and not repeat:
                         brief = build_retry_brief(issue_title, issue_body, workdir, failure_detail, install_status, owner_comments_text, ci, gap_routing)
                         continue
-                    _escalate_exhausted(repo_full_name, issue_number, workdir, failure_detail, [], False, False, attempt,
-                                        repeated=repeat)
+                    if routing.step_failed:
+                        _escalate_step_failure(repo_full_name, issue_number, failure_detail, [])
+                    else:
+                        _escalate_exhausted(repo_full_name, issue_number, workdir, failure_detail, [], False, False,
+                                            attempt, repeated=repeat)
                     return f"{failure_detail}: needs-human decision after {attempt} attempts, no PR opened"
                 if routing.routed and not routing.user_paths:
                     _release_claim("TEMPLATE_ROUTED", repo_full_name, issue_number)
                     return f"{token}: only template-owned changes; routed to {routing.target_repo}#{routing.template_issue}, no PR opened"
+                instances = "" if lead else extract_instances(full_text)  # a lead is the whole message already
                 pr_url, reason = commit_push_and_open_pr(
                     workdir, branch, repo_full_name, issue_number, issue_title, default_branch, issue_body, **({"lead": lead} if lead else {}),
                     **({"owner_comments": owner_comments, "decided_title": extract_decided_title(full_text)} if owner_comments else {}),
                     **({"post_merge_items": extract_post_merge_items(full_text)} if pending else {}),
+                    **({"instances": instances} if instances else {}),
                 )
                 if pr_url:
                     from consumer import waiting  # lazy: waiting reaches poll, which imports this module
@@ -693,7 +839,7 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                     if gap_routing:
                         suffix += _file_followups_alongside(repo_full_name, issue_number, full_text)
                     return f"{token}: opened {pr_url}{suffix}"
-                if reason.startswith(f"git push {INTERRUPTED_PREFIX}"):
+                if reason.startswith((f"git push {INTERRUPTED_PREFIX}", f"git commit {INTERRUPTED_PREFIX}")):
                     return requeue_interrupted(repo_full_name, issue_number, "the push")
                 # npm ETARGET/notarget for @biffo/cli@X in a commit hook or push: a wait on the publish, not a failure.
                 if waited := extensions.wait_if_unpublished(repo_full_name, issue_number, reason):
@@ -727,6 +873,8 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                     # The refused work outlives this dispatch: the next attempt starts from it.
                     refused_work.save(workdir, repo_full_name, issue_number, default_branch, env_for(repo_full_name))
                 push_timed_out = reason.startswith(PUSH_TIMEOUT_PREFIX)
+                # A push failure is retried, then waits on a fleet gap (below): never a decision.
+                fleet_step = reason if step_failed(reason) and not reason.startswith(PUSH_FAILED_PREFIX) else ""
             else:
                 failure_detail = (
                     f"implementer verdict: {token if token is not None else 'NONE'}\n\n{full_text}"
@@ -734,6 +882,8 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
 
             if token not in ("DONE", "DONE_PENDING_POST_MERGE"):
                 push_timed_out = False
+                # A classified run (extensions.run_classified()) names a git step of its own that failed.
+                fleet_step = full_text if classified and token is None and full_text.startswith(GIT_STEP_FAILED) else ""
             # A retry is allowed only with evidence the failed attempt lacked: the same evidence again is not dispatched.
             repeat = _is_repeat(failure_detail, attempt_evidence)
             # A hung push is not something a code change fixes: don't spend the retry on it.
@@ -741,6 +891,9 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                 brief = build_retry_brief(issue_title, issue_body, workdir, failure_detail, install_status, owner_comments_text, ci, gap_routing)
                 continue
 
+            if fleet_step:
+                _escalate_step_failure(repo_full_name, issue_number, fleet_step, preserved)
+                return f"{failure_detail.splitlines()[0]}: needs-human after {attempt} attempts, no PR opened"
             is_push_rejection = token in ("DONE", "DONE_PENDING_POST_MERGE") and PUSH_FAILED_PREFIX in failure_detail
             # A push refusal is never a decision: the owner has nothing to choose, so exhausting the retries waits on a
             # fleet gap (precondition.resolve with repeated=True) instead of parking at needs-human.

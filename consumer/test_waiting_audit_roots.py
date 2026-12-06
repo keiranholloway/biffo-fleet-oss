@@ -210,6 +210,7 @@ class OwnPrPostMergeTest(unittest.TestCase):
              patch("consumer.waiting.find_record", return_value=(1, rec)), \
              patch("consumer.waiting.is_met", return_value=True), \
              patch("consumer.waiting._gh_json", return_value=pr), \
+             patch("consumer.waiting._read", return_value=pr), \
              patch("consumer.waiting._post_merge", return_value="post-merge step") as post, \
              patch("consumer.waiting.transition") as transition:
             out = waiting.recheck(Item("o/r", 1551))
@@ -224,6 +225,7 @@ class OwnPrPostMergeTest(unittest.TestCase):
              patch("consumer.waiting.find_record", return_value=(1, rec)), \
              patch("consumer.waiting.is_met", return_value=True), \
              patch("consumer.waiting._gh_json", return_value=pr), \
+             patch("consumer.waiting._read", return_value=pr), \
              patch("consumer.waiting._post_merge") as post, \
              patch("consumer.waiting._clear"), \
              patch("consumer.waiting.transition", return_value=True) as transition:

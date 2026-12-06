@@ -3,6 +3,7 @@ closer that reports the issue's own work undone re-queues it."""
 import unittest
 from unittest.mock import patch
 
+from consumer._testing import no_decider
 from consumer import fail_predates_deploy, waiting
 from consumer.test_closer_waits_on_what_changes import WaitsTest
 from consumer.test_needs_human import R
@@ -18,6 +19,7 @@ T_UNDONE = ("Step 1 is done. Step 2, the actual fix, has not been made: the work
           "VERDICT: UNVERIFIED")
 
 
+@no_decider
 class UnobservableWaitsTest(WaitsTest):
     def assert_timed_wait(self, out):
         (targets, reason, extras), = self.waiting_writes
@@ -74,7 +76,8 @@ class UnobservableWaitsTest(WaitsTest):
 
         record = f"{RECORD_MARKER}\n- [unverifiable] launches\n"
         text = "Not applied." + missing("infra-apply: the launch template after apply") + "VERDICT: UNVERIFIED"
-        self.close(text, evidence=record)
+        with patch("consumer.closure._covering_item", return_value=None):  # no open item covers the input
+            self.close(text, evidence=record)
         self.assertEqual(self.gap.call_args.args[3].key, "infra-apply")
         self.assertEqual(self.waiting_writes, [])
 

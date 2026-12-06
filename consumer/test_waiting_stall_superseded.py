@@ -9,7 +9,8 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from consumer import closure, escalate, lease, pool, stall, waiting
+from consumer._testing import no_decider
+from consumer import closure, epic, escalate, lease, no_verdict, pool, stall, waiting
 from consumer.transition import Item, transition
 
 ITEM = Item("o/r", 5)
@@ -114,6 +115,7 @@ class Case(unittest.TestCase):
         self.assertEqual(self.dispatched, [])
 
 
+@no_decider
 class LaterDecisionTest(Case):
     def reserved_choice(self):
         with patch("consumer.decision.post_decision_proposal", lambda *a, **k: None):
@@ -150,8 +152,15 @@ class LaterDecisionTest(Case):
         self.assertTrue(stall.escalated(self.issue.record()))  # the record still carried the old marker
 
 
+@no_decider
 class LaterDecisionOnEpicTest(LaterDecisionTest):
     labels = ("waiting", "epic")
+
+    def setUp(self):
+        super().setUp()
+        inputs = patch("consumer.epic.closer_inputs", return_value="inputs")
+        inputs.start()
+        self.addCleanup(inputs.stop)
 
     def test_true_stall_escalation_is_released(self):
         self.escalate_stall()
@@ -166,6 +175,14 @@ class LaterDecisionOnEpicTest(LaterDecisionTest):
 
 class EpicCloserNotRunTest(Case):
     labels = ("waiting", "epic")
+
+    def setUp(self):
+        super().setUp()
+        no_verdict.reset()  # runs counted in memory by one test would count against the next one's
+        self.addCleanup(no_verdict.reset)
+        inputs = patch("consumer.epic.closer_inputs", return_value="inputs")
+        inputs.start()
+        self.addCleanup(inputs.stop)
 
     def assert_retried(self, first):
         self.assertFalse(first.startswith("released"), first)
@@ -201,6 +218,64 @@ class EpicCloserNotRunTest(Case):
         with patch("consumer.closure.recheck_closure", side_effect=RuntimeError("clone failed")):
             first = self.release()
         self.assert_retried(first)
+
+    def test_closer_ended_without_a_verdict(self):
+        self.escalate_stall()
+        with patch("consumer.closure.recheck_closure", return_value="NONE: left open"):
+            first = self.release()
+        self.assert_retried(first)
+
+    def closer_runs(self, *outcomes):
+        """recheck_closure() answering each run in turn; an outcome starting `NONE:` is a run with no verdict line."""
+        left = list(outcomes)
+
+        def run(repo, number):
+            out = left.pop(0)
+            closure._WATCHED.get().cause = no_verdict.NO_VERDICT_LINE if out.startswith("NONE:") else None
+            return out
+
+        return patch("consumer.closure.recheck_closure", side_effect=run)
+
+    def test_first_run_without_a_verdict_and_a_retry_that_judged(self):
+        for retry in ("NOT_CLOSE: 1 gap(s), re-queued as ready, left open", "CLOSE: closed"):
+            with self.subTest(retry=retry):
+                self.setUp()
+                self.escalate_stall()
+                with self.closer_runs("NONE: left open", retry) as closer:
+                    first = self.release()
+                    self.assertEqual(closer.call_count, 2, first)
+                    self.assertTrue(first.startswith("released to the epic closer"), first)
+                    self.assertFalse(stall.escalated(self.issue.record()))
+                    self.assertEqual(self.release(), "not waiting")  # the next check pass: no third closer run
+                    self.assertEqual(closer.call_count, 2)
+
+    def test_both_runs_without_a_verdict_wait_on_the_gap_and_judge(self):
+        self.escalate_stall()
+        with self.closer_runs("NONE: left open", "NONE: left open") as closer, \
+                patch("consumer.no_verdict._wait_on_gap", return_value="o/r#9"):
+            first = self.release()
+        self.assertEqual(closer.call_count, 2, first)
+        self.assertIn("waiting on fleet gap", first)
+        self.assertTrue(first.startswith("released to the epic closer"), first)
+
+    def test_closer_judged(self):
+        gap = "NONE: left open; waiting on fleet gap o/r#9"
+        retried = f"NONE: left open; {no_verdict.RETRIED}, "
+        for outcome, judged in [
+            ("CLOSE: closed", True),
+            ("NOT_CLOSE: 1 gap(s), re-queued as ready, left open", True),
+            ("NONE: left open", False),
+            ("UNVERIFIED: no cause; needs-human, left open", True),
+            ("the closer ended without a verdict on these inputs: not run again until one changes", False),
+            (gap, True),
+            (retried + "CLOSE: closed", True),
+            (retried + "NOT_CLOSE: 1 gap(s), re-queued as ready, left open", True),
+            (retried + gap, True),
+            (retried + "NONE: left open", False),  # the retry never ended in a verdict or a wait
+            (epic.CLOSURE_UNRECORDED, False),
+        ]:
+            with self.subTest(outcome=outcome):
+                self.assertIs(epic.closer_judged(outcome), judged)
 
     def test_unreadable_labels_never_release_to_ready(self):
         self.escalate_stall()

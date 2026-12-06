@@ -148,6 +148,16 @@ data "aws_iam_policy_document" "consumer" {
     actions   = ["logs:DescribeLogGroups"]
     resources = ["*"]
   }
+
+  dynamic "statement" {
+    for_each = var.dashboard_bucket == "" ? [] : [var.dashboard_bucket]
+
+    content {
+      sid       = "PublishStatus"
+      actions   = ["s3:PutObject"]
+      resources = ["arn:aws:s3:::${statement.value}/fleet-status.json"]
+    }
+  }
 }
 
 resource "aws_iam_policy" "consumer" {

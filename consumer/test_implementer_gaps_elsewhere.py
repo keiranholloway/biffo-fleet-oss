@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from consumer import cross_repo, implement, waiting
+from consumer import cross_repo, implement, pool, waiting
 from consumer.owner_comments import OwnerInput
 from consumer.transition import Item
 
@@ -45,6 +45,7 @@ class ImplementerGapsElsewhereTest(unittest.TestCase):
             p("consumer.implement.install_dependencies", return_value="ok")
             p("consumer.implement.env_for", return_value={})
             p("consumer.implement.owner_input", return_value=OwnerInput([], ""))
+            p("consumer.epic_state.current_issue_labels", return_value=set())  # not an epic; unreadable labels defer
             p("consumer.implement.fetch_referenced_specs_section", return_value="")
             p("consumer.implement.fetch_gaps_section", return_value="")
             p("consumer.implement.fetch_requeued_gaps", return_value=requeued)
@@ -164,8 +165,13 @@ class ImplementerBlockedByTest(ImplementerGapsElsewhereTest):
         m["wait"].assert_not_called()
         self.assertEqual(m["fail"].call_args.args[1:3], ("implementer", "RETRIES_EXHAUSTED"))
 
-    def test_blocked_by_an_unreadable_issue_takes_the_could_not_complete_path(self):
-        _, m, _ = self._blocked(None)
+    def test_blocked_by_an_unreadable_issue_defers_and_is_not_the_implementers_failure(self):
+        with self.assertRaises(pool.RecordUnread):
+            self._blocked(waiting.COULD_NOT_READ)
+        pool.clear_deferred()
+
+    def test_blocked_by_a_missing_issue_takes_the_could_not_complete_path(self):
+        _, m, _ = self._blocked(waiting.NOT_FOUND)
 
         m["wait"].assert_not_called()
         m["fail"].assert_called_once()

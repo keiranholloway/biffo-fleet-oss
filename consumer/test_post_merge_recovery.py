@@ -12,7 +12,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from consumer import lease, pool, poll, self_deploy, waiting
+from consumer import lease, pool, poll, retry, self_deploy, waiting
 from consumer.pool import Dispatcher
 from consumer.transition import Item
 
@@ -103,7 +103,8 @@ class PostMergeWaitTest(unittest.TestCase):
                    mock.patch.object(waiting, "transition", side_effect=lambda i, s, *a, **k: self.transitions.append(s)),
                    mock.patch.object(waiting, "_clear"),
                    mock.patch.object(poll, "run_post_merge", return_value="CLOSE: closed", side_effect=step),
-                   mock.patch("consumer.escalate.fail", return_value=True)]
+                   mock.patch("consumer.escalate.fail", return_value=True),
+                   mock.patch.object(waiting, "_is_staleness_item", return_value=False)]
         mocks = [p.start() for p in patches]
         for p in patches:
             self.addCleanup(p.stop)
@@ -155,15 +156,14 @@ class PostMergeWaitTest(unittest.TestCase):
         self.assertEqual(step.call_args.args[1]["number"], 9)
         fail.assert_not_called()
 
-    def test_an_unreadable_target_goes_to_needs_human_with_the_error(self):
+    def test_an_unreadable_target_goes_to_the_retry_path_not_needs_human(self):
+        retry.reset()
+        self.addCleanup(retry.reset)
         outcome, clear, step, fail = self.recheck({9: None})
         step.assert_not_called()
         clear.assert_not_called()
-        fail.assert_called_once()
-        self.assertEqual(fail.call_args.args[1:3], ("waiting", "TARGET_UNREADABLE"))
-        self.assertIn("o/r#9", fail.call_args.args[3])
-        self.assertIn("could not be read", fail.call_args.args[3])
-        self.assertIn("needs-human", outcome)
+        fail.assert_not_called()
+        self.assertIn("o/r#9 could not be read: retried by the check pass", outcome)
 
     def test_a_closed_issue_target_never_stops_the_step_for_the_merged_pr(self):
         issue = {"number": 4, "state": "closed", "body": "dep"}

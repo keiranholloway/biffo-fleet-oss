@@ -20,7 +20,7 @@ anything not OK. It exits 1 when any check failed. The check names below are the
 | `config` | a TOML or type error naming a key | Fix that key (compare `config.example.toml`). |
 | `app-permissions` | `could not read the App's installations` | Check `[app] id` and `key_path`; the key must belong to that App. |
 | `app-permissions` | `the App has no installations` | Install the App on your account or organisation. |
-| `app-permissions` | `<owner> lacks <permission>` | Add the permission in the App's settings, then accept it on the installation. |
+| `app-permissions` | `<owner> lacks <permission>` | Add the permission in the App's settings, then accept it on the installation. `security_events` is "Code scanning alerts: read"; without it the CodeQL merge gate holds every merge it cannot judge; the poller still starts, and `doctor` reports it. |
 | `ingress` | `no [aws] ingress_url configured` (warning) | Set `ingress_url` to your webhook URL to have it probed. |
 | `ingress` | `... is unreachable` | Apply the ingress Terraform module and check `[aws] ingress_url`. |
 | `sqs` | `QUEUE_URL is not set` | Set `QUEUE_URL` (`service install --queue-url` writes it into the unit). |

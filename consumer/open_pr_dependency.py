@@ -19,10 +19,13 @@ from consumer.branding import PRODUCT_NAME
 import json
 import re
 import subprocess
+from collections.abc import Callable
 
+from consumer import reads
 from consumer.credentials import env_for
 from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_WAITING
 from consumer.owner_comments import trusted_issues
+from consumer.reads import COULD_NOT_READ
 
 
 def log(msg: str) -> None:
@@ -74,24 +77,36 @@ def pr_is_held(pr: dict) -> bool:
     return bool(names & {STATE_WAITING, STATE_NEEDS_HUMAN})
 
 
-def symbol_only_in_pr(workdir: str, default_branch: str, pr_head: str, symbol: str) -> bool:
+def symbol_only_in_pr(workdir: str, default_branch: str, pr_head: str, symbol: str):
     """True if `symbol` is absent from the default branch but introduced on the PR head
-    (`git log origin/<pr-head> -S <symbol>`): the triage agent's own BLOCKED_ON evidence."""
+    (`git log origin/<pr-head> -S <symbol>`): the triage agent's own BLOCKED_ON evidence. COULD_NOT_READ when a git
+    read failed (`git grep` exits 1 for "no match"; above that is an error): never "absent" or "not introduced"."""
     on_default = _run(["git", "-C", workdir, "grep", "-q", "-F", "--", symbol, f"origin/{default_branch}"])
     if on_default.returncode == 0:
         return False
+    if on_default.returncode != 1:
+        return COULD_NOT_READ
     log_out = _run(["git", "-C", workdir, "log", f"origin/{pr_head}", "-S", symbol, "--oneline",
                     f"^origin/{default_branch}"])
-    return log_out.returncode == 0 and bool(log_out.stdout.strip())
+    if log_out.returncode != 0:
+        return COULD_NOT_READ
+    return bool(log_out.stdout.strip())
 
 
-def find_prs_introducing_symbols(workdir: str, default_branch: str, prs: list[dict], symbols: list[str]) -> list[int]:
-    """Open, unheld PRs whose head introduces any of the (missing) symbols."""
-    return sorted(
-        pr["number"] for pr in prs
-        if not pr_is_held(pr) and pr.get("headRefName")
-        and any(symbol_only_in_pr(workdir, default_branch, pr["headRefName"], s) for s in symbols)
-    )
+def find_prs_introducing_symbols(workdir: str, default_branch: str, prs: list[dict], symbols: list[str]):
+    """Open, unheld PRs whose head introduces any of the (missing) symbols. COULD_NOT_READ when a symbol's check
+    failed and no PR was found (a PR that was found stays found: that answer is real)."""
+    found, unread = [], False
+    for pr in prs:
+        if pr_is_held(pr) or not pr.get("headRefName"):
+            continue
+        for sym in symbols:
+            answer = symbol_only_in_pr(workdir, default_branch, pr["headRefName"], sym)
+            if answer is True:
+                found.append(pr["number"])
+                break
+            unread = unread or answer is COULD_NOT_READ
+    return COULD_NOT_READ if unread and not found else sorted(found)
 
 
 def select_linkable_prs(prs: list[dict], issue_number: int, issue_title: str = "", issue_body: str = "",
@@ -112,45 +127,87 @@ def select_linkable_prs(prs: list[dict], issue_number: int, issue_title: str = "
     return sorted(out)
 
 
-def list_open_prs(repo_full_name: str) -> list[dict]:
-    """Open PRs (number, body, head branch, labels). [] on any read failure (detection is an
-    optimisation; the normal pipeline still runs)."""
-    result = _run(
-        ["gh", "pr", "list", "--repo", repo_full_name, "--state", "open", "--limit", "100",
-         "--json", "number,body,headRefName,labels"],
-        env=env_for(repo_full_name),
-    )
-    if result.returncode != 0:
-        return []
-    try:
-        prs = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return []
-    return prs if isinstance(prs, list) else []
+def list_open_prs(repo_full_name: str):
+    """Open PRs (number, body, head branch, labels): [] when there are none. COULD_NOT_READ when the listing could not
+    be read (gh failed, no token, output that is not a list): never "no open PRs", which would let the issue be
+    built, or an upgrade opened, beside the PR that already covers it."""
+    def run():
+        try:
+            return _run(
+                ["gh", "pr", "list", "--repo", repo_full_name, "--state", "open", "--limit", "100",
+                 "--json", "number,body,headRefName,labels"],
+                env=env_for(repo_full_name),
+            )
+        except RuntimeError as e:  # no token for the repo
+            run.why = f"{type(e).__name__}: {e}"
+            return None
+
+    run.why = ""
+
+    def answer(result: subprocess.CompletedProcess):
+        if result.returncode != 0:
+            return COULD_NOT_READ
+        try:
+            prs = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return COULD_NOT_READ
+        return prs if isinstance(prs, list) else COULD_NOT_READ
+
+    return reads.read("open_pr_dependency.list_open_prs", repo_full_name, run, answer, lambda: run.why)
 
 
-def find_open_prs_for_issue(repo_full_name: str, issue_number: int, issue_title: str = "", issue_body: str = "") -> list[int]:
-    """Open PR numbers that reference the issue, or that the issue references."""
-    return select_linkable_prs(list_open_prs(repo_full_name), issue_number, issue_title, issue_body,
-                               repo_full_name)
+def find_open_prs_for_issue(repo_full_name: str, issue_number: int, issue_title: str = "", issue_body: str = ""):
+    """Open PR numbers that reference the issue, or that the issue references. COULD_NOT_READ when the open PRs could
+    not be read: never "none"."""
+    prs = list_open_prs(repo_full_name)
+    if prs is COULD_NOT_READ:
+        return COULD_NOT_READ
+    return select_linkable_prs(prs, issue_number, issue_title, issue_body, repo_full_name)
 
 
-def _pr_held_live(repo_full_name: str, pr_number: int) -> bool:
-    r = _run(["gh", "pr", "view", str(pr_number), "--repo", repo_full_name, "--json", "labels"],
-             env=env_for(repo_full_name))
-    if r.returncode != 0:
-        return False
-    try:
-        return pr_is_held(json.loads(r.stdout))
-    except (json.JSONDecodeError, TypeError):
-        return False
+_HTTP_404_RE = re.compile(r"\bHTTP 404\b")  # gh's status report; a bare "404" can be part of a quoted URL
+
+
+def _pr_held_live(repo_full_name: str, pr_number: int):
+    """Whether the PR carries a hold label. False for a target that is not a PR (a real HTTP 404 on the pull: an
+    issue). COULD_NOT_READ when it could not be read: never "not held" (a held PR would be linked)."""
+    def run():
+        try:
+            return _run(["gh", "api", f"repos/{repo_full_name}/pulls/{pr_number}"], env=env_for(repo_full_name))
+        except RuntimeError as e:  # no token for the repo
+            run.why = f"{type(e).__name__}: {e}"
+            return None
+
+    run.why = ""
+
+    def answer(result: subprocess.CompletedProcess):
+        if result.returncode != 0:
+            return False if _HTTP_404_RE.search(result.stderr or "") else COULD_NOT_READ
+        try:
+            return pr_is_held(json.loads(result.stdout))
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            return COULD_NOT_READ
+
+    return reads.read("open_pr_dependency.pr_held_live", f"{repo_full_name}#{pr_number}", run, answer,
+                      lambda: run.why)
+
+
+def _defer_unread_hold(repo_full_name: str, issue_number: int, pr_number: int) -> None:
+    from consumer import pool
+
+    pool.defer(f"{repo_full_name}#{issue_number}: whether PR #{pr_number} is held could not be read",
+               pool.RecordUnread)
 
 
 def depend_on_open_pr(repo_full_name: str, issue_number: int, pr_number: int, reason: str = "",
                       references_issue: bool = False) -> bool:
     """Records a wait on the open PR (wait_on) and comments once. A held PR is refused unless
-    it references the issue itself (then the issue is not what would unblock it)."""
-    if not references_issue and _pr_held_live(repo_full_name, pr_number):
+    it references the issue itself (then the issue is not what would unblock it). Whether it is held that could not
+    be read defers the step (pool.RecordUnread)."""
+    held = False if references_issue else _pr_held_live(repo_full_name, pr_number)
+    if held is COULD_NOT_READ:  # not "not held": a held PR would be linked (a deadlock); redelivered
+        _defer_unread_hold(repo_full_name, issue_number, pr_number)
+    if held:
         log(f"open_pr_dependency: {repo_full_name}#{issue_number} not linking held PR #{pr_number} (deadlock risk)")
         return False
     from consumer import waiting
@@ -159,7 +216,7 @@ def depend_on_open_pr(repo_full_name: str, issue_number: int, pr_number: int, re
     # The item's own PR (it references the issue): when it merges, the post-merge step runs, never `ready`, which
     # would re-implement merged work.
     reason_for = waiting.POST_MERGE_REASON if references_issue else waiting.OPEN_PR_REASON
-    if not waiting.wait_on(Item(repo_full_name, issue_number), [pr_number], reason_for):
+    if not waiting.wait_or_keep(Item(repo_full_name, issue_number), [pr_number], reason_for):
         log(f"open_pr_dependency: {repo_full_name}#{issue_number} wait on PR #{pr_number} not recorded")
         return False
     _run(
@@ -172,22 +229,40 @@ def depend_on_open_pr(repo_full_name: str, issue_number: int, pr_number: int, re
     return True
 
 
+# (targets as `#N`, whether each wait was recorded) -> the outcome, once the caller has routed the issue.
+OnWaitFailed = Callable[[list[str], list[bool]], str]
+
+
+def _open_pr_outcome(nums: list[int], ok: list[bool], on_failed: OnWaitFailed) -> str:
+    names = [f"#{n}" for n in nums]
+    if all(ok):
+        return f"BLOCKED_ON open PR(s) {', '.join(names)}: wait recorded"
+    return on_failed(names, ok)
+
+
 def route_to_open_pr(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str,
-                     exclude: list[int] | None = None) -> str | None:
+                     exclude: list[int] | None = None, *, on_failed: OnWaitFailed) -> str | None:
     """If an open PR covers this issue, records a wait on each and returns an outcome
-    string; None if there is no match (caller proceeds normally)."""
-    prs = [n for n in find_open_prs_for_issue(repo_full_name, issue_number, issue_title, issue_body)
+    string; None if there is no match (caller proceeds normally). A wait that could not be
+    recorded is the caller's to route: the outcome is then `on_failed(targets, ok)`. When the open PRs could not be
+    read the step is left for redelivery (pool.RecordUnread): never "no PR covers it"."""
+    listing = list_open_prs(repo_full_name)  # read once: the same listing picks the PRs and says which reference the issue
+    if listing is COULD_NOT_READ:
+        from consumer import pool
+
+        pool.defer(f"{repo_full_name}#{issue_number}: its open PRs could not be read", pool.RecordUnread)
+    prs = [n for n in select_linkable_prs(listing, issue_number, issue_title, issue_body, repo_full_name)
            if n not in (exclude or [])]  # never wait on a PR an owner decision discarded
     if not prs:
         return None
-    by_num = {p.get("number"): p for p in list_open_prs(repo_full_name)}
+    by_num = {p.get("number"): p for p in listing}
     ok = [depend_on_open_pr(repo_full_name, issue_number, n,
                             references_issue=pr_references_issue(by_num.get(n) or {}, issue_number, repo_full_name))
           for n in prs]
-    return f"BLOCKED_ON open PR(s) {', '.join('#%d' % n for n in prs)}: {'wait recorded' if all(ok) else 'wait FAILED'}"
+    return _open_pr_outcome(prs, ok, on_failed)
 
 
-_BLOCKED_ON_LINE = re.compile(r"^###\s*Blocked on:\s*#(\d+)\s*$", re.MULTILINE | re.IGNORECASE)
+_BLOCKED_ON_LINE = re.compile(r"^###\s*Blocked on:[ \t]*#(\d+)\s*$", re.MULTILINE | re.IGNORECASE)
 
 
 def parse_blocked_on(full_text: str) -> list[int]:
@@ -195,7 +270,7 @@ def parse_blocked_on(full_text: str) -> list[int]:
     return sorted({int(m) for m in _BLOCKED_ON_LINE.findall(full_text or "")})
 
 
-_MISSING_SYMBOL_LINE = re.compile(r"^###\s*Missing symbol:\s*`?([^`\s][^`]*?)`?\s*$", re.MULTILINE | re.IGNORECASE)
+_MISSING_SYMBOL_LINE = re.compile(r"^###\s*Missing symbol:[ \t]*`?([^`\s][^`\n]*?)`?\s*$", re.MULTILINE | re.IGNORECASE)
 
 
 def parse_missing_symbols(full_text: str) -> list[str]:
@@ -209,25 +284,37 @@ def parse_missing_symbols(full_text: str) -> list[str]:
 
 
 def route_missing_symbols(repo_full_name: str, issue_number: int, workdir: str, default_branch: str,
-                          symbols: list[str]) -> str | None:
+                          symbols: list[str], *, on_failed: OnWaitFailed) -> str | None:
     """If a missing symbol exists only in an open, unheld PR's diff (`git log origin/<head> -S`),
-    records a wait on that PR. None when no PR introduces any of them."""
+    records a wait on that PR. None when no PR introduces any of them. A wait that could not be
+    recorded is the caller's to route: the outcome is then `on_failed(targets, ok)`. When the open PRs could not be
+    read the step is left for redelivery (pool.RecordUnread): never "no PR introduces them"."""
     if not symbols:
         return None
-    prs = [p for p in list_open_prs(repo_full_name) if p.get("number") != issue_number]
+    listing = list_open_prs(repo_full_name)
+    if listing is COULD_NOT_READ:
+        from consumer import pool
+
+        pool.defer(f"{repo_full_name}#{issue_number}: its open PRs could not be read", pool.RecordUnread)
+    prs = [p for p in listing if p.get("number") != issue_number]
     for p in prs:  # best effort: make sure the PR heads are present locally
         if p.get("headRefName"):
             _run(["git", "-C", str(workdir), "fetch", "origin", p["headRefName"]], env=env_for(repo_full_name))
     nums = find_prs_introducing_symbols(str(workdir), default_branch, prs, symbols)
+    if nums is COULD_NOT_READ:  # not "no PR introduces them": the issue would go on to be built beside the PR
+        from consumer import pool
+
+        pool.defer(f"{repo_full_name}#{issue_number}: whether an open PR introduces the missing symbols could not "
+                   "be read", pool.RecordUnread)
     if not nums:
         return None
     ok = [depend_on_open_pr(repo_full_name, issue_number, n, "introduces the missing symbol") for n in nums]
-    return f"BLOCKED_ON open PR(s) {', '.join('#%d' % n for n in nums)}: {'wait recorded' if all(ok) else 'wait FAILED'}"
+    return _open_pr_outcome(nums, ok, on_failed)
 
 
 _BLOCKED_TARGET_LINE = re.compile(
-    r"^###\s*Blocked on:\s*`?(?:([\w.-]+/[\w.-]+))?#(\d+)`?\s*$", re.MULTILINE | re.IGNORECASE)
-_UNRESOLVED_LINE = re.compile(r"^###\s*Unresolved prerequisite:\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE)
+    r"^###\s*Blocked on:[ \t]*`?(?:([\w.-]+/[\w.-]+))?#(\d+)`?\s*$", re.MULTILINE | re.IGNORECASE)
+_UNRESOLVED_LINE = re.compile(r"^###\s*Unresolved prerequisite:[ \t]*(.+?)\s*$", re.MULTILINE | re.IGNORECASE)
 
 
 def parse_blocked_targets(full_text: str, carrying_repo: str) -> list[str]:
@@ -252,8 +339,11 @@ def depend_on_target(repo_full_name: str, issue_number: int, target: str, reason
                      until_closed: bool = False) -> bool:
     """Records a wait on a prerequisite issue/release-producing issue (wait_on, which also
     clears needs-human). Posts an informational note, never a question. `target` is `#N` or
-    `owner/repo#N`. `until_closed`: the caller read the target as open (waiting.wait_on())."""
+    `owner/repo#N`. `until_closed`: the caller read the target as open (waiting.wait_on()). Whether a `#N`
+    target is a held PR that could not be read defers the step (pool.RecordUnread)."""
     held = target.startswith("#") and _pr_held_live(repo_full_name, int(target[1:]))
+    if held is COULD_NOT_READ:  # not "not held": the wait would be recorded on a guess; redelivered
+        _defer_unread_hold(repo_full_name, issue_number, int(target[1:]))
     if held:
         # No `depends-on:` label and no lease link (the deadlock guard): the wait is the
         # event-driven `item(...)` condition, met when the PR closes or merges, so the issue is
@@ -262,9 +352,9 @@ def depend_on_target(repo_full_name: str, issue_number: int, target: str, reason
     from consumer import waiting
     from consumer.transition import Item
 
-    if not waiting.wait_on(Item(repo_full_name, issue_number), [target],
-                           "Waiting on a held PR to close or merge" if held else "Waiting on a prerequisite",
-                           until_closed=until_closed):
+    if not waiting.wait_or_keep(Item(repo_full_name, issue_number), [target],
+                                "Waiting on a held PR to close or merge" if held else "Waiting on a prerequisite",
+                                until_closed=until_closed):
         log(f"open_pr_dependency: {repo_full_name}#{issue_number} wait on {target} not recorded")
         return False
     _run(
@@ -281,20 +371,33 @@ _ISSUE_REF = re.compile(r"(?<![\w/#])(?:([\w.-]+/[\w.-]+))?#(\d+)(?!\d)")
 _RELEASE_WORDS = re.compile(r"release|publish|deploy|\btag\b|pypi|version|ship|rollout", re.IGNORECASE)
 
 
-def _view_issue(slug: str, number: int) -> dict | None:
-    r = _run(["gh", "issue", "view", str(number), "--repo", slug, "--json", "number,title,state"],
-             env=env_for(slug))
-    if r.returncode != 0:
-        return None
-    try:
-        data = json.loads(r.stdout)
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
+def _view_issue(slug: str, number: int):
+    """The issue's number, title and state; None when it does not exist (gh's "Could not resolve to an Issue").
+    COULD_NOT_READ when it could not be read: never "no such issue"."""
+    def run():
+        try:
+            return _run(["gh", "issue", "view", str(number), "--repo", slug, "--json", "number,title,state"],
+                        env=env_for(slug))
+        except RuntimeError as e:  # no token for the repo
+            run.why = f"{type(e).__name__}: {e}"
+            return None
+
+    run.why = ""
+
+    def answer(result: subprocess.CompletedProcess):
+        if result.returncode != 0:
+            return None if "Could not resolve to an" in (result.stderr or "") else COULD_NOT_READ
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return COULD_NOT_READ
+        return data if isinstance(data, dict) else COULD_NOT_READ
+
+    return reads.read("open_pr_dependency.view_issue", f"{slug}#{number}", run, answer, lambda: run.why)
 
 
 def resolve_release_prerequisites(repo_full_name: str, issue_number: int, context_text: str,
-                                  unresolved: list[str]) -> list[str]:
+                                  unresolved: list[str]):
     """Deterministically resolves a release/deploy prerequisite triage could not name to the
     OPEN issue that produces it, so it becomes a recorded wait instead of an ask
     (e.g. `sdk-v1.8.0` on PyPI -> the SDK auto-release issue).
@@ -302,7 +405,8 @@ def resolve_release_prerequisites(repo_full_name: str, issue_number: int, contex
       1. an open issue in the carrying repo, filed by the fleet or an owner, that mentions the release tag;
       2. an open issue the issue text / owner comments already reference that either shares a
          line with the tag or whose title is about releasing/publishing/deploying.
-    Returns `#N` / `owner/repo#N` targets (the issue itself excluded); [] if nothing resolves."""
+    Returns `#N` / `owner/repo#N` targets (the issue itself excluded); [] if nothing resolves. COULD_NOT_READ when
+    nothing resolved and a read failed: never "unresolved" (the caller would ask the owner about it)."""
     tags = []
     for u in unresolved:
         for t in _RELEASE_TAG.findall(u):
@@ -317,14 +421,19 @@ def resolve_release_prerequisites(repo_full_name: str, issue_number: int, contex
         if t not in out:
             out.append(t)
 
+    unread = False  # a read failed: "nothing resolves" is then not known
     for tag in tags:
         r = _run(["gh", "issue", "list", "--repo", repo_full_name, "--state", "open", "--search", tag,
                   "--limit", "10", "--json", "number,title,body,author"], env=env_for(repo_full_name))
         if r.returncode != 0:
+            log(f"could not read: reader=open_pr_dependency.release_search item={repo_full_name} tag={tag}")
+            unread = True
             continue
         try:
             found = json.loads(r.stdout)
         except json.JSONDecodeError:
+            log(f"could not read: reader=open_pr_dependency.release_search item={repo_full_name} tag={tag}")
+            unread = True
             continue
         for it in trusted_issues(found if isinstance(found, list) else [], owners=True):
             if tag.lower() in f"{it.get('title', '')}\n{it.get('body', '')}".lower():
@@ -341,8 +450,11 @@ def resolve_release_prerequisites(repo_full_name: str, issue_number: int, contex
                 continue
             seen.add(key)
             info = _view_issue(slug or repo_full_name, int(num))
+            if info is COULD_NOT_READ:
+                unread = True
+                continue
             if not info or str(info.get("state", "")).upper() != "OPEN":
                 continue
             if line in tag_lines or _RELEASE_WORDS.search(info.get("title") or ""):
                 add(slug or repo_full_name, int(num))
-    return out
+    return out or (COULD_NOT_READ if unread else out)

@@ -21,15 +21,18 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from consumer import budget, no_verdict, pool, refused_work, self_deploy
 from consumer.environment_brief import with_safety_rule
 from consumer.extensions import push_env
 from consumer.build import fix_broken_pr
 from consumer.out_of_scope import OOS_BRIEF
 from consumer.precondition import BRIEF as PRECONDITION_BRIEF
-from consumer.routes import ROUTES, apply_route
+from consumer.reads import COULD_NOT_READ
+from consumer.routes import ROUTES, apply_route, finish_route
+from consumer.transition import Item
 from consumer.credentials import harden_agent_env, env_for
 from consumer.tmp_hygiene import make_fleet_dir, agent_tmp_env
-from consumer.dispatch import untrack_dispatch_status, AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, cleanup, install_dependencies, post_comment, pr_owner_input_section, commit_failure_detail, process_failure_detail, push_failure_detail, read_result_text, write_dispatch_status
+from consumer.dispatch import untrack_dispatch_status, AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, cleanup, install_dependencies, post_comment, pr_owner_input_section, commit_failure_detail, process_failure_detail, push_failure_detail, read_result_text, write_dispatch_status, step_failed, PUSH_SETUP_FAILED
 
 # The lines git writes: an opener, closer or diff3 base line starts with its seven characters followed by a space or
 # the line end; the separator is the whole line. Matching the text anywhere refused every file holding a "-- =====" SQL
@@ -73,14 +76,29 @@ def checkout_and_start_merge(repo_full_name: str, head_ref: str, base_ref: str) 
             raise RuntimeError(f"checkout_and_start_merge: fetch of {base_ref} failed: {fetch_base.stderr}")
         merge = _run(["git", "merge", "--no-commit", "--no-ff", f"origin/{base_ref}"], cwd=workdir, env=env)
         # A clean merge (exit 0) means no conflict exists any more -- nothing to resolve.
-        return workdir, merge.returncode != 0
+        if merge.returncode == 0:
+            return workdir, False
+        # A failed merge is a conflict only when git lists unmerged files. A merge that failed for another reason
+        # (unrelated histories, a hook, an unreadable index) is a failure, as a failed checkout is: raised, so the
+        # rebaser is never dispatched over a tree with nothing to resolve.
+        unmerged = list_conflicted_files(workdir)
+        if unmerged is COULD_NOT_READ:
+            raise RuntimeError(f"checkout_and_start_merge: merge of {base_ref} failed and its unmerged files could "
+                               f"not be listed: {merge.stderr}")
+        if not unmerged:
+            raise RuntimeError(f"checkout_and_start_merge: merge of {base_ref} failed with no unmerged files, so "
+                               f"not a conflict: {merge.stderr or merge.stdout}")
+        return workdir, True
     except Exception:
         cleanup(workdir)
         raise
 
 
-def list_conflicted_files(workdir: Path) -> list[str]:
+def list_conflicted_files(workdir: Path):
+    """The merge's unmerged files ([] when git lists none). COULD_NOT_READ when git failed: never "no conflict"."""
     result = _run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=workdir)
+    if result.returncode != 0:
+        return COULD_NOT_READ
     return [line for line in result.stdout.splitlines() if line.strip()]
 
 
@@ -102,11 +120,15 @@ def build_rebase_brief(pr_title: str, conflicted_files: list[str], workdir: Path
     )
 
 
-def run_rebase(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None, str]:
+def run_rebase(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+               result: dict | None = None) -> tuple[str | None, str]:
     """Runs consumer/runner/ (rebaser) and bin/extract_verdict.py rebase from ORCHESTRATOR_HOME,
     exactly as run_fix()/run_closure_check() do for their own agents -- with the correct
-    GH_TOKEN for repo_full_name's owner in its environment.
+    GH_TOKEN for repo_full_name's owner in its environment. `timeout` overrides the repo's wall-clock cap; with no
+    token, result["cause"] names why (one of no_verdict.CAUSES).
     """
+    result = {} if result is None else result
+    timeout = timeout or agent_timeout_for(repo_full_name)
     output_path = agent_output_path("rebaser")
     try:
         try:
@@ -114,12 +136,14 @@ def run_rebase(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | No
                 [sys.executable, "-m", "consumer.runner", "rebaser", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=harden_agent_env(dict(env_for(repo_full_name)), repo_full_name),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"rebase: rebaser {kill_reason(e, agent_timeout_for(repo_full_name))}; not retrying")
+            log(f"rebase: rebaser {kill_reason(e, timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None, killed("rebaser", e)
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the rebaser produced no output at all)"
 
         full_text = read_result_text(output_path)
@@ -129,6 +153,7 @@ def run_rebase(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | No
             cwd=ORCHESTRATOR_HOME,
         )
         if extract.returncode != 0:
+            result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
         return extract.stdout.strip(), full_text
     finally:
@@ -206,12 +231,16 @@ def _finish_merge_and_push(workdir: Path, conflicted_files: list[str], head_ref:
         cwd=workdir,
         env=env,
     )
+    if commit.returncode < 0 and self_deploy.restart_requested():  # killed by the restart's drain: not the work's failure
+        pool.defer(f"{repo_full_name}: the rebaser's git commit was interrupted by a signal ({-commit.returncode})")
     if commit.returncode != 0:
         return False, f"git commit failed: {commit_failure_detail(commit)}"
     push_environment, pg_failure = push_env(workdir, env)
     if pg_failure:
-        return False, f"git push failed: {pg_failure}"
+        return False, f"{PUSH_SETUP_FAILED} {pg_failure}"
     push = _run(["git", "push", "origin", f"HEAD:{head_ref}"], cwd=workdir, env=push_environment)
+    if push.returncode < 0 and self_deploy.restart_requested():  # killed by the restart's drain: not the work's failure
+        pool.defer(f"{repo_full_name}: the rebaser's git push was interrupted by a signal ({-push.returncode})")
     if push.returncode != 0:
         return False, f"git push failed: {push_failure_detail(push)}"
     return True, "pushed"
@@ -222,6 +251,30 @@ def _could_not_resolve(repo_full_name: str, pr_number: int, detail: str) -> None
     through the route)."""
     apply_route("rebaser", "COULD_NOT_RESOLVE", repo_full_name, pr_number,
                 cause=(detail.strip().splitlines() or ["rebaser could not resolve"])[0], detail=detail)
+
+
+def _could_not_push(repo_full_name: str, pr_number: int, what: str, reason: str) -> None:
+    """The fleet's own git step could not deliver a resolved merge: not the PR's scope or approach. A fault of the
+    push itself (step_failed(): transport, a refused ref) is waited on as a fleet gap, as the implementer's is: nothing
+    for the owner to decide. Otherwise `needs-human` with no options and no decider (escalate.step_fault())."""
+    from consumer import precondition
+    from consumer.escalate import step_fault
+
+    detail = f"{what}: {reason}"
+    if step_failed(reason) and precondition.resolve(Item(repo_full_name, pr_number, "pr"), "rebaser",
+                                                    "COULD_NOT_RESOLVE", what, detail, repeated=True):
+        finish_route("rebaser", "COULD_NOT_RESOLVE", repo_full_name, pr_number)
+        return
+    apply_route("rebaser", "COULD_NOT_RESOLVE", repo_full_name, pr_number, fault=step_fault(what, detail))
+
+
+def _run_marking_work(workdir: Path, brief: str, repo_full_name: str, timeout: int, result: dict):
+    """run_rebase(), told of any unfinished work in the checkout: its retry runs in the same half-resolved merge."""
+    value = run_rebase(workdir, brief + refused_work.unfinished_note(workdir, timeout), repo_full_name,
+                       timeout=timeout, result=result)
+    if result.get("cause"):
+        refused_work.mark_unfinished(workdir)
+    return value
 
 
 def resolve_conflict(repo_full_name: str, pr_number: int, head_ref: str, base_ref: str, pr_title: str) -> str:
@@ -239,11 +292,24 @@ def resolve_conflict(repo_full_name: str, pr_number: int, head_ref: str, base_re
 
         write_dispatch_status(workdir, repo_full_name, pr_number, "rebasing")
         conflicted_files = list_conflicted_files(workdir)
+        if conflicted_files is COULD_NOT_READ or not conflicted_files:
+            # Raised, as a failed checkout is (the handler counts it): the rebaser is never dispatched over a conflict
+            # list it was not given, and nothing is committed or pushed.
+            raise RuntimeError(f"resolve_conflict: {repo_full_name}#{pr_number}: the merge's unmerged files "
+                               f"{'could not be listed' if conflicted_files is COULD_NOT_READ else 'are none'}")
         install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
-        token, full_text = run_rebase(
-            workdir, build_rebase_brief(pr_title, conflicted_files, workdir, install_status,
-                               pr_owner_input_section(repo_full_name, pr_number)), repo_full_name
-        )
+        from consumer.build import _head_of
+
+        head = _head_of(repo_full_name, pr_number) or head_ref
+        brief = build_rebase_brief(pr_title, conflicted_files, workdir, install_status,
+                                   pr_owner_input_section(repo_full_name, pr_number))
+        pr_item = Item(repo_full_name, pr_number, "pr")
+        settled = no_verdict.settle(
+            pr_item, "rebaser", head,
+            lambda timeout, result: _run_marking_work(workdir, brief, repo_full_name, timeout, result))
+        token, full_text = settled.value
+        if settled.waiting:
+            return settled.waiting
 
         if token == "BOUNDS_EXTENSION_NEEDED":
             from consumer.bounds_extension import route_pr
@@ -260,7 +326,7 @@ def resolve_conflict(repo_full_name: str, pr_number: int, head_ref: str, base_re
             if route and route.release and not find_remaining_conflict_markers(workdir, conflicted_files):
                 pushed, reason = finish_merge_and_push(workdir, conflicted_files, head_ref, repo_full_name)
                 if not pushed:
-                    _could_not_resolve(repo_full_name, pr_number, f"The resolved-but-broken tree could not be pushed: {reason}")
+                    _could_not_push(repo_full_name, pr_number, "The resolved-but-broken tree could not be pushed", reason)
                     return f"COULD_NOT_RESOLVE: resolved-but-broken tree could not be pushed for the builder ({reason})"
                 post_comment(
                     repo_full_name, pr_number,
@@ -282,7 +348,13 @@ def resolve_conflict(repo_full_name: str, pr_number: int, head_ref: str, base_re
         left = remaining_marker_lines(workdir, conflicted_files)
         if left:  # the rebaser stopped short: one more pass at exactly what is left, before it goes to `needs-human`
             log(f"rebase: {repo_full_name}#{pr_number} -- {len(left)} conflict-marker line(s) left, one more pass")
-            token, full_text = run_rebase(workdir, build_markers_left_brief(pr_title, left, workdir), repo_full_name)
+            again = build_markers_left_brief(pr_title, left, workdir)
+            settled = no_verdict.settle(
+                pr_item, "rebaser", head,
+                lambda timeout, result: _run_marking_work(workdir, again, repo_full_name, timeout, result))
+            token, full_text = settled.value
+            if settled.waiting:
+                return settled.waiting
             left = remaining_marker_lines(workdir, conflicted_files)
             if token != "RESOLVED" or left:
                 found = "\n".join(left) or "(no marker lines left)"
@@ -294,6 +366,9 @@ def resolve_conflict(repo_full_name: str, pr_number: int, head_ref: str, base_re
         pushed, reason = finish_merge_and_push(workdir, conflicted_files, head_ref, repo_full_name)
         if pushed:
             apply_route("rebaser", "RESOLVED", repo_full_name, pr_number)
+            # Progress, not an attempt: a PR on a busy file is rebased again and again through no fault of its own.
+            # The cap on consecutive rebases (merge_order.hold_at_rebase_cap) bounds it instead.
+            budget.record_progress(repo_full_name, pr_number, "RESOLVED: pushed", agent="rebaser")
             return "RESOLVED: pushed, awaiting re-check"
 
         from consumer.extensions import route_refused_pr
@@ -302,6 +377,9 @@ def resolve_conflict(repo_full_name: str, pr_number: int, head_ref: str, base_re
                                   context=f"merge of {base_ref} into {head_ref}")
         if routed:
             return f"RESOLVED: refused by the template-ownership guard, {routed}"
+        if step_failed(reason):
+            _could_not_push(repo_full_name, pr_number, "The resolved merge could not be pushed", reason)
+            return f"RESOLVED: {reason}, not pushed, needs-human"
         # Not pushed, so no new head and no event: without a state the PR would be left with nothing to move it
         # (e.g. a pre-commit guard refused the merge commit).
         _could_not_resolve(repo_full_name, pr_number, f"The rebaser resolved the conflict, but the merge was not "

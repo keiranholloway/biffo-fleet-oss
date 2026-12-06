@@ -125,10 +125,18 @@ class OneAskTest(unittest.TestCase):
 
 
 class OwnerInputTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.owner_comments.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.find_record", return_value=(None, None))
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_an_answer_on_the_issue_reaches_the_prs_brief(self):
         answer = {"author": {"login": "owner"}, "createdAt": "2031-10-05T10:51:34Z", "body": "ship option B"}
 
-        def fetch(repo, n):
+        def fetch(repo, n, **_):
             return [answer] if n == 3 else []
         with patch("consumer.owner_comments._issue_of_pr", return_value=3), \
                 patch("consumer.owner_comments.fetch_owner_comments", side_effect=fetch):

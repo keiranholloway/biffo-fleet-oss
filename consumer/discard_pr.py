@@ -12,6 +12,7 @@ from consumer.branding import PRODUCT_NAME
 import re
 
 from consumer.credentials import env_for
+from consumer.reads import COULD_NOT_READ
 from consumer.open_pr_dependency import _run, issue_references_pr, list_open_prs, log, select_linkable_prs
 
 _DISCARD = re.compile(
@@ -27,11 +28,14 @@ def option_discards(option_body: str, option_name: str = "") -> bool:
 
 
 def discarded_pr_numbers(repo: str, issue_number: int, issue_title: str, issue_body: str,
-                         option_body: str, option_name: str, decision: str) -> list[int]:
-    """Open PRs an owner decision discards: those linked to the issue, or named by the decision."""
+                         option_body: str, option_name: str, decision: str):
+    """Open PRs an owner decision discards: those linked to the issue, or named by the decision. COULD_NOT_READ when
+    the decision discards and the open PRs could not be read: never "none"."""
     if not option_discards(option_body, option_name):
         return []
     prs = list_open_prs(repo)
+    if prs is COULD_NOT_READ:
+        return COULD_NOT_READ
     nums = set(select_linkable_prs(prs, issue_number, issue_title, issue_body, repo))
     text = f"{decision}\n{option_name}\n{option_body}"
     for pr in prs:
@@ -41,26 +45,43 @@ def discarded_pr_numbers(repo: str, issue_number: int, issue_title: str, issue_b
     return sorted(nums)
 
 
-def resolved_discards(repo: str, issue_number: int, issue_title: str, issue_body: str) -> list[int]:
-    """PR numbers discarded by the owner's newest resolved decision on the issue ([] if none)."""
+def resolved_discards(repo: str, issue_number: int, issue_title: str, issue_body: str):
+    """PR numbers discarded by the owner's newest resolved decision on the issue ([] if it resolves none, or discards
+    none). COULD_NOT_READ when the comments, or the open PRs a discarding decision names, could not be read: never
+    "none", which would let triage wait on a PR the owner said to discard."""
     try:
         from consumer.decision_reply import resolve_decision
         from consumer.owner_comments import fetch_raw_comments, fleet_bot_login
 
-        resolved = resolve_decision(fetch_raw_comments(repo, issue_number), fleet_bot_login(repo))
+        comments = fetch_raw_comments(repo, issue_number)
+        if comments is None:
+            log(f"discard_pr: could not read: the comments of {repo}#{issue_number}")
+            return COULD_NOT_READ
+        resolved = resolve_decision(comments, fleet_bot_login(repo))
         if not resolved:
             return []
         option, decision = resolved
         return discarded_pr_numbers(repo, issue_number, issue_title, issue_body, option.body, option.name, decision)
-    except Exception:  # noqa: BLE001 -- detection only; the normal pipeline still runs
-        return []
+    except Exception as e:  # noqa: BLE001 -- not "no decision": the caller leaves the step for redelivery
+        log(f"discard_pr: could not read: the decision on {repo}#{issue_number}: {e!r}")
+        return COULD_NOT_READ
 
 
 def close_discarded_prs(repo: str, issue_number: int, issue_title: str, issue_body: str,
-                        option_body: str, option_name: str, decision: str) -> list[int]:
-    """Closes each discarded PR with a comment linking the decision. Returns the closed numbers."""
+                        option_body: str, option_name: str, decision: str,
+                        numbers: list[int] | None = None) -> list[int]:
+    """Closes each discarded PR with a comment linking the decision. Returns the closed numbers. `numbers`: the PRs
+    the caller already read (discarded_pr_numbers()). When the open PRs could not be read the step is left for
+    redelivery (pool.RecordUnread): never "none to close"."""
     closed = []
-    for n in discarded_pr_numbers(repo, issue_number, issue_title, issue_body, option_body, option_name, decision):
+    if numbers is None:
+        numbers = discarded_pr_numbers(repo, issue_number, issue_title, issue_body, option_body, option_name, decision)
+    if numbers is COULD_NOT_READ:
+        from consumer import pool
+
+        pool.defer(f"{repo}#{issue_number}: its open PRs could not be read, so the discarded PR is not closed",
+                   pool.RecordUnread)
+    for n in numbers:
         r = _run(["gh", "pr", "close", str(n), "--repo", repo, "--comment",
                   f"Closed: the owner decided to discard this PR (option '{option_name}'"
                   f"{f' of: {decision}' if decision else ''}) on "

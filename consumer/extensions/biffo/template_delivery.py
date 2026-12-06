@@ -8,6 +8,7 @@ import re
 
 from consumer import waiting as w
 from consumer.extensions.biffo import core_wait
+from consumer.reads import COULD_NOT_READ
 
 # Written by the `biffo core upgrade` CLI into the upgrade PR's body, read here and never written by the fleet.
 _MARKER = re.compile(r"biffo:carries-template-prs:([\d,\s]*)")
@@ -31,11 +32,12 @@ def _carrying_merge(instance: str, pr_number: int) -> str | None:
     return str(min(found, key=lambda p: p["merged_at"])["merge_commit_sha"]) if found else None
 
 
-def delivery_route(repo: str, pr_number: int, sha: str) -> dict | None:
+def delivery_route(repo: str, pr_number: int, sha: str):
     """The route a merged template PR takes to a dev deploy: {"repo", "workflow", "sha"} naming the deploying
     instance, its deploy workflow and the merge commit of the core upgrade carrying the PR ("" while that upgrade has
     not merged). None when `repo` is not the template or no enabled instance has a deploy workflow, so there is
-    nothing to wait for."""
+    nothing to wait for. COULD_NOT_READ when an instance's workflows could not be read: never "no route" (callers
+    defer or keep their wait, and never verify now)."""
     from consumer import deploy_gate
     from consumer.repos import load_enabled_repos
 
@@ -46,6 +48,8 @@ def delivery_route(repo: str, pr_number: int, sha: str) -> dict | None:
         if core_wait._is_template(instance) or core_wait._core_version(instance) in (core_wait.NOT_FOUND, None):
             continue
         workflow = deploy_gate.deploy_workflow(instance)
+        if workflow is COULD_NOT_READ:
+            return COULD_NOT_READ
         if workflow is None:
             continue
         merged = _carrying_merge(instance, pr_number)

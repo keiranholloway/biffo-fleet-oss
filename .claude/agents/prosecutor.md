@@ -79,6 +79,12 @@ Report an unrelated defect as its own block instead, independent of your verdict
 
 One block per distinct defect. Write it whatever your verdict ends up being.
 
+Before writing a block, search the open issues for one with the same cause
+(`gh issue list --state open --search "<key words>"`). If one exists, put `Same cause as #N` on its own line
+in the block's body: the finding is added to that issue, and no new issue is filed. Name the cause in the
+title, not just the instance ("failed read treated as absent in X", not "X is wrong"). One review files at
+most one new issue; further new causes are added to it.
+
 ## Where to look
 
 **Run the real test suite.** Do not trust that it passed elsewhere -- run it yourself, in this
@@ -185,9 +191,11 @@ VERDICT: <TOKEN>
 ```
 
 where `<TOKEN>` is exactly one of the five words above. Write it as the literal last line of your
-final message, nothing after it. If you do not write this line, the workflow treats your run as
-having made no progress at all, exactly as if you had never run -- there is no partial credit for
-well-reasoned evidence that never states its own conclusion in this exact form.
+final message, nothing after it. If you do not write this line, nothing is merged on your run --
+there is no partial credit for well-reasoned evidence that never states its own conclusion in this
+exact form -- and the fleet counts the run as unfinished. It dispatches the prosecutor once more at
+the same head, and after a second run there without a verdict the PR is put at `waiting` on the
+fleet-gap issue "CAPABILITY: an agent run ends without a verdict twice".
 
 Everything before that line is your reasoning and evidence; write as much as you need. The line
 itself must stand alone, with nothing else on it.

@@ -47,12 +47,19 @@ def _settled(runs: list[dict]) -> bool:
     return bool(tests) and all(r.get("conclusion") in ("success", "failure") for r in tests)
 
 
-def _test_counts(repo: str, runs: list[dict], names: list[str]) -> dict[str, list[int]]:
+def _test_counts(repo: str, runs: list[dict], names: list[str],
+                 unread: list[str] | None = None) -> dict[str, list[int]]:
+    """Each named test's [passed, failed] over the jobs' logs. A job whose log could not be read is appended to
+    `unread` (by name) and skipped: what it held is not known, so a test absent from the rest is not "not found"."""
     found: dict[str, list[int]] = {}
     done = [r for r in runs if r.get("status") == "completed" and (r.get("app") or {}).get("slug") == "github-actions"]
     done.sort(key=lambda r: 0 if _TEST_JOB.search(r.get("name") or "") else 1)
     for run in done[:MAX_LOG_JOBS]:
-        log = _api(repo, f"actions/jobs/{run.get('id')}/logs") or ""
+        log = _api(repo, f"actions/jobs/{run.get('id')}/logs")
+        if log is None:
+            if unread is not None:
+                unread.append(str(run.get("name") or run.get("id")))
+            continue
         for name in names:
             passed, failed = _counts(log, name)
             if passed or failed:
@@ -95,9 +102,13 @@ def ci_evidence(repo: str, ref: str, text: str, *, heading: str, look_back: bool
                     if _settled(older_runs):
                         sha, runs = older, older_runs
                         break
-            found = _test_counts(repo, runs, names)
+            unread: list[str] = []
+            found = _test_counts(repo, runs, names, unread)
             tests = [f"- {n}: {p} passed, {f} failed" for n, (p, f) in sorted(found.items())]
-            tests += [f"- {n}: not found in these runs' logs" for n in names if n not in found]
+            # A log that could not be read is not evidence of absence: the brief says so, never "not found".
+            missing = (f"could not be read (the log of {', '.join(unread)} could not be read)" if unread
+                       else "not found in these runs' logs")
+            tests += [f"- {n}: {missing}" for n in names if n not in found]
             where = ("those runs" if sha == shas[0] else
                      f"the newest finished runs, at `{sha[:8]}` ({shas.index(sha)} commit(s) before the head, whose "
                      "test jobs have not finished)")

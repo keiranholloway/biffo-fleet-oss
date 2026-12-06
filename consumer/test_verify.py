@@ -6,6 +6,8 @@ from consumer import verify
 from consumer.test_poll import SECRET, attrs, sign
 from consumer.poll import handle_message
 from consumer.decide import Decision
+from consumer.test_no_verdict import Fake
+from consumer import no_verdict
 import json
 
 LIVE_BODY = "## Done when\n- the page works live in production\n"
@@ -18,6 +20,11 @@ def issue(body):
 
 
 class VerifyTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.waiting._merged_referencing_pr_commits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def run_verify(self, body, comments=(), record=RECORD, pr_body="Refs #5"):
         patches = {
             "fetch_issue": patch("consumer.verify.fetch_issue", return_value=issue(body)),
@@ -77,14 +84,22 @@ class VerifyTest(unittest.TestCase):
         m["post"].assert_not_called()
         m["closure"].assert_not_called()
 
-    def test_no_record_falls_back_without_comment(self):
+    def test_no_record_is_retried_then_waits_without_comment(self):
+        fake = Fake(self)
         out, m = self.run_verify(LIVE_BODY, record=None)
-        self.assertIsNone(out)
+        self.assertTrue(no_verdict.waited(out), out)
+        self.assertEqual(m["run_verifier"].call_count, 2)
+        self.assertEqual(fake.needs_human, [])
         m["post"].assert_not_called()
         m["closure"].assert_not_called()
 
 
 class OrderTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.waiting._merged_referencing_pr_commits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_evidence_comment_precedes_closer(self):
         calls = []
         with patch("consumer.verify.fetch_issue", return_value=issue(LIVE_BODY)), \
@@ -150,6 +165,11 @@ if __name__ == "__main__":
 class VerifyLiveIssueTest(unittest.TestCase):
     BODY = "## Done when\n- [ ] the live run on dev passes\n"
 
+    def setUp(self):
+        p = patch("consumer.waiting._merged_referencing_pr_commits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.verify.fetch_raw_comments", return_value=[])
     @patch("consumer.verify.check_issue_closure", return_value="CLOSE: closed")
     @patch("consumer.verify.post_issue_comment", return_value=True)
@@ -196,6 +216,11 @@ class VerifierAlwaysChecksTest(unittest.TestCase):
     ITEM = "Signed in as Unit Owner and Unit Staff live, GET /api/v1/roles/grantability returns grantable: true"
     BODY = f"## Done when\n- [ ] {ITEM}\n"
 
+    def setUp(self):
+        p = patch("consumer.waiting._merged_referencing_pr_commits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def comment(self, text):
         return {"author": {"login": "example-owner"}, "authorAssociation": "OWNER",
                 "body": text, "url": "https://github.com/o/r/issues/5#issuecomment-1"}
@@ -215,16 +240,18 @@ class VerifierAlwaysChecksTest(unittest.TestCase):
         return out, rv, post, closer
 
     def test_an_owner_pass_comment_does_not_skip_the_verifier(self):
+        Fake(self)
         c = self.comment("Live check: signed in as both Unit Owner and Unit Staff, "
                          "GET /api/v1/roles/grantability returns grantable: true for both.")
         out, rv, post, closer = self.run_live([c])
-        rv.assert_called_once()
+        self.assertEqual(rv.call_count, 2)
         self.assertIn(self.ITEM, rv.call_args[0][1])  # the brief names every live item
         self.assertFalse(hasattr(verify, "owner_confirmed_results"))
 
-    def test_no_record_from_the_verifier_is_none_not_an_owner_pass(self):
+    def test_no_record_from_the_verifier_waits_and_is_not_an_owner_pass(self):
+        Fake(self)
         out, rv, post, closer = self.run_live([self.comment("passes, verified, works")])
-        self.assertTrue(out.startswith("NONE"))
+        self.assertTrue(no_verdict.waited(out), out)
         post.assert_not_called()
         closer.assert_not_called()
 

@@ -97,10 +97,11 @@ class HandlersTest(Base):
         handle_message(SECRET, b, attrs(signature=sign(b)))
         mock_check.assert_called_once_with("owner/repo", 7, "abc", "main", context="delivery d1")
 
+    @patch("consumer.merge_order.advance", return_value=None)  # the order's own open-PR read is not the subject
     @patch("consumer.poll.load_enabled_repos", return_value={"owner/repo"})
     @patch("consumer.poll.check_merged_pr")
     @patch("consumer.poll.dispatch_pr")
-    def test_closed_unmerged_noop(self, mock_dispatch, mock_check, _r):
+    def test_closed_unmerged_noop(self, mock_dispatch, mock_check, _r, _advance):
         b = closed_body(merged=False)
         self.assertIsNone(handle_message(SECRET, b, attrs(signature=sign(b))))
         mock_check.assert_not_called()

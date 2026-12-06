@@ -15,9 +15,10 @@ A root that is `ready`, `fleet-in-progress`, or a timed re-check still inside it
 """
 from __future__ import annotations
 
+import functools
 import time
 
-from consumer import bounds
+from consumer import bounds, pool
 from consumer.branding import PRODUCT_NAME
 from consumer.owner_comments import with_comments
 
@@ -159,7 +160,9 @@ def last_progress(node: dict, evidence: dict[str, str]) -> tuple[float | None, d
 
 
 def _parked_targets(nodes: dict) -> set:
-    """Keys of the open `needs-human` issues that some waiting node's item condition names."""
+    """Keys of the open `needs-human` issues that some waiting node's item condition names. A target that could not be
+    read is never "not parked" (its waiter would be escalated with a second decision over a parked blocker): it counts
+    as parked for this pass, so that waiter is skipped and the next pass reads it again."""
     from consumer import waiting
 
     seen: dict = {}
@@ -169,6 +172,10 @@ def _parked_targets(nodes: dict) -> set:
             if k in nodes or k in seen:
                 continue
             view = waiting._gh_json(k[0], ["issue", "view", str(k[1]), "--repo", k[0], "--json", "state,labels"])
+            if view is None:
+                log(f"stall: {k[0]}#{k[1]} could not be read: its waiters are skipped this pass")
+                seen[k] = True
+                continue
             seen[k] = isinstance(view, dict) and str(view.get("state", "")).upper() == "OPEN" and any(
                 isinstance(l, dict) and l.get("name") == "needs-human" for l in view.get("labels") or [])
     return {k for k, v in seen.items() if v}
@@ -196,7 +203,8 @@ def _comment(node: dict, behind: int, evidence: dict[str, str], age: float, why:
 
 
 def _target_info(target) -> dict | str | None:
-    """{state, labels, is_pr, not_planned} of an item target, NOT_FOUND when it cannot exist, None when unreadable."""
+    """{state, labels, is_pr, not_planned} of an item target, NOT_FOUND when it cannot exist,
+    COULD_NOT_READ when unreadable."""
     from consumer import waiting
 
     info = waiting.read_target(target)
@@ -276,8 +284,10 @@ def escalate_stalled(repos: list[str]) -> list[str]:
         evidence = {waiting._check_condition(c): ev for c in rec.get("checks") or []
                     if (ev := _evidence(c)) is not None}
         progress, write = last_progress(node, evidence)
+        recorded = rec.get("stall")  # what the record holds
         if write is not None:
-            waiting.update_record(item, stall=write)
+            if waiting.update_record(item, stall=write):  # unwritten, the next pass computes it again
+                recorded = write
             rec["stall"] = write
         if progress is None:
             continue
@@ -291,13 +301,18 @@ def escalate_stalled(repos: list[str]) -> list[str]:
             # Marked after the park: writing `needs-human` supersedes any earlier marker (waiting.supersede_stall).
             if waiting._park(item, _comment(node, len(behind), evidence, age, verdict[1])):
                 stall["escalated_at"] = time.time()
-                waiting.update_record(item, stall=stall)
+                waiting.keep_record(item, expect={"stall": recorded}, stall=stall)
             line = f"{ref}: stalled {_fmt_age(age)}, {verdict[1]}: decision (Redesign / Close), {len(behind)} behind it"
         elif verdict[0] == "met":
-            line = f"{ref}: stalled {_fmt_age(age)} but {verdict[1]}: {waiting.recheck(item)}"
+            outcome, unread = pool.skip_unread(functools.partial(waiting.recheck, item))
+            if unread is not None:
+                outcome = f"deferred, retried on the next pass ({unread})"
+            line = f"{ref}: stalled {_fmt_age(age)} but {verdict[1]}: {outcome}"
         elif verdict[0] == "dispatch":
             stall["dispatched_at"] = time.time()
-            waiting.update_record(item, stall=stall)
+            if not waiting.update_record(item, stall=stall):
+                log(f"stall: {ref}: its dispatch could not be recorded: not dispatched, looked at on the next pass")
+                continue
             _dispatch_ready(verdict[2])
             line = f"{ref}: stalled {_fmt_age(age)} behind ready {verdict[1]}: dispatched it"
         else:
@@ -322,7 +337,9 @@ def keep_waiting(item) -> bool:
     from consumer.issue_state import STATE_WAITING
     from consumer.transition import transition
 
-    _, rec = waiting.find_record(item)
+    comment_id, rec = waiting.find_record(item)
+    if comment_id is waiting.COULD_NOT_READ:
+        return False
     stall = dict((rec or {}).get("stall") or {})
     stall.pop("escalated_at", None)
     stall["kept_at"] = time.time()
@@ -342,4 +359,7 @@ def close_not_needed(item) -> bool:
     result = waiting._run(["gh", "issue", "close", str(item.number), "--repo", item.repo, "--reason", "not planned",
                            "--comment", f"Closed as not needed: its wait stalled and the owner chose to close it.\n\n"
                                         f"(via {PRODUCT_NAME})"], env=env_for(item.repo))
-    return result.returncode == 0
+    if result.returncode != 0:
+        return False
+    waiting.drop_closed_waits(item)  # this close does not go through transition()
+    return True

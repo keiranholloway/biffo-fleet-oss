@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from consumer._testing import no_decider, pr_names_no_issue
 from consumer import build, closure_gaps, decide as D, escalate, implement, merge_order, poll, rebase, waiting
 from consumer.extensions.biffo import template_routing
 from consumer.issue_state import ALL_ISSUE_STATE_LABELS
@@ -88,6 +89,7 @@ class TheStateTest(unittest.TestCase):
         self.assertNotIn(("triage", "LOOKS_DONE"), ROUTES)
 
 
+@no_decider
 class FailWriterTest(FailBase):
     ITEM = Item(R, 5)
 
@@ -134,6 +136,8 @@ class FailWriterTest(FailBase):
         filed.assert_not_called()
 
 
+@no_decider
+@pr_names_no_issue
 class ReroutedOutcomesTest(FailBase):
     """Each former stall route lands in `needs-human` on its first run, with one comment and no retry."""
 
@@ -196,6 +200,22 @@ class ReroutedOutcomesTest(FailBase):
         for entry in (five, six):
             self.assertNotIn("budget is spent", entry["cause"])
 
+    def test_a_spent_budget_after_a_fault_keeps_the_faults_path(self):
+        from consumer import budget
+        fault = escalate.missing_file_fault("/etc/fleet/creds.json")
+        escalate.fail_on_fault(Item(R, 5), "implementer", "ERROR", fault)
+        self.comments.clear()
+        with patch("consumer.issue_state.current_issue_labels", return_value={"ready"}), \
+                patch("consumer.escalate.log") as logged:
+            budget._escalate(R, 5, [], 3, "issue", "implementer")
+        cause = "implementer: implementer ERROR: missing file: /etc/fleet/creds.json"
+        entry = self.rec.failure(Item(R, 5))
+        self.assertEqual((entry["agent"], entry["cause"]), ("budget", cause))
+        self.assertNotIn("creds", entry["identity"])  # repeats are still recognised without paths
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn(f"**budget SPENT: {cause}**", str(self.comments[0]))
+        self.assertTrue(any(f"budget SPENT: {cause}" in c.args[0] for c in logged.call_args_list))
+
     def test_an_earlier_spent_budget_is_not_the_cause(self):
         from consumer import budget
         self.rec.update(Item(R, 7), failure={"agent": "budget", "outcome": "SPENT",
@@ -240,9 +260,14 @@ class ReroutedOutcomesTest(FailBase):
             budget._escalate(R, 5, [], 3, "issue", "implementer")
         self.assertEqual(self.writes, [])
 
-    def test_refused_wait(self):
-        self.once(lambda: waiting._refuse(Item(R, 5), "`#99` does not exist"))
-        self.assert_needs_human(Item(R, 5))
+    def test_refused_wait_waits_on_the_fault_gap_and_is_never_needs_human(self):
+        with patch("consumer.retry.fault", return_value=True) as fault, \
+                patch("consumer.escalate._decider_proposal") as decider:
+            waiting._refuse(Item(R, 5), "`#99` does not exist")
+        fault.assert_called_once()
+        self.assertIn("`#99` does not exist", fault.call_args.args[1])
+        decider.assert_not_called()
+        self.assertEqual((self.writes, self.comments), ([], []))
 
     def test_template_change_that_did_not_deliver(self):
         with patch("consumer.waiting.is_met", return_value=True), \
@@ -265,9 +290,10 @@ class ReroutedOutcomesTest(FailBase):
         defaults.update(kw)
         with patch("consumer.decide.pr_diff", return_value=defaults["diff"]), \
                 patch("consumer.decide.current_head_sha", return_value=defaults["live"]), \
-                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
                 patch("consumer.decide.squash_body_with_trailers", return_value=None), \
                 patch("consumer.decide.post_comment"), patch("consumer.decide.merge", return_value=defaults["merged"]), \
+                patch("consumer.decide.owner_approval", return_value=""), \
                 patch("consumer.decide.merge_block_reason", return_value=defaults["reason"]), \
                 patch("consumer.decide.update_branch", return_value=defaults["update"]), \
                 patch("consumer.decide.rerun_jobs", return_value=defaults["rerun"]), \
@@ -282,8 +308,6 @@ class ReroutedOutcomesTest(FailBase):
 
     def test_pr_failures_are_needs_human(self):
         cases = {
-            "diff unreadable": dict(diff=None),
-            "no verdict": dict(token=None),
             "update from base failed": dict(reason=(D.ACTION_BEHIND, "b"), update=False),
         }
         for name, kw in cases.items():
@@ -377,6 +401,7 @@ class CloserGapsGoToTheImplementerTest(unittest.TestCase):
         with patch("consumer.closure_gaps.fetch_raw_comments", return_value=[_comment(GAPS_COMMENT, "x")]):
             self.assertIn("Wire the thing -- detail", implement.fetch_gaps_section(R, 290))
 
+    @patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_without_a_closer_gaps_verdict_it_is_retriaged_as_before(self):
         later = _comment("Closure check: **UNVERIFIED** -- labelled needs-human.", "2031-10-09T13:00:00Z")
         for comments in ([], [_comment(GAPS_COMMENT, "2031-10-09T12:00:00Z"), later],

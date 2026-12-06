@@ -7,6 +7,7 @@ from unittest.mock import patch
 from consumer import implement, poll, self_deploy
 
 
+# guards: a SIGTERM handler that prints re-enters stdout (PR #937 CI, Python 3.11-3.14)
 class RestartDuringPushTests(unittest.TestCase):
     def test_killed_push_is_reported_as_interrupted(self):
         killed = CompletedProcess([], -15, "", "")
@@ -33,9 +34,18 @@ class RestartDuringPushTests(unittest.TestCase):
         self.addCleanup(self_deploy._stop.clear)
         old = signal.getsignal(signal.SIGTERM)
         self.addCleanup(signal.signal, signal.SIGTERM, old)
-        poll._install_drain_signal_handlers()
-        signal.raise_signal(signal.SIGTERM)
-        self.assertTrue(self_deploy.restart_requested())
+        self.addCleanup(setattr, poll, "_signal_unreported", None)
+        with patch.object(poll, "log") as log:
+            poll._install_drain_signal_handlers()
+            signal.raise_signal(signal.SIGTERM)
+            self.assertTrue(self_deploy.restart_requested())
+            # The handler itself writes nothing: a print there can re-enter a print the main thread is part-way
+            # through and raise "reentrant call inside <_io.BufferedWriter>" (PR #937's container job).
+            log.assert_not_called()
+            poll._report_signal()
+            poll._report_signal()
+        log.assert_called_once()
+        self.assertIn("signal 15 received", log.call_args[0][0])
 
 
 if __name__ == "__main__":

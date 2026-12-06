@@ -3,10 +3,12 @@
 An instance item waited on a template item; when that closed its implementer ran on a core
 that lacked the change and ended RETRIES_EXHAUSTED. The merge commit must be an ancestor of `core-v<version>`, the
 version in the instance's biffo.core.json."""
+import subprocess
 import unittest
 from unittest.mock import patch
 
 from consumer import waiting
+from consumer.extensions.biffo import core_wait
 from consumer.test_waiting import REPO, FakeGitHub
 from consumer.transition import Item
 
@@ -85,6 +87,30 @@ class TemplateWaitNeedsCoreTest(unittest.TestCase):
         with FakeGitHub({TEMPLATE: {"state": "closed"}}):
             with patch("consumer.extensions.biffo.core_wait._core_version", return_value=None):
                 self.assertFalse(waiting.is_met(TEMPLATE, REPO))
+
+
+class CoreVersionReadFailureTest(unittest.TestCase):
+    """Only a real HTTP 404 means the repo has no biffo.core.json; any other failed read fails closed."""
+
+    def _read(self, stderr, stdout=""):
+        failed = subprocess.CompletedProcess([], 1, stdout, stderr)
+        with patch("consumer.waiting._gh", return_value=failed):
+            return core_wait._core_version("o/r1404")
+
+    def test_a_transient_error_quoting_a_404_url_is_unreadable(self):
+        stderr = 'Get "https://api.github.com/repos/o/r1404/contents/biffo.core.json": dial tcp: i/o timeout'
+        self.assertIsNone(self._read(stderr))
+        failed = subprocess.CompletedProcess([], 1, "", stderr)
+        with patch("consumer.waiting._gh", return_value=failed):
+            found = core_wait.core_wait_reason("o/r1404", TEMPLATE, {"state": "closed", "is_pr": False})
+        self.assertIn("could not read the core version", found[0])
+
+    def test_404_or_not_found_text_without_the_status_is_unreadable(self):
+        self.assertIsNone(self._read("dial tcp: lookup api.github.com: Not Found"))
+        self.assertIsNone(self._read("gh: Server Error (HTTP 502)", '{"request_id": "404"}'))
+
+    def test_a_real_http_404_is_not_an_instance(self):
+        self.assertIs(self._read("gh: Not Found (HTTP 404)"), waiting.NOT_FOUND)
 
 
 class OpenPostMergeTemplateTargetTest(unittest.TestCase):

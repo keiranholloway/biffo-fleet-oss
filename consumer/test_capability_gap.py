@@ -44,6 +44,9 @@ class CapabilityGapTest(unittest.TestCase):
         q = patch("consumer.capability_gap.env_for", return_value={})
         q.start()
         self.addCleanup(q.stop)
+        q = patch("consumer.poll._is_waiting", return_value=False)  # its label read (gh) is not the subject
+        q.start()
+        self.addCleanup(q.stop)
 
     def test_five_threads_one_issue_plus_instance_comments(self):
         results = []

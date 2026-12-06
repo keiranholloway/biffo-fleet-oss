@@ -11,6 +11,7 @@ import re
 from consumer import config as _config
 from consumer.branding import PRODUCT_NAME
 from consumer import waiting as w
+from consumer.reads import COULD_NOT_READ
 
 TEMPLATE_REPO_NAME = _config.get().template_repo_name  # [repos] template, without its owner
 RELEASE_TAG_PREFIX = "core-v"
@@ -44,14 +45,13 @@ def _is_template(repo: str) -> bool:
 
 
 def _core_version(repo: str):
-    """The `version` field of the instance's biffo.core.json on its default branch. NOT_FOUND when the repo has no such
-    file (it is not an instance), None when it cannot be read."""
+    """The `version` field of the instance's biffo.core.json on its default branch. NOT_FOUND only on a real HTTP 404:
+    the repo has no such file (it is not an instance). None when it cannot be read."""
     result = w._gh(repo, ["api", f"repos/{repo}/contents/{BIFFO_CORE_FILE}"])
     if result is None:
         return None
     if result.returncode != 0:
-        return NOT_FOUND if "404" in (result.stderr or "") + (result.stdout or "") or "Not Found" in (
-            result.stderr or "") else None
+        return NOT_FOUND if w._HTTP_404_RE.search(result.stderr or "") else None
     try:
         import base64
 
@@ -66,7 +66,7 @@ def _core_version(repo: str):
 def _open_post_merge(target: Target, info: dict) -> bool:
     """True for an open issue in the post-merge wait: its fix is merged and it stays open until that is released."""
     return (not info["is_pr"] and info["state"] != "closed" and w.STATE_WAITING in info["labels"]
-            and (w.find_record(w.Item(*target))[1] or {}).get("reason") == w.POST_MERGE_REASON)
+            and (w.as_unknown(w.find_record(w.Item(*target))[1]) or {}).get("reason") == w.POST_MERGE_REASON)
 
 
 def _template_commits(target: Target, info: dict) -> list[str] | None:
@@ -75,13 +75,16 @@ def _template_commits(target: Target, info: dict) -> list[str] | None:
     referencing-PR commits (None when there are none: the fix is not merged, so it is not met)."""
     repo, number = target
     if info["state"] != "closed" and not info["is_pr"]:
-        return w._merged_referencing_pr_commits(repo, number) or None
+        merged = w._merged_referencing_pr_commits(repo, number)
+        return None if merged is w.COULD_NOT_READ else merged or None  # unread: not met, never "delivered nothing"
     if info["is_pr"]:
         pr = w._gh_json(repo, ["api", f"repos/{repo}/pulls/{number}"])
         if not isinstance(pr, dict):
             return None
         return [str(pr["merge_commit_sha"])] if pr.get("merged_at") and pr.get("merge_commit_sha") else []
     shas = w._merged_referencing_pr_commits(repo, number)
+    if shas is w.COULD_NOT_READ:
+        return None
     if shas:
         return shas
     events = w._gh_json(repo, ["api", f"repos/{repo}/issues/{number}/events"])
@@ -156,18 +159,30 @@ def post_merge_met(waiter: str | None, target: Target, info: dict, shas: list[st
     return any(_in_published_release(target[0], sha) for sha in shas)
 
 
-def _core_upgrade_target(repo: str) -> Target | None:
-    """The instance's open core-staleness issue, else its open core-upgrade PR: the upgrade that is open or queued."""
+def _core_upgrade_target(repo: str):
+    """The instance's open core-staleness issue, else its open core-upgrade PR: the upgrade that is open or queued.
+    None when there is none. COULD_NOT_READ when the open PRs could not be read: never "none", which files a
+    staleness issue beside an upgrade that may be open."""
     from consumer.extensions.biffo import core_upgrade
 
     stale = core_upgrade.open_staleness_issue(repo)
+    if stale is COULD_NOT_READ:  # not "none": no staleness issue is filed beside one that may be open
+        w.log(f"waiting: could not read the open staleness issues of {repo}: no core upgrade filed")
+        return COULD_NOT_READ
     if stale is not None:
         return repo, stale
     from consumer.open_pr_dependency import list_open_prs
 
-    pr = next((p["number"] for p in list_open_prs(repo) if core_upgrade.is_upgrade_branch(p.get("headRefName"))), None)
+    listing = list_open_prs(repo)
+    if listing is COULD_NOT_READ:
+        w.log(f"waiting: could not read the open PRs of {repo}: no core upgrade filed")
+        return COULD_NOT_READ
+    pr = next((p["number"] for p in listing if core_upgrade.is_upgrade_branch(p.get("headRefName"))), None)
     if pr is not None and core_upgrade.supersede_stuck_upgrade(repo, {int(pr)}) is not None:
         stale = core_upgrade.open_staleness_issue(repo)  # superseded: the staleness issue (opened if need be) is the upgrade
+        if stale is COULD_NOT_READ:
+            w.log(f"waiting: could not read the open staleness issues of {repo}: no core upgrade filed")
+            return COULD_NOT_READ
         return (repo, stale) if stale is not None else None
     return (repo, int(pr)) if pr is not None else None
 
@@ -243,7 +258,9 @@ def _core_wait(item, rec: dict, unmet: list[Target]) -> str:
                 w.update_record(item, core_wait=None)
         if needed:
             current = _core_upgrade_target(item.repo)
-            if current is None:
+            if current is COULD_NOT_READ:  # nothing is filed over an upgrade that may be open
+                current = None
+            elif current is None:
                 number = _file_staleness_issue(item.repo)
                 current = (item.repo, number) if number is not None else None
                 if current is not None:
@@ -265,6 +282,11 @@ def on_upstream_wait_met(item, rec: dict) -> str | None:
     from consumer.extensions.biffo import core_upgrade
 
     stale = core_upgrade.open_staleness_issue(item.repo)
+    if stale is COULD_NOT_READ:  # not "none": the closer would re-run beside an upgrade the change rides on
+        from consumer import retry
+
+        retry.failed(item, "its repo's core-staleness issues could not be read")
+        return "its core-staleness issues could not be read: left waiting, retried by the check pass"
     if stale is not None and stale != item.number and (item.repo, stale) not in rec["targets"]:
         return (f"waiting on core-staleness issue #{stale}"
                 if w.wait_on(item, [f"{item.repo}#{stale}"], UPSTREAM_WAIT_REASON) else "wait FAILED")

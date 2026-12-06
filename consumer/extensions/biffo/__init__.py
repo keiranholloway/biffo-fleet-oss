@@ -32,11 +32,12 @@ class BiffoExtension(Extension):
             return core_upgrade.wait_on_open_upgrade_pr(repo, number)
         return None
 
-    def run_classified(self, kind, workdir, repo, default_branch, owner_text=""):
+    def run_classified(self, kind, workdir, repo, default_branch, owner_text="", result=None, timeout=None):
         from consumer.extensions.biffo import core_upgrade
 
         if kind == KIND_CORE_UPGRADE:
-            return core_upgrade.run_upgrade(workdir, repo, default_branch, owner_text=owner_text)
+            return core_upgrade.run_upgrade(workdir, repo, default_branch, owner_text=owner_text, result=result,
+                                            timeout=timeout)
         return None
 
     def after_classified_run(self, kind, repo, number, token, full_text):

@@ -22,19 +22,23 @@ consumer/epic_state.py. All of it is event-driven, not swept:
 from __future__ import annotations
 from consumer.branding import PRODUCT_NAME
 
+import hashlib
 import sys
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 
+from consumer import no_verdict, pool, usage_limit
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import harden_agent_env, env_for
 from consumer.repos import load_enabled_repos
 from consumer.filing_failure import preserve_failed_filing
 from consumer.decision import post_decision_proposal
 from consumer.dispatch import AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, checkout_pr, cleanup, install_dependencies, read_result_text, write_dispatch_status
-from consumer.owner_comments import fetch_raw_comments, owner_input, trusted_comments
+from consumer.reads import COULD_NOT_READ
+from consumer.owner_comments import fetch_raw_comments, fleet_bot_login, is_owner_comment, owner_input, trusted_comments
 from consumer.epic_state import current_issue_labels
 from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_WAITING
 from consumer.routes import route_for
@@ -173,13 +177,17 @@ def build_planner_brief(epic_title: str, epic_body: str, workdir: Path, install_
     )
 
 
-def run_planner_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None, str]:
+def run_planner_check(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+                      result: dict | None = None) -> tuple[str | None, str]:
     """Runs consumer/runner/ (planner) and bin/extract_verdict.py planner from ORCHESTRATOR_HOME,
     exactly as run_triage_check() does for triage. Plain env_for(), not agent_env_for():
     the planner reasons from the issue's own text and the checked-out repo, not live
     infra state -- unlike the read-only verification agents (prosecutor/closer/triage),
-    CloudWatch access isn't load-bearing for proposing a milestone breakdown.
+    CloudWatch access isn't load-bearing for proposing a milestone breakdown. `timeout` overrides the
+    repo's wall-clock cap; with no token, result["cause"] names why (one of no_verdict.CAUSES).
     """
+    result = {} if result is None else result
+    timeout = timeout or agent_timeout_for(repo_full_name)
     output_path = agent_output_path("planner")
     try:
         try:
@@ -187,12 +195,14 @@ def run_planner_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[s
                 [sys.executable, "-m", "consumer.runner", "planner", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=harden_agent_env(dict(env_for(repo_full_name)), repo_full_name),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"epic: planner {kill_reason(e, agent_timeout_for(repo_full_name))}; not retrying")
+            log(f"epic: planner {kill_reason(e, timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None, killed("planner", e)
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the planner produced no output at all)"
 
         full_text = read_result_text(output_path)
@@ -202,6 +212,7 @@ def run_planner_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[s
             cwd=ORCHESTRATOR_HOME,
         )
         if extract.returncode != 0:
+            result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
         return extract.stdout.strip(), full_text
     finally:
@@ -217,7 +228,11 @@ def post_issue_comment(repo_full_name: str, issue_number: int, body: str) -> boo
 
 
 def format_needs_decision_comment(full_text: str) -> str:
+    from consumer.decision_options import ACTION_LEAD
+
     return (
+        f"{ACTION_LEAD} reply with the decision the planner's reasoning below asks for; triage runs again with "
+        "your reply.\n\n"
         f"Epic planning: **NEEDS_DECISION** -- a reserved decision has to be made before "
         f"this epic can be decomposed.\n\n"
         f"<details><summary>Full reasoning</summary>\n\n{full_text}\n\n</details>\n\n"
@@ -226,7 +241,11 @@ def format_needs_decision_comment(full_text: str) -> str:
 
 
 def format_plan_comment(full_text: str) -> str:
+    from consumer.decision_options import ACTION_LEAD
+
     return (
+        f"{ACTION_LEAD} reply **Approved** to create these milestones, or reply with a question or a change; the "
+        "planner runs again with it.\n\n"
         f"{PLAN_COMMENT_MARKER} -- reply **Approved** to create "
         f"these milestones as real issues, or comment with a question or a requested "
         f"change to leave this open.\n\n{full_text}\n\n"
@@ -237,9 +256,8 @@ def format_plan_comment(full_text: str) -> str:
 def dispatch_planner(repo_full_name: str, epic_number: int, epic_title: str, epic_body: str, default_branch: str,
                      target_repos: list[str] | None = None, amendment: str = "") -> str:
     """The epic's first transition: a new epic -> needs-human (the plan DECISION), or ->
-    needs-human with the reserved decision the planner found. No verdict at all (unusable
-    checkout, genuinely unsure) leaves the epic completely untouched, same "no verdict, no
-    action" principle triage/closure already apply to their own None tokens.
+    needs-human with the reserved decision the planner found. A run without a verdict is routed
+    by no_verdict.settle(): retried once, then the epic waits on a fleet gap.
 
     Checked BEFORE any checkout or agent dispatch: if the epic already carries a comment
     with PLAN_COMMENT_MARKER, skip entirely rather than risk a second proposal silently
@@ -266,17 +284,22 @@ def dispatch_planner(repo_full_name: str, epic_number: int, epic_title: str, epi
     write_dispatch_status(workdir, repo_full_name, epic_number, "planning")
     try:
         install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
-        token, full_text = run_planner_check(
-            workdir,
-            build_planner_brief(epic_title, epic_body, workdir, install_status, target_repos, repo_full_name,
-                                amendment, find_latest_plan_comment(repo_full_name, epic_number) or "", epic_number,
-                                open_referenced_issues(repo_full_name, f"{epic_title}\n{epic_body}"),
-                                owner_input(Item(repo_full_name, epic_number)).section()),
-            repo_full_name,
-        )
-
-        if token is None:
-            return "NONE: left untouched"
+        owner = owner_input(Item(repo_full_name, epic_number))
+        owner_text = owner.section()
+        referenced = open_referenced_issues(repo_full_name, f"{epic_title}\n{epic_body}")
+        if referenced is COULD_NOT_READ:  # advisory in the planner's brief: it plans without the open-issue list
+            referenced = {}
+        brief = build_planner_brief(epic_title, epic_body, workdir, install_status, target_repos, repo_full_name,
+                                    amendment, find_latest_plan_comment(repo_full_name, epic_number) or "", epic_number,
+                                    referenced, owner_text)
+        settled = no_verdict.settle(
+            Item(repo_full_name, epic_number, KIND_EPIC), "planner",
+            no_verdict.input_key(epic_title, epic_body, amendment, owner.inputs()),
+            lambda timeout, result: run_planner_check(workdir, brief, repo_full_name, timeout=timeout, result=result),
+            resume=no_verdict.RESUME_PLANNER)
+        token, full_text = settled.value
+        if settled.waiting:
+            return settled.waiting
 
         if token == "BOUNDS_EXTENSION_NEEDED":
             from consumer.bounds_extension import route_issue
@@ -297,6 +320,9 @@ def dispatch_planner(repo_full_name: str, epic_number: int, epic_title: str, epi
             return "PLAN: comment FAILED, state not advanced"
         phased = _advance(repo_full_name, epic_number, "planner", "PLAN")
         return f"PLAN: posted, {'labelled needs-human' if phased else 'label FAILED'}"
+    except pool.UsageLimited:
+        usage_limit.remember_targets(repo_full_name, epic_number, target_repos)  # for resume_unplanned_epics()
+        raise
     finally:
         cleanup(workdir)
 
@@ -395,10 +421,26 @@ def parse_plan_existing(text: str, epic_repo: str) -> dict[int, tuple[str, int]]
     return out
 
 
-def open_referenced_issues(epic_repo: str, text: str) -> dict[tuple[str, int], str]:
-    """{(repo, number): title} of the OPEN issues (not PRs) `text` names by `#N` or
-    `owner/repo#N`. Anything unreadable or closed is left out (fail open: no filtering).
-    """
+def _read_issue(repo: str, number: int, fields: str):
+    """The issue as a dict; None when GitHub says there is no such issue; COULD_NOT_READ for any other failure
+    (tried reads.TRIES times)."""
+    from consumer import reads
+    from consumer.closure import _issue_answer
+
+    def run():
+        try:
+            env = env_for(repo)
+        except RuntimeError:  # no credentials for the repo
+            return None
+        return _run(["gh", "issue", "view", str(number), "--repo", repo, "--json", fields], env=env)
+
+    return reads.read("epic.issue", f"{repo}#{number}", run, _issue_answer, lambda: "no credentials for the repo")
+
+
+def open_referenced_issues(epic_repo: str, text: str):
+    """{(repo, number): title} of the OPEN issues (not PRs) `text` names by `#N` or `owner/repo#N`. A closed issue,
+    or one GitHub says does not exist, is left out. COULD_NOT_READ when any referenced issue could not be read: never
+    a filter that is missing issues (milestones would then duplicate open issues)."""
     found: dict[tuple[str, int], str] = {}
     seen: set[tuple[str, int]] = set()
     enabled = load_enabled_repos() | {epic_repo}
@@ -408,14 +450,9 @@ def open_referenced_issues(epic_repo: str, text: str) -> dict[tuple[str, int], s
         if key in seen or repo not in enabled:
             continue
         seen.add(key)
-        result = _run(["gh", "issue", "view", str(key[1]), "--repo", repo, "--json", "state,title,url"],
-                      env=env_for(repo))
-        if result.returncode != 0:
-            continue
-        try:
-            data = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            continue
+        data = _read_issue(repo, key[1], "state,title,url")
+        if data is COULD_NOT_READ:
+            return COULD_NOT_READ
         if isinstance(data, dict) and data.get("state") == "OPEN" and "/pull/" not in (data.get("url") or ""):
             found[key] = data.get("title") or ""
     return found
@@ -457,8 +494,15 @@ def find_latest_plan_comment(repo_full_name: str, issue_number: int) -> str | No
     """The most recently posted comment carrying PLAN_COMMENT_MARKER, written by the fleet or an
     owner/maintainer (the biffo-feature-plan skill posts plans as the owner) -- read back
     literally: the finding IS the comment, not a re-summary of it.
+    Comments that cannot be read are never "no plan" (a second plan would replace the first, and an approval would be
+    ignored): the step is left for redelivery (pool.RecordUnread).
     """
     comments = fetch_raw_comments(repo_full_name, issue_number)
+    if comments is None:
+        from consumer import pool
+
+        pool.defer(f"{repo_full_name}#{issue_number}: its comments could not be read, so its plan is unknown",
+                   pool.RecordUnread)
     for comment in reversed(trusted_comments(comments, owners=True)):
         body = comment.get("body") or ""
         if PLAN_COMMENT_MARKER in body:
@@ -485,8 +529,11 @@ def create_milestone_issues(
     fully-qualified `Part of owner/repo#<epic>` (a bare `#N` would name an unrelated issue
     in the target repo); same-repo milestones keep the plain `Part of #N`. A `Depends-on`
     between milestones, in the same repo or across repos, becomes a recorded wait of the new
-    issue on the earlier one (wait_on). A target that is neither the epic's repo nor an
-    enabled repo is refused (counted as not created, preserved like any failed filing).
+    issue on the earlier one (wait_on). An owner-only milestone depends on every earlier
+    milestone with code to build when it names none, carries its dependencies in its body (its
+    `opened` event can arrive before the wait is recorded) and waits until they close. A target
+    that is neither the epic's repo nor an enabled repo is refused (counted as not created,
+    preserved like any failed filing).
 
     Returns only what was actually created, in order: a plain int for a milestone in the
     epic's own repo, an `owner/repo#N` string for one in another repo (a bare number would
@@ -497,6 +544,9 @@ def create_milestone_issues(
     repos = repos or {}
     refs_by_position: dict[int, tuple[str, int]] = {}
     existing = existing or {}
+    from consumer import owner_only  # lazy: it imports the closure pipeline, which imports this module
+
+    owner_positions = {p for p, (_, b) in enumerate(milestones, start=1) if owner_only.is_owner_only(b)}
     for position, (title, body) in enumerate(milestones, start=1):
         if position in existing:
             refs_by_position[position] = existing[position]
@@ -512,7 +562,14 @@ def create_milestone_issues(
             continue
         env = env_for(target)
         parent = f"#{epic_number}" if target == repo_full_name else f"{repo_full_name}#{epic_number}"
-        full_body = f"Part of {parent}\n\n{body}"
+        wanted = dependencies.get(position, [])
+        if position in owner_positions and not wanted:
+            wanted = [p for p in range(1, position) if p not in owner_positions]
+        # A dependency whose own issue failed to create has no number, and is skipped.
+        refs = [ref for ref in (refs_by_position.get(d) for d in wanted) if ref]
+        deps = [f"{ref[0]}#{ref[1]}" for ref in refs]
+        depends = f"Depends-on: {', '.join(deps)}\n\n" if deps and position in owner_positions else ""
+        full_body = f"Part of {parent}\n\n{depends}{body}"
         args = ["gh", "issue", "create", "--repo", target, "--title", title, "--body", full_body]
         result = _run(args, env=env)
         if result.returncode != 0:
@@ -523,14 +580,13 @@ def create_milestone_issues(
             number = int(match.group(1))
             created.append(number if target == repo_full_name else f"{target}#{number}")
             refs_by_position[position] = (target, number)
-            # Sibling dependencies become a recorded wait right after creation. A dependency
-            # whose own issue failed to create has no number, and is skipped.
-            deps = [f"{ref[0]}#{ref[1]}" for ref in (refs_by_position.get(d) for d in dependencies.get(position, [])) if ref]
-            if deps:
+            # Sibling dependencies become a recorded wait right after creation.
+            if deps and position in owner_positions:
+                owner_only.wait_for_dependencies(Item(target, number), refs)
+            elif deps:
                 from consumer import waiting
-                from consumer.transition import Item
 
-                waiting.wait_on(Item(target, number), deps, f"milestone {position} of {parent}")
+                waiting.wait_or_keep(Item(target, number), deps, f"milestone {position} of {parent}")
     return created
 
 
@@ -543,18 +599,12 @@ def format_active_comment(created: list[int | str]) -> str:
     )
 
 
-def _issue_text(repo_full_name: str, issue_number: int) -> str:
-    try:
-        result = _run(["gh", "issue", "view", str(issue_number), "--repo", repo_full_name, "--json", "title,body"],
-                      env=env_for(repo_full_name))
-    except RuntimeError:  # no credentials: fail open, no duplicate filtering
-        return ""
-    if result.returncode != 0:
-        return ""
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return ""
+def _issue_text(repo_full_name: str, issue_number: int):
+    """The issue's title and body; "" when GitHub says there is no such issue. COULD_NOT_READ when it could not be
+    read: never "no text", which files milestones without the duplicate filter or the owner's blocks."""
+    data = _read_issue(repo_full_name, issue_number, "title,body")
+    if data is COULD_NOT_READ:
+        return COULD_NOT_READ
     return f"{data.get('title') or ''}\n{data.get('body') or ''}" if isinstance(data, dict) else ""
 
 
@@ -562,11 +612,16 @@ PHASE_PLAN = "plan"
 
 
 def has_milestones(repo_full_name: str, epic_number: int) -> bool:
-    """True once the epic's milestones exist: its record holds their conditions (process_plan_approval())."""
-    from consumer import waiting
+    """True once the epic's milestones exist: its record holds their conditions (process_plan_approval()). A wait
+    on a no-verdict gap is not a milestone. A record that cannot be read is never "no milestones" (an owner comment
+    would re-plan an epic whose milestones are filed): the step is left for redelivery (pool.RecordUnread)."""
+    from consumer import pool, waiting
 
     _, rec = waiting.find_record(Item(repo_full_name, epic_number))
-    return bool((rec or {}).get("targets"))
+    if waiting.unknown(rec):
+        pool.defer(f"{repo_full_name}#{epic_number}: its record could not be read, so its milestones are unknown",
+                   pool.RecordUnread)
+    return bool(set((rec or {}).get("targets") or []) - no_verdict.gap_targets(rec))
 
 
 def epic_decision_phase(repo_full_name: str, epic_number: int) -> str | None:
@@ -630,10 +685,16 @@ def process_plan_approval(repo_full_name: str, epic_number: int) -> str:
 
     existing = parse_plan_existing(plan_comment, repo_full_name)
     epic_text = _issue_text(repo_full_name, epic_number)
+    if epic_text is COULD_NOT_READ:  # milestones are never filed without the duplicate filter or the owner's blocks
+        pool.defer(f"{repo_full_name}#{epic_number}: the epic could not be read, so its plan is not approved yet",
+                   pool.RecordUnread)
     if epic_text:
         milestones = _restore_owner_blocks(milestones, epic_text, repo_full_name, epic_number)
-        for position, ref in duplicate_milestone_positions(
-                milestones, open_referenced_issues(repo_full_name, epic_text)).items():
+        referenced = open_referenced_issues(repo_full_name, epic_text)
+        if referenced is COULD_NOT_READ:
+            pool.defer(f"{repo_full_name}#{epic_number}: an issue its plan names could not be read, so its "
+                       "milestones cannot be checked for duplicates", pool.RecordUnread)
+        for position, ref in duplicate_milestone_positions(milestones, referenced).items():
             existing.setdefault(position, ref)
     created = create_milestone_issues(
         repo_full_name, epic_number, milestones, parse_plan_dependencies(plan_comment),
@@ -645,8 +706,8 @@ def process_plan_approval(repo_full_name: str, epic_number: int) -> str:
         return "milestone creation failed for all of them: left untouched"
 
     post_issue_comment(repo_full_name, epic_number, format_active_comment(created))
-    waited = waiting.wait_on(Item(repo_full_name, epic_number, KIND_EPIC), [*created, *existing.values()],
-                             f"milestones of {repo_full_name}#{epic_number}")
+    waited = waiting.wait_or_keep(Item(repo_full_name, epic_number, KIND_EPIC), [*created, *existing.values()],
+                                  f"milestones of {repo_full_name}#{epic_number}")
     return f"created {len(created)} milestone(s) {created}, {'waiting on them' if waited else 'wait FAILED'}"
 
 
@@ -656,41 +717,255 @@ def check_epic_completion(repo_full_name: str, epic_number: int) -> str:
     """A `waiting` epic whose milestones have all met their conditions: the closer checks the epic's own body and
     Done-when (run_epic_closure()). Reads the conditions from the epic's own record, never a search.
     waiting.recheck() calls this whenever any milestone changes, so it is re-checked event-driven for as long as
-    the epic stays `waiting`."""
-    from consumer import waiting
-
+    the epic stays `waiting`. A closer that ended without a verdict is routed by consumer/no_verdict.py (one retry,
+    then a wait on a fleet gap) and is not run again on the same inputs (closer_inputs())."""
     labels = current_issue_labels(repo_full_name, epic_number)
     if labels is None:
         return "could not read current labels: left untouched"
     if STATE_WAITING not in labels:
         return "not waiting: left untouched"
-    _, rec = waiting.find_record(Item(repo_full_name, epic_number))
-    targets = (rec or {}).get("targets", [])
-    if not targets:
+    from consumer import lease
+
+    # Held from reading the count to recording it, retry included, so two re-checks never both run the closer.
+    with lease.hold(lease.epic_completion_lease(repo_full_name, epic_number)) as held:
+        if not held:
+            return CLOSURE_RUNNING
+        return _complete_epic(Item(repo_full_name, epic_number, KIND_EPIC))
+
+
+def _complete_epic(item: Item) -> str:
+    # lazy: both import modules that import this one
+    from consumer import no_verdict, waiting
+
+    _, rec = waiting.find_record(item)
+    rec = waiting.as_unknown(rec)
+    if _only_timed_wait(rec):
+        return _run_timed_closure(item, rec)
+    entry, _ = no_verdict.entry_of(rec, "closer")
+    milestones = _epic_work(rec)
+    # With a closer's run counted here, a record holding only checks has had its closer: it is due again.
+    if (not milestones and not entry) or _held_for_resume(rec):
         # Zero recorded milestones is never read as "complete by default".
         return "no milestones recorded: left untouched"
-    unmet = [t for t in targets if not waiting.is_met(t)]
+    unmet = [t for t in milestones if not waiting.is_met(t)]
     if unmet:
         return f"{len(unmet)} milestone(s) still open: left untouched"
-    return f"all {len(targets)} milestone(s) closed: {run_epic_closure(repo_full_name, epic_number)}"
+    key, held = _gate_closer(item, rec, milestones)
+    if key is None:
+        return held
+    return f"all {len(milestones)} milestone(s) closed: {_run_counted_closure(item, key)}"
+
+
+def _epic_work(rec: dict | None) -> list[tuple[str, int]]:
+    """The targets of an epic's record its closer waits for and judges: not the closer's own no-verdict gap, unless
+    another agent's runs still wait on it (no_verdict.held_by_another()), nor another agent's that a changed input
+    has released (no_verdict.is_released()) although it is still open."""
+    from consumer import no_verdict
+
+    _, gap = no_verdict.entry_of(rec, "closer")
+    if gap and no_verdict.held_by_another(rec, gap):
+        gap = None
+    return [t for t in (rec or {}).get("targets") or [] if t != gap and not no_verdict.is_released(rec, t)]
+
+
+def _only_timed_wait(rec: dict | None) -> bool:
+    """True for a milestone-less epic whose record waits on nothing but a timed re-check (waiting.wait_until()). Not
+    a deploy wait: the closer does not run before that deploy."""
+    from consumer import deploy_gate  # lazy: it imports closure
+
+    rec = rec or {}
+    return bool(rec.get("recheck_at")) and not rec.get("targets") and not rec.get("checks") \
+        and deploy_gate.parse_wait_reason(rec.get("reason")) is None
+
+
+def _run_timed_closure(item: Item, rec: dict) -> str:
+    """The epic's counted closer, once its timed re-check is due; the caller holds the completion lease. `recheck_at`
+    goes only after the closer has run, so a run that was deferred, raised or was cut off is retried by the next
+    check pass. A wait the closer recorded itself, a new timed one included, is left as it wrote it."""
+    from consumer import waiting
+
+    due = rec["recheck_at"]
+    if time.time() < due:
+        return "still waiting until its timed re-check"
+    key, why_not = _gate_closer(item, rec, [])
+    outcome = why_not if key is None else _run_counted_closure(item, key)
+    if closure_ran(outcome):
+        view = waiting.current_issue_view(item.repo, item.number)
+        if view is not None and (view[0] or STATE_WAITING not in view[1]):
+            waiting._clear(item, met=True)
+        elif (waiting.as_unknown(waiting.find_record(item)[1]) or {}).get("recheck_at") == due:
+            waiting.keep_record(item, expect={"recheck_at": due}, recheck_at=None)
+    return f"timed re-check due: {outcome}"
+
+
+def run_counted_epic_closure(repo_full_name: str, epic_number: int) -> str:
+    """The epic's closer for a run outside the completion check (a stalled wait's release, an owner comment, a spent
+    timed wait): counted and routed under the same closer_inputs() fingerprint, under the same lease, so neither
+    that run nor the next completion check repeats a closer that ended without a verdict twice on unchanged inputs.
+    The caller decides that the closer is due. closure_ran() is False for the outcome when it, or its retry, did not
+    run or its wait could not be recorded: the caller keeps whatever brings it back."""
+    from consumer import lease, no_verdict, waiting
+
+    with lease.hold(lease.epic_completion_lease(repo_full_name, epic_number)) as held:
+        if not held:
+            return CLOSURE_RUNNING
+        item = Item(repo_full_name, epic_number, KIND_EPIC)
+        _, rec = waiting.find_record(item)
+        rec = waiting.as_unknown(rec)
+        if (rec or {}).get("no_verdict"):  # no re-check ran first: another agent's changed input ends its wait here
+            rec = no_verdict.reopen_changed(item, rec)
+        key, why_not = _gate_closer(item, rec, _epic_work(rec))
+        return why_not if key is None else _run_counted_closure(item, key)
+
+
+def _gate_closer(item: Item, rec: dict | None, milestones: list[tuple[str, int]]) -> tuple[str | None, str]:
+    """(the fingerprint to run the epic's closer on, ""), or (None, why it is not run). A wait on a no-verdict gap
+    that a changed input has ended is dropped here: the closer's own, and on an epic with milestones another agent's
+    (a verifier or decider the closer's run led to), which that run is the step for. While another agent's runs on
+    unchanged inputs still wait on an open gap (no_verdict.held_by_another()), the closer is not run and no wait is
+    dropped."""
+    from consumer import no_verdict, waiting
+
+    targets = (rec or {}).get("targets") or []
+    for repo, number in targets:
+        if no_verdict.held_by_another(rec, (repo, number)):
+            return None, (f"another agent ended without a verdict on unchanged inputs: the closer is not run until "
+                          f"one changes or {repo}#{number} closes")
+    entry, gap = no_verdict.entry_of(rec, "closer")
+    # That count's input is not closer_inputs(), so comparing the two would read as a change.
+    if _held_for_resume(rec) and gap in targets and no_verdict.runs_on(item, "closer", entry.get("input") or ""):
+        return None, f"the closer ended without a verdict: not run again until {gap[0]}#{gap[1]} closes"
+    key = closer_inputs(item.repo, item.number, milestones)
+    if key is None:
+        return None, CLOSURE_INPUTS_UNREAD
+    runs = no_verdict.runs_on(item, "closer", key)  # the record may hold no entry for runs this process counted
+    if entry.get("input") == key and gap in targets:
+        if runs >= 2 or not waiting.is_met(gap):
+            return None, (f"the closer ended without a verdict on these inputs: not run again until one changes "
+                          f"(waiting on {gap[0]}#{gap[1]})")
+    elif runs >= 2:  # the wait on the gap was never recorded: record it, without running the closer
+        return None, _route_no_verdict(item, no_verdict.NO_VERDICT_LINE, key)
+    ended = [gap] if gap in targets else []
+    if set(targets) - no_verdict.gap_targets(rec):  # with no milestones, no_verdict.resume_step() needs the target
+        ended += [t for t in targets if t != gap and no_verdict.is_released(rec, t)]
+    for target in ended:
+        if not waiting.drop_target_wait(item, target, f"milestones of {item.repo}#{item.number}"):
+            return None, CLOSURE_GAP_KEPT
+    return key, ""
+
+
+def _held_for_resume(rec: dict | None) -> bool:
+    """True for an epic with no milestones whose closer's runs without a verdict no_verdict.settle() counted (a new
+    epic's cold closure check, an owner comment): such an entry records the step to take when its gap closes
+    (`resume`, no_verdict.resume_step()), which one counted here never does."""
+    from consumer import no_verdict
+
+    entry, _ = no_verdict.entry_of(rec, "closer")
+    return bool(entry.get("resume")) and not set((rec or {}).get("targets") or []) - no_verdict.gap_targets(rec)
+
+
+def closer_inputs(repo_full_name: str, epic_number: int, milestones: list[tuple[str, int]]) -> str | None:
+    """A fingerprint of what the epic's closer judges: the default branch's head, the epic's title and body, the
+    owner's comments on it, and when each milestone or blocker closed. Only GitHub's own state goes in, so a poller
+    restart never changes it. None when any of it cannot be read."""
+    from consumer import waiting
+
+    head = waiting._gh_json(repo_full_name, ["api", f"repos/{repo_full_name}/commits/HEAD"])
+    epic = waiting._gh_json(repo_full_name, ["api", f"repos/{repo_full_name}/issues/{epic_number}"])
+    try:
+        comments = fetch_raw_comments(repo_full_name, epic_number)
+    except (RuntimeError, OSError):  # no credentials, gh not runnable
+        comments = None
+    if not isinstance(head, dict) or not head.get("sha") or not isinstance(epic, dict) or comments is None:
+        return None
+    closed = []
+    for repo, number in sorted(milestones):
+        target = waiting._gh_json(repo, ["api", f"repos/{repo}/issues/{number}"])
+        if not isinstance(target, dict):
+            return None
+        closed.append([repo.lower(), number, target.get("closed_at")])
+    bot = fleet_bot_login(repo_full_name)
+    inputs = [head["sha"], epic.get("title"), epic.get("body"),
+              [[c.get("id"), c.get("body")] for c in comments if is_owner_comment(c, bot)], closed]
+    return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+
+
+def _run_counted_closure(item: Item, key: str) -> str:
+    """run_epic_closure() on the inputs `key`: a run that ends without a verdict is counted and routed."""
+    from consumer import no_verdict
+    from consumer.closure import watching_closer
+
+    with watching_closer(no_verdict.run_timeout(item, "closer", key)) as run:
+        outcome = run_epic_closure(item.repo, item.number)
+    if not closure_ran(outcome):
+        return outcome
+    if run.cause is None:
+        no_verdict.forget(item, "closer")
+        return outcome
+    routed = _route_no_verdict(item, run.cause, key)
+    return f"{outcome}; {routed}" if closure_ran(routed) else routed
+
+
+def _route_no_verdict(item: Item, cause: str, key: str) -> str:
+    from consumer import no_verdict, pool
+
+    retried: list[str] = []
+    try:
+        routed = no_verdict.after_no_verdict(
+            item, "closer", cause, key, lambda: retried.append(_run_counted_closure(item, key)))
+    except pool.RecordUnread:
+        pool.clear_deferred()
+        return CLOSURE_UNREAD
+    except pool.AgentDeferred:  # nothing could be recorded: the next check pass comes back to it
+        pool.clear_deferred()
+        return CLOSURE_UNRECORDED
+    if retried and not closure_ran(retried[0]):  # the retry never ran: its own outcome says why
+        return retried[0]
+    return ", ".join([routed.detail, *retried])
 
 
 CLOSURE_RUNNING = "its closure check is already running"
 CLOSURE_DEFERRED = "deferred (the poller is draining), runs again at the startup re-check"
+CLOSURE_USAGE_LIMITED = "deferred (usage limit), runs again after the pause"
+CLOSURE_UNREAD = "deferred (a read failed), runs again on redelivery or the next check pass"
+CLOSURE_INPUTS_UNREAD = "could not read the closer's inputs: left untouched"
+CLOSURE_GAP_KEPT = "could not drop the wait on the no-verdict gap: left untouched"
+CLOSURE_UNRECORDED = "the wait on a fleet gap could not be recorded, retried on the next check pass"
 
 
 def closure_ran(outcome: str) -> bool:
-    """False when run_epic_closure()'s `outcome` says the closer did not run."""
+    """False when the `outcome` of run_epic_closure() or run_counted_epic_closure() says the closer did not run, or
+    (counted) that its retry did not or its wait could not be recorded."""
     from consumer.closure import CLOSURE_NOT_READ
 
-    return outcome not in (CLOSURE_RUNNING, CLOSURE_DEFERRED, CLOSURE_NOT_READ)
+    return outcome not in (CLOSURE_RUNNING, CLOSURE_DEFERRED, CLOSURE_USAGE_LIMITED, CLOSURE_UNREAD,
+                           CLOSURE_NOT_READ, CLOSURE_INPUTS_UNREAD, CLOSURE_GAP_KEPT, CLOSURE_UNRECORDED)
+
+
+def closer_judged(outcome: str) -> bool:
+    """True when the closer's run left the item somewhere that moves it: it reached a verdict, or its runs without
+    one used up the gate's retry and the item now waits on the fleet gap. A run killed, timed out or with no verdict
+    line ends `NONE: left open` (closure.py), and a run the no-verdict gate refused says it ended without a verdict:
+    neither judged anything, so a caller must leave the item and its wait as they were, for the retry to pick up.
+    A counted run's retry is joined to the first run's outcome (_route_no_verdict()), and it is the last run that
+    judges: only what follows the last no_verdict.RETRIED marker is read, so a first run without a verdict does not
+    hide a retry that reached one (which has forgotten the count: the closer would run again for nothing)."""
+    if not closure_ran(outcome):
+        return False
+    from consumer import no_verdict  # lazy
+
+    last = outcome.rpartition(f"{no_verdict.RETRIED}, ")[2]
+    if "waiting on fleet gap" in last:
+        return True
+    return not last.startswith("NONE:") and "ended without a verdict" not in last
 
 
 def run_epic_closure(repo_full_name: str, epic_number: int) -> str:
     """The closure check on the epic itself (closure.recheck_closure(): the verifier first for live items, then the
     closer), under the epic's closure lease so it never runs twice at once. Its record is kept: a gap adds a
     milestone to it, and an outcome that parks the epic leaves the milestones recorded, so an owner comment re-runs
-    this check rather than re-planning. A draining poller defers it; the startup re-check runs it again."""
+    this check rather than re-planning. A draining poller defers it; the startup re-check runs it again. A usage limit
+    defers it as CLOSURE_USAGE_LIMITED: a caller holding an event no re-check would repeat must defer that too."""
     from consumer import lease, pool
     from consumer.closure import recheck_closure
 
@@ -699,6 +974,12 @@ def run_epic_closure(repo_full_name: str, epic_number: int) -> str:
             return CLOSURE_RUNNING
         try:
             return recheck_closure(repo_full_name, epic_number)
+        except pool.UsageLimited:
+            pool.clear_deferred()
+            return CLOSURE_USAGE_LIMITED
+        except pool.RecordUnread:
+            pool.clear_deferred()
+            return CLOSURE_UNREAD
         except pool.AgentDeferred:
             pool.clear_deferred()
             return CLOSURE_DEFERRED
@@ -720,8 +1001,8 @@ def file_gap_milestone(repo_full_name: str, epic_number: int, title: str, body: 
         f"{source} found missing work -- filed {links} as a milestone and returning this epic to `waiting`.\n\n"
         f"(via {PRODUCT_NAME}'s epic completion check)",
     )
-    waited = waiting.wait_on(Item(repo_full_name, epic_number, KIND_EPIC), created,
-                             f"gap milestone of {repo_full_name}#{epic_number}")
+    waited = waiting.wait_or_keep(Item(repo_full_name, epic_number, KIND_EPIC), created,
+                                  f"gap milestone of {repo_full_name}#{epic_number}")
     return f"gap milestone {created} filed, {'waiting on it' if waited else 'wait FAILED'}"
 
 

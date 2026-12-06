@@ -34,11 +34,21 @@ class _Harness(unittest.TestCase):
         patch("consumer.implement.route_to_open_pr", new=lambda *a, **k: None).start()
         patch("consumer.triage.route_to_open_pr", new=lambda *a, **k: None).start()
         patch("consumer.triage.owner_input", return_value=OwnerInput([], "")).start()
+        patch("consumer.triage.epic_issue_labels", return_value=set()).start()  # unreadable labels now defer
         patch("consumer.escalate.post_issue_comment").start()
         self.addCleanup(patch.stopall)
 
 
 class JudgementTest(_Harness):
+    def setUp(self):
+        super().setUp()
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def _implementer(self, token, pr=(None, "x")):
         with patch("consumer.implement.checkout_new_branch", return_value=(Path("/tmp/w"), "b")), \
                 patch("consumer.implement.run_implement", return_value=(token, "text")), \

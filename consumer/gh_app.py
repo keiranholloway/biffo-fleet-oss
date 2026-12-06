@@ -39,7 +39,8 @@ INSTALLATIONS = dict(_cfg.installations)
 DISCOVERY_TTL = 3600
 # checks/administration read: without them decide() could not read check results or branch
 # protection, both lookups failed open as "pending", and for about 15 hours no red PR reached
-# the builder. Refuse to start instead.
+# the builder. Refuse to start instead. (security_events read, "Code scanning alerts", is not required: without it
+# the CodeQL gate fails closed and holds the merge, and `doctor` reports it. One gate's permission stops no fleet.)
 REQUIRED_PERMISSIONS = {"workflows": "write", "checks": "read", "administration": "read", "actions": "write"}
 _LEVEL = {"read": 1, "write": 2}
 READONLY_PERMISSIONS = {

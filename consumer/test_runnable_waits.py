@@ -39,6 +39,8 @@ class Gh:
 
             return ok({"workflow_runs": [{"created_at": datetime.now(timezone.utc).isoformat(), "head_sha": RUN_HEAD}]
                        if self.posted else []})
+        if path == f"repos/o/r/actions/workflows/{self.file}":
+            return ok({"state": "active"})
         if path == "repos/o/r":
             return ok({"default_branch": "dev"})
         if "/branches/dev" in path:
@@ -166,6 +168,8 @@ class AncestorGh(Gh):
                 return ok({"parents": [{"sha": parent}]})
         if path == f"repos/o/r/commits/{OLDER}":
             return ok({"parents": [{"sha": "0" * 40}]})
+        if path == f"repos/o/r/commits/{'0' * 40}":  # the root commit: the walk's history ends here
+            return ok({"parents": []})
         if path == f"repos/o/r/compare/{DOCS}...dev":
             return ok({"status": "identical"})
         if path == f"repos/o/r/compare/{ANC}...{DOCS}":

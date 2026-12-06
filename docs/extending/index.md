@@ -22,7 +22,7 @@ importing them.
 |---|---|---|
 | Issue classifiers | `classify_issue(repo, title, body)` | A kind string for an issue needing special handling, else `None`. |
 | | `wait_before_implement(kind, repo, number)` | An outcome when the classified issue must wait instead of being implemented. |
-| | `run_classified(kind, workdir, repo, default_branch, owner_text)` | `(token, full_text, branch)` replacing the normal implementer run. |
+| | `run_classified(kind, workdir, repo, default_branch, owner_text, result, timeout)` | `(token, full_text, branch)` replacing the normal implementer run. |
 | | `after_classified_run(kind, repo, number, token, full_text)` | An outcome when the run's result puts the issue into a wait. |
 | | `triage_bounce(repo, number, body, ask, full_text)` | An outcome when a not-ready issue is sent back to its source. |
 | Wait-reason providers | `wait_reason(waiter_repo, target, info)` | `(reason, needed release)` when a closed target is not yet effective for the waiter. |

@@ -4,11 +4,12 @@ Same "no vague/uncertain token, every token is a confirmed specific finding" dis
 as verdict/triage_tokens.py -- PLAN is only ever a real, ordered breakdown, never a shrug
 with milestones invented to have something to show; NEEDS_DECISION is only ever a
 confirmed, specific reserved decision, quoted from the epic's own text.
+BOUNDS_EXTENSION_NEEDED, the third token, means the breakdown needs something outside
+fleet-bounds.yml; it becomes a DECISION for the owner (consumer/bounds_extension.py).
 
-Two tokens, not three: same reasoning as triage_tokens.py -- a genuinely uncertain run
-(ran out of effort, unusable checkout) writes no VERDICT line at all and is left
-completely alone, not forced into either bucket. The planner never records its own
-verdict; consumer/epic.py's dispatch_planner() reads it back and acts.
+There is no "unsure" token: a run that could not finish (ran out of effort, unusable checkout)
+writes no VERDICT line, which the fleet counts as unfinished (consumer/no_verdict.py). The planner
+never records its own verdict; consumer/epic.py's dispatch_planner() reads it back and acts.
 """
 from __future__ import annotations
 

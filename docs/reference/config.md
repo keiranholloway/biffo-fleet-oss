@@ -7,11 +7,13 @@ The operator config is a TOML file: `$BIFFO_FLEET_CONFIG`, default `~/.config/bi
 | Key | Description |
 |---|---|
 | `agents.heavy_hook_repos` | Repos whose pre-push hook legitimately runs for minutes. |
+| `agents.max_consecutive_rebases` | Rebases of one PR the rebaser may resolve in a row before the PR waits on the merge order (default 5, at least 1). |
 | `agents.timeouts` | Table of `owner/repo = seconds`: per-repo agent wall-clock cap (default 600). |
 | `app.bot_user_id` | Numeric user ID of the bot (`GET /users/<slug>[bot]`), used for the commit email. |
 | `app.id` | Numeric App ID of your GitHub App. |
 | `app.key_path` | Path of the App's private key (PEM, mode 0600). |
 | `app.slug` | The App's slug; the bot acts as `<slug>[bot]`. |
+| `aws.dashboard_bucket` | S3 bucket the poller writes the public usage-limit status (`fleet-status.json`) to; unset, nothing is published. |
 | `aws.edge_lambda_name` | Name of the edge webhook-forwarder Lambda. |
 | `aws.edge_log_group` | CloudWatch log group of that Lambda (default `/aws/lambda/<edge_lambda_name>`). |
 | `aws.ingress_url` | Public webhook URL GitHub delivers to; `biffo-fleet doctor` probes it (default unset). |
@@ -35,4 +37,5 @@ The operator config is a TOML file: `$BIFFO_FLEET_CONFIG`, default `~/.config/bi
 | `repos.enabled_file` | File with one `owner/repo` per line, read fresh each time. Used when `enabled` is not given. |
 | `repos.fleet` | The repo holding this fleet's own code: self-deploy, capability gaps, edge deploy, temp hygiene. |
 | `repos.template` | Optional upstream template repo that template-owned changes are routed to. Setting it enables the `biffo` extension unless `[extensions] enabled` says otherwise. |
+| `retries.per_item` | Retries a step gets on an item the fleet could not read or write, at the following check passes, before the item waits on a fleet-gap issue (default 3; `0` allows none). |
 | `self_deploy.restart_window_minutes` | Longest a merged fleet release waits for a moment with no agent running before the poller restarts onto it (default 60; `0` restarts after each merge). |

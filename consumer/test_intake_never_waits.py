@@ -118,7 +118,7 @@ class LivenessTests(unittest.TestCase):
         row["updatedAt"] = three_hours_ago
         with mock.patch.object(liveness, "_list", return_value=[]), \
                 mock.patch.object(liveness, "_list_prs", return_value=[row]), \
-                mock.patch.object(liveness, "repo_at_capacity", return_value=True), \
+                mock.patch.object(liveness, "in_progress_count", return_value=99), \
                 mock.patch.object(liveness.lease, "held_names", return_value=[]), \
                 mock.patch.object(liveness.lease, "held_since", return_value=None), \
                 mock.patch.object(liveness, "queue_oldest_age_seconds", return_value=None):
@@ -135,7 +135,7 @@ class LivenessTests(unittest.TestCase):
         with mock.patch.object(liveness, "queue_oldest_age_seconds", return_value=600.0), \
                 mock.patch.object(liveness, "_list", return_value=[]), \
                 mock.patch.object(liveness, "_list_prs", return_value=[]), \
-                mock.patch.object(liveness, "repo_at_capacity", return_value=True), \
+                mock.patch.object(liveness, "in_progress_count", return_value=99), \
                 mock.patch.object(liveness.lease, "held_names", return_value=[]):
             self.assertTrue(any("queue" in l for l in liveness.find_stuck(["o/r"], 1.0)))
 

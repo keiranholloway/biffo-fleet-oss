@@ -56,6 +56,8 @@ class FakeGitHub:
                         if c["id"] == cid:
                             c["body"] = body
                 return ok()
+            if parts[3] == "commits":
+                return ok(json.dumps({"sha": "a" * 40}))
             key = ("/".join(parts[1:3]), int(parts[4]))
             parts[-1] = parts[-1].split("?")[0]
             if parts[-1] == "comments" and "-f" in args:

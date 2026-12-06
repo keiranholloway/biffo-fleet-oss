@@ -3,7 +3,9 @@ state against its predicted movement (ADR-0020 rule 4). Self-contained; no close
 uses it yet. Adds nothing to the fleet vocabulary: the four predictions are the epic's own.
 
 Section lines look like `- owner/repo#N: closes` (a bare `#N` means the issue's own repo).
-Lines with no reference, or with no recognised prediction, are malformed and skipped. An
+Lines with no reference, or with no recognised prediction, are malformed and skipped. The
+WAITING_ON_THIS phrases a gap issue is filed with say the instance waits on the gap, so they
+predict nothing: reading the `closes` in them would deadlock the two. An
 instance whose live state cannot be read counts as NOT moved (never closes on a guess).
 """
 from __future__ import annotations
@@ -25,6 +27,8 @@ LEAVES_NEEDS_HUMAN = "leaves needs-human"
 STOPS_REACHING_IMPLEMENTER = "stops reaching the implementer"
 DEPLOY_PASSES = "deploy passes"
 PREDICTIONS = (CLOSES, LEAVES_NEEDS_HUMAN, STOPS_REACHING_IMPLEMENTER, DEPLOY_PASSES)
+# Written by precondition._file_gap() and escalate.file_fault_gap(), and present in issue bodies already filed.
+WAITING_ON_THIS = ("waits on this until it closes", "is deferred until this closes")
 
 _REF_RE = re.compile(r"(?<![\w/#])(?:([A-Za-z0-9][\w.-]*/[\w.-]+))?#(\d+)\b")
 _DEPLOY_RUN_LIMIT = 20
@@ -46,6 +50,7 @@ class InstanceResult:
     instance: LiveInstance
     moved: bool
     detail: str = ""
+    unread: bool = False  # its state could not be read: neither moved nor "has not moved"
 
 
 def _run(args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
@@ -69,6 +74,8 @@ def parse_live_instances(body, repo_full_name: str) -> list[LiveInstance]:
             if not ref:
                 continue
             rest = text[ref.end():].lower()
+            for phrase in WAITING_ON_THIS:
+                rest = rest.replace(phrase, "")
             prediction = next((p for p in PREDICTIONS if p in rest), None)
             if prediction is None:
                 continue
@@ -112,13 +119,13 @@ def check_instance(instance: LiveInstance) -> InstanceResult:
         if instance.prediction == DEPLOY_PASSES:
             conclusion = _latest_deploy_conclusion(instance.repo)
             if conclusion is None:
-                return InstanceResult(instance, False, "deploy runs unreadable")
+                return InstanceResult(instance, False, "deploy runs unreadable", unread=True)
             if conclusion == "success":
                 return InstanceResult(instance, True, "latest deploy run succeeded")
             return InstanceResult(instance, False, f"latest deploy run: {conclusion or 'none found'}")
         state = _issue_state(instance.repo, instance.number)
         if state is None:
-            return InstanceResult(instance, False, "state unreadable")
+            return InstanceResult(instance, False, "state unreadable", unread=True)
         status, labels = state
         if instance.prediction == CLOSES:
             return InstanceResult(instance, status == "CLOSED", status.lower())
@@ -131,7 +138,7 @@ def check_instance(instance: LiveInstance) -> InstanceResult:
         reaching = bool(labels & ({STATE_READY} | IN_PROGRESS_LABELS))
         return InstanceResult(instance, not reaching, "still ready/in progress" if reaching else "not ready or in progress")
     except Exception as e:  # noqa: BLE001
-        return InstanceResult(instance, False, f"check failed: {e}")
+        return InstanceResult(instance, False, f"check failed: {e}", unread=True)
 
 
 def check_live_instances(body, repo_full_name: str) -> list[InstanceResult]:

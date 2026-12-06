@@ -1,0 +1,10 @@
+#!/bin/sh
+# A fake Claude Code for scripts/container_install_ci.py, mounted over the image's `claude`. The login is a
+# file under HOME, as the real one is on Linux, so a later container sees it only if the volume kept it.
+login="$HOME/.claude/.credentials.json"
+case "$*" in
+    --version) echo "0.0.0 (fake Claude Code)" ;;
+    "auth login") mkdir -p "$HOME/.claude" && echo '{"fake": true}' >"$login" && echo "fake-claude: signed in" ;;
+    "auth status") test -f "$login" ;;
+    *) echo "fake-claude: unexpected arguments: $*" >&2; exit 2 ;;
+esac

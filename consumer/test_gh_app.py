@@ -6,9 +6,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from consumer import config, gh_app
+from consumer import app_spec, config, doctor, gh_app
 
 
 def _unb64(s):
@@ -143,7 +144,8 @@ class PermissionCheckTest(unittest.TestCase):
         self.assertIn("workflows:write", str(ctx.exception))
 
     def test_present_passes(self):
-        granted = {"workflows": "write", "checks": "read", "administration": "read", "actions": "write"}
+        granted = {"workflows": "write", "checks": "read", "administration": "read", "actions": "write",
+                   "security_events": "read"}
         with patch.object(gh_app, "mint_jwt", return_value="j"), \
                 patch.object(gh_app, "_api", return_value={"permissions": granted}):
             gh_app.check_installation_permissions()
@@ -164,7 +166,18 @@ class PermissionCheckTest(unittest.TestCase):
         self.assertIn("administration:read", str(ctx.exception))
 
     def test_write_satisfies_a_read_requirement(self):
-        self.assertEqual(gh_app.missing_permissions({"workflows": "write", "checks": "write", "administration": "write", "actions": "write"}), [])
+        self.assertEqual(gh_app.missing_permissions({"workflows": "write", "checks": "write", "administration": "write",
+                                                     "actions": "write", "security_events": "write"}), [])
+
+    def test_missing_code_scanning_read_does_not_refuse_but_doctor_reports_it(self):
+        granted = {k: v for k, v in app_spec.PERMISSIONS.items() if k != "security_events"}
+        with patch.object(gh_app, "mint_jwt", return_value="j"), \
+                patch.object(gh_app, "_api", return_value={"permissions": granted}):
+            gh_app.check_installation_permissions()
+        self.assertEqual(gh_app.missing_permissions(granted), [])
+        result = doctor.check_app_permissions(SimpleNamespace(installation_permissions=lambda: {"acme": granted}))
+        self.assertEqual(result.status, doctor.FAIL)
+        self.assertIn("security_events:read", result.detail)
 
 
 class MintFailureTest(_KeyCase):

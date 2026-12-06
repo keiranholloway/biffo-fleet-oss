@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from consumer._testing import no_decider
 from consumer import closure, dev_dispatch, issue_state, waiting
 from consumer.owner_comments import OwnerInput
 from consumer.transition import Item
@@ -63,10 +64,10 @@ class FakeGh:
         if "/branches/" in path:
             name = path.rsplit("/", 1)[1]
             return ok({"commit": {"sha": "a" * 40}}) if name in self.branches else subprocess.CompletedProcess(
-                args, 1, "", "404 Not Found")
+                args, 1, "", "gh: Not Found (HTTP 404)")
         if "/contents/.github/workflows/" in path:
             if self.path not in path:
-                return subprocess.CompletedProcess(args, 1, "", "404 Not Found")
+                return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
             return ok({"content": base64.b64encode(self.workflow.encode()).decode()})
         if "/runs?head_sha=" in path:
             return ok({"workflow_runs": [{"status": "in_progress"}] if self.in_flight else []})
@@ -88,6 +89,8 @@ def run_closer(text, gh, token="UNVERIFIED", enabled=("o/r", "o/infra")):
          patch("consumer.dev_dispatch._sleep"), \
          patch("consumer.verify.verify_live_issue", return_value="NONE: not run in this test"), \
          patch("consumer.waiting.wait_on", return_value=True) as wait, \
+         patch("consumer.waiting.find_record", return_value=(None, None)), \
+         patch("consumer.waiting.update_record", return_value=True), \
          patch("consumer.transition._write_issue", return_value=True) as state, \
          patch("consumer.closure.post_issue_comment") as comment:
         outcome = closure.check_issue_closure("o/r", 212, "t", "## Done when\n- [ ] infra applies on dev\n", "main")
@@ -171,6 +174,7 @@ class PaidDispatchGateTest(unittest.TestCase):
         self.assertIn("waiting on it", out)
 
 
+@no_decider
 class RefusalTest(unittest.TestCase):
     def refused(self, text, gh=None, enabled=("o/r", "o/infra"), why=""):
         gh = gh or FakeGh()
@@ -247,6 +251,7 @@ class WaitOutcomeTest(unittest.TestCase):
         rerun.assert_not_called()
 
 
+@no_decider
 class WordingGapTest(unittest.TestCase):
     def test_a_wording_only_gap_does_not_requeue(self):
         text = "### Gaps\n- Amend the done-when -- edit the issue text to drop the dispatch step\nVERDICT: NOT_CLOSE"

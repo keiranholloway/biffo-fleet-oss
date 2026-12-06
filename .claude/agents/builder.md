@@ -73,6 +73,8 @@ Return exactly one of:
   findings, and you personally verified it (state exactly what you ran and what you observed).
 - **`COULD_NOT_FIX`** -- you could not produce a change you are confident actually fixes the
   findings. State exactly what is blocking you.
+- **`BOUNDS_EXTENSION_NEEDED`** -- the fix needs something outside the fleet's bounded sets (see
+  "Bounds" above). Write the `### Bounds change` section before this line.
 
 `FIXED` is never a default and never a shrug -- an unconfirmed change is COULD_NOT_FIX.
 
@@ -102,8 +104,9 @@ VERDICT: <TOKEN>
 ```
 
 Write it as the literal last line of your final message, nothing after it. If you do not write
-this line, your run is treated as having made no progress at all -- nothing is committed or
-pushed, exactly as if you had never run.
+this line, nothing is committed or pushed, and the fleet counts your run as unfinished. It runs you
+once more, and after a second run without a verdict at the same head the PR is put at `waiting` on
+the fleet-gap issue "CAPABILITY: an agent run ends without a verdict twice".
 
 Everything before that line is your reasoning; write as much as you need. The line itself must
 stand alone, with nothing else on it.

@@ -1,0 +1,23 @@
+# Only what the Dockerfile copies enters the build context, so a local secret or state file cannot.
+*
+!.claude/agents
+!.claude/settings
+!.claude/skills
+!LICENSE
+!bin
+!consumer
+!deploy/terraform/.terraform.lock.hcl
+!deploy/terraform/main.tf
+!deploy/terraform/outputs.tf
+!deploy/terraform/variables.tf
+!deploy/terraform/versions.tf
+!fleet-bounds.yml
+!pyproject.toml
+!verdict
+!webhook
+**/__pycache__
+**/*.pyc
+**/*.pem
+**/.env
+**/webhook-secret
+**/.credentials.json

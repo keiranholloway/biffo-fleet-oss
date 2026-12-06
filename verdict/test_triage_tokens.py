@@ -1,4 +1,6 @@
+import re
 import unittest
+from pathlib import Path
 
 from verdict.triage_tokens import TOKENS, extract
 
@@ -30,6 +32,18 @@ class ExtractTest(unittest.TestCase):
         for token in TOKENS:
             with self.subTest(token=token):
                 self.assertEqual(extract(f"VERDICT: {token}"), token)
+
+
+class BriefStatesTheTokensTest(unittest.TestCase):
+    BRIEF = Path(__file__).resolve().parents[1] / ".claude" / "agents" / "triage.md"
+
+    def test_verdict_list_names_every_token(self):
+        listed = self.BRIEF.read_text().split("## Your verdict", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(sorted(re.findall(r"^- \*\*`([A-Z_]+)`\*\*", listed, re.MULTILINE)), sorted(TOKENS))
+
+    def test_stated_count_matches(self):
+        words = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
+        self.assertIn(f"exactly one of the {words[len(TOKENS)]} words above", self.BRIEF.read_text())
 
 
 if __name__ == "__main__":

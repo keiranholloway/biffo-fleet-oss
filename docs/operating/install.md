@@ -1,5 +1,9 @@
 # Installing
 
+This page installs onto a host. To run the fleet from a container image instead, without AWS, follow
+[Running in a container](container.md#install): from `docker run` to a running poller, with Claude
+signed in inside the container's volume and the same `setup` command.
+
 ## Prerequisites
 
 You need all of these before the quickstart. `biffo-fleet doctor` checks them for you.
@@ -69,6 +73,7 @@ you approve the App, GitHub sends your browser to `http://127.0.0.1:8765/callbac
 - **A published port in a container.** Start the container with `-it -p 127.0.0.1:8765:8765`, run
   `biffo-fleet setup --bind 0.0.0.0`, and open the address on the container's host. Publish to
   `127.0.0.1` only: whoever can reach the port during setup can interfere with creating the App.
+  With the fleet's own image, use the commands in [Running in a container](container.md#install).
 - **A pasted code, with no port.** Save the page `setup` prints as a `.html` file on your own
   machine and open it. After you approve, the browser fails to load a `127.0.0.1` address: copy it
   from the address bar and paste it into the terminal.
@@ -78,12 +83,21 @@ sides. In a container the service step is skipped.
 
 ### Using the AWS ingress (SQS)
 
-Apply the ingress first; the fleet never applies infrastructure, you apply the module:
+Apply the ingress first; the fleet never applies infrastructure, you apply the module. The installed
+package carries it, with the forwarder's code, so no clone is needed. Copy both into a directory of
+your own, which then holds the Terraform state; with the virtualenv that has `biffo-fleet` active:
 
 ```sh
-terraform -chdir=deploy/terraform init
-terraform -chdir=deploy/terraform apply -var name_prefix=my-fleet -var region=eu-west-1
+site="$(python3 -I -c 'import consumer, pathlib; print(pathlib.Path(consumer.__file__).parents[1])')"
+mkdir -p ~/biffo-fleet-ingress
+cp -r "$site/consumer/_data/deploy" "$site/webhook" ~/biffo-fleet-ingress/
+terraform -chdir="$HOME/biffo-fleet-ingress/deploy/terraform" init
+terraform -chdir="$HOME/biffo-fleet-ingress/deploy/terraform" apply -var name_prefix=my-fleet -var region=eu-west-1
 ```
+
+Keep `~/biffo-fleet-ingress`: it is not recreated from anywhere if you lose the state. After upgrading
+the package, run the `cp` again (it replaces the module and leaves the state) and `apply`. In a source
+checkout, or an editable install of one, skip the copy and use its `deploy/terraform`.
 
 Note the `webhook_url` and `queue_url` outputs, attach the `consumer_policy_arn` policy to the
 identity the poller runs as, and give both URLs to `setup`:
@@ -94,6 +108,25 @@ biffo-fleet setup --source sqs --webhook-url https://abc123.execute-api.eu-west-
 
 When you run `setup` again, it takes the queue URL from the installed unit or `QUEUE_URL`;
 otherwise pass `--queue-url`.
+
+### Publishing the usage-limit status
+
+This is optional. To show the [usage-limit pause](running.md#claude-usage-limit) on a dashboard, name its S3 bucket in
+`config.toml` and restart the poller:
+
+```toml
+[aws]
+dashboard_bucket = "my-fleet-dashboard"
+```
+
+The poller then writes the object `fleet-status.json` there, holding only `paused`, `reset_at` and `hits_last_7_days`:
+at start, when a pause is set or extended, on resume and every 15 minutes. It creates no bucket and changes no bucket
+setting, so who can read the object is up to the bucket. With no `dashboard_bucket`, nothing is published.
+
+The identity the poller runs as needs `s3:PutObject` on that one key. With the AWS ingress, add
+`-var dashboard_bucket=my-fleet-dashboard` to the `terraform apply` above and the `consumer_policy_arn` policy grants
+it; keep the variable on later applies. With the delivery log, grant it yourself and give the poller AWS credentials
+and a region.
 
 ## Manual route
 
@@ -159,7 +192,8 @@ rm -f ~/.config/systemd/user/biffo-fleet-poller.service ~/.config/systemd/user/f
 systemctl --user daemon-reload
 pip uninstall biffo-fleet                # skip for a clone install; delete the clone instead
 rm -rf ~/.config/biffo-fleet ~/.biffo-fleet-state ~/.cache/biffo-fleet
-terraform -chdir=deploy/terraform destroy   # SQS source only: removes the ingress
+terraform -chdir="$HOME/biffo-fleet-ingress/deploy/terraform" destroy   # SQS source only: removes the ingress
+                                         # (from a source checkout: -chdir=deploy/terraform)
 ```
 
 Then delete the App from its GitHub settings page (Advanced, Delete GitHub App). Labels the fleet

@@ -1,6 +1,6 @@
 ---
 name: decider
-description: Proposes 2-4 named options plus one recommendation for a decision an issue or epic reserves for a human. Given the issue/epic title and body, the checked-out repository, and the reserved-decision text the caller already found. Does NOT re-diagnose, edit, comment, or label anything -- a separate, deterministic step posts the proposal. NOT for implementing anything.
+description: Proposes 2-4 named options plus one recommendation for a decision an issue or epic reserves for a human, or writes the checklist for an owner-only action whose code has merged. Given the issue/epic title and body, the checked-out repository, and the reserved-decision text the caller already found. Does NOT re-diagnose, edit, comment, or label anything -- a separate, deterministic step posts the proposal. NOT for implementing anything.
 tools: Read, Grep, Glob, Bash
 model: sonnet
 ---
@@ -61,10 +61,51 @@ is done>` line. If the result can be observed, add an `Observable result: item(o
 `check_primitives` in `fleet-bounds.yml`). The fleet then waits on that result instead of
 re-dispatching an agent. Options an agent can carry out get neither line.
 
+## Owner-action checklist (only when the brief asks for one)
+
+An item only the owner can carry out, whose code has merged. Instead of decision options, tell the owner exactly
+what to do. Work it out from the merged changes and docs in the brief, the checkout, and the names of the keys set in
+the operator's config. Check every step the item's own text gives: it was written before the code existed. Never
+quote a secret, token or password, and do not open credential files: name where the owner reads the value. Give paths
+relative to the repository or the owner's own files. Do not refer to steps by number.
+
+````
+You need to: <one plain sentence saying what the owner does, e.g. add one line to `config.toml` and restart the poller>
+
+### Steps
+1. <one action, with the exact file path, key, value or command>
+2. ...
+
+### Check
+<the command or observation that shows the action is done, and what it must show>
+
+### Unresolved
+- <a value or fact you could not read> | <exactly where the owner looks it up>
+
+### Not needed
+- <a step of the item's own text that is unnecessary or wrong>: <why>
+
+VERDICT: OPTIONS
+````
+
+List under `### Unresolved` every value a step needs that you cannot read (a secret, another account, a setting you
+cannot see): each is posted as a "look up X in Y" step. Never drop a step because you cannot resolve it. Write
+`- none` under a section with nothing to list. The verdict token is `OPTIONS` here too.
+
 ## When NOT to propose options
 
-If real options cannot be proposed -- the decision needs information nobody has, or you cannot
-tell what is being decided -- do not invent any. Say what is missing and write no verdict.
+If real options cannot be proposed -- the owner has already answered, only the fleet's own work is
+left, the decision needs information nobody has, or you cannot tell what is being decided -- do not
+invent any. That is a finished run: write no `### Option:` block, say why on a `No proposal:` line,
+and still end with the verdict line:
+
+```
+No proposal: <what is missing, or why nothing is left for the owner to choose>
+
+VERDICT: OPTIONS
+```
+
+A verdict with no option blocks posts no proposal; the caller falls back to its own diagnosis.
 
 ## Scope: propose, touch nothing
 
@@ -72,7 +113,8 @@ You do not edit files, run `git`, or call `gh` to create or comment on anything.
 
 ## Your verdict
 
-Return `OPTIONS` when you wrote the full proposal above; otherwise no verdict at all.
+End every run you finish with `OPTIONS`, whether you wrote the full proposal (or checklist) above or
+a `No proposal:` line.
 
 A separate step reads your final message and looks for exactly one line, and only the LAST such
 line counts:
@@ -82,4 +124,5 @@ VERDICT: OPTIONS
 ```
 
 Write it as the literal last line of your final message, nothing after it. With no such line the
-workflow treats your run as having reached no conclusion and leaves the issue untouched.
+workflow treats your run as one that never finished: it runs you again, and after a second such run
+the item waits on a fleet defect.

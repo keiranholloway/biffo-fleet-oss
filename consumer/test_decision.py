@@ -1,3 +1,6 @@
+import json
+import re
+import tempfile
 import unittest
 from pathlib import Path
 from consumer.transition import Item
@@ -20,6 +23,14 @@ def ok(rc=0):
 
 
 class ProposeDecisionTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.decision.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.decision.run_decider", return_value=PROPOSAL)
     def test_returns_marked_comment_and_posts_nothing(self, _d):
         with patch("consumer.decision.run_bounded") as gh, patch("consumer.transition._write_issue") as st:
@@ -53,9 +64,52 @@ class ProposeDecisionTest(unittest.TestCase):
         st.assert_not_called()
 
 
+class DeclinedProposalTest(unittest.TestCase):
+    """A decider with nothing to propose has finished its run: followed to the letter, its brief must not
+    produce a run the fleet counts as ending without a verdict (retried, then a wait on a fleet gap)."""
+
+    def declined_message(self) -> str:
+        brief = (decision.ORCHESTRATOR_HOME / ".claude" / "agents" / "decider.md").read_text()
+        section = brief.split("## When NOT to propose options", 1)[1].split("\n## ", 1)[0]
+        example = re.search(r"^```\n(.*?)^```$", section, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(example, "the brief shows no final message for a run with nothing to propose")
+        return example.group(1)
+
+    def test_the_decline_the_brief_asks_for_is_one_finished_run_with_no_proposal(self):
+        message, runs = self.declined_message(), []
+
+        def agent(args, cwd=None, env=None, timeout=None):
+            runs.append(args)
+            Path(args[5]).write_text(json.dumps({"result": message}))
+            return ok()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("consumer.decision.agent_output_path", return_value=Path(tmp) / "out" / "o.json"), \
+                patch("consumer.decision.run_bounded", side_effect=agent), \
+                patch("consumer.decision.env_for", return_value={}), \
+                patch("consumer.decision.write_dispatch_status"), \
+                patch("consumer.decision.owner_input", return_value=OwnerInput([], "")), \
+                patch("consumer.waiting.find_record", return_value=(None, None)), \
+                patch("consumer.waiting.update_record", return_value=True) as record, \
+                patch("consumer.waiting.wait_on") as wait, \
+                patch("consumer.capability_gap.file_capability_gap") as gap:
+            (Path(tmp) / "out").mkdir()
+            comment = decision.propose_decision("o/r", 1, "ctx", "reserved", workdir=Path(tmp))
+        self.assertIsNone(comment)
+        self.assertEqual(len(runs), 1)
+        record.assert_not_called()
+        wait.assert_not_called()
+        gap.assert_not_called()
+
+
 class OwnerAnsweredFirstTest(unittest.TestCase):
     OWNER = {"author": {"login": "example-owner"}, "authorAssociation": "OWNER", "body": "go with 7d",
              "createdAt": "2031-10-04T06:14:11Z", "url": "u"}
+
+    def setUp(self):
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
 
     @patch("consumer.decision.run_decider", return_value=PROPOSAL)
     @patch("consumer.transition._write_issue")
@@ -99,6 +153,20 @@ class ExtractReservedDecisionTest(unittest.TestCase):
 @patch("consumer.triage.cleanup")
 @patch("consumer.triage.checkout_pr", return_value=WORKDIR)
 class TriageDecisionTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.triage.epic_issue_labels", return_value=set())
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.decision.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.triage.post_issue_comment")
     @patch("consumer.transition._write_issue")
     @patch("consumer.triage.run_triage_check", return_value=("NOT_READY", TRIAGE_TEXT))
@@ -142,6 +210,17 @@ class TriageDecisionTest(unittest.TestCase):
 
 
 class PlannerDecisionTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.decision.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.epic.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+
     def _run(self, proposal):
         with patch("consumer.epic.find_latest_plan_comment", return_value=None), \
              patch("consumer.epic.checkout_pr", return_value=WORKDIR), \

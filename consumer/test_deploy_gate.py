@@ -50,22 +50,22 @@ class MergeTest(unittest.TestCase):
 
 
 class DeployOutcomeTest(unittest.TestCase):
-    def recheck(self, deploy_met, failed):
+    def recheck(self, deploy_met, failed, written_ok=True):
         rec = {"targets": [], "checks": [CHECK], "reason": deploy_gate.wait_reason(9, "dev")}
         item = waiting.Item("o/r", 5)
         with patch("consumer.waiting.current_issue_view", return_value=(False, [waiting.STATE_WAITING])), \
              patch("consumer.waiting.find_record", return_value=(1, rec)), \
              patch("consumer.waiting.check_met", return_value=waiting.FAILED if failed else deploy_met), \
-                          patch("consumer.waiting._clear"), \
+             patch("consumer.waiting._clear") as cleared, \
              patch("consumer.waiting._write_record", return_value=True) as written, \
              patch("consumer.waiting.transition", return_value=True) as moved, \
              patch("consumer.deploy_gate.unverified_at_merge", return_value=""), \
              patch("consumer.waiting._gh_json", return_value={"body": "Refs #5", "head": {"ref": "fix"}}), \
-             patch("consumer.escalate.fail_on_fault", return_value=True) as gap, \
+             patch("consumer.escalate.fail_on_fault", return_value=written_ok) as gap, \
              patch("consumer.verify.verify_from_merged_pr", return_value="verified") as ver, \
              patch("consumer.deploy_gate.check_closure_from_merged_pr") as closure:
             out = waiting.recheck(item)
-        self.written, self.moved = written, moved
+        self.written, self.moved, self.cleared = written, moved, cleared
         return out, ver, gap, closure
 
     def test_deploy_success_runs_verifier_once(self):
@@ -83,6 +83,13 @@ class DeployOutcomeTest(unittest.TestCase):
         closure.assert_not_called()
         gap.assert_called_once()
         self.assertEqual(gap.call_args[0][3].kind, "deploy failure")
+        self.cleared.assert_called_once()
+
+    def test_a_failure_that_could_not_be_written_keeps_the_wait(self):
+        out, ver, _, _ = self.recheck(False, True, written_ok=False)
+        self.assertIn("wait kept", out)
+        self.cleared.assert_not_called()
+        ver.assert_not_called()
 
     def test_deploy_still_running_keeps_waiting(self):
         out, ver, gap, _ = self.recheck(False, False)

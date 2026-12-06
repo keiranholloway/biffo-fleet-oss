@@ -47,6 +47,12 @@ attempts. Progress resets the count: an owner comment, an owner edit or label ch
 resolving, a merged PR naming the issue, or (on a PR) a new human push. A run that started and was
 cut off is still charged; one that failed because of an environment fault the fleet detected is not.
 
+A rebaser run that resolves a pull request's conflicts and pushes is progress, so it is not charged.
+That loop has its own bound: after `[agents] max_consecutive_rebases` resolved rebases in a row (5),
+the pull request goes to `waiting`, on the first pull request in the merge order or, with none to wait
+on, on a re-check six hours later. It never goes to `needs-human` for this. A met wait or an owner's
+comment or push starts the count again.
+
 ## The closer
 
 After a PR merges, the **closer** checks the issue's own stated need against the repository's
@@ -70,12 +76,22 @@ issue, or `UNVERIFIED` with `HIGH` confidence on a PR that references its issue 
 post-merge step then checks what the prosecutor could not). Before merging the fleet re-reads the
 PR's head and refuses unless it is still the commit the verdict was recorded against.
 
+It also reads every open code-scanning alert the PR introduces (the App needs "Code scanning alerts:
+read"); a high or critical one sends the PR to the builder. Only GitHub's own answers that code
+scanning is not set up (not enabled, Advanced Security or Code Security required, no analysis found)
+mean there are none. After any other failed read, and on a repo that runs CodeQL while the head's
+analysis is missing, unfinished or failed, the PR goes to `waiting` and is read again. Past
+`retries.per_item` re-reads it waits on a fleet-gap issue; it is never merged unread.
+
 It refuses, and the PR goes to `needs-human`, when:
 
 - the PR touches the bounds manifest, `CODEOWNERS` or the bounds guard (it needs the owner's
-  sign-off, whatever the verdict), or the diff cannot be read to check;
+  sign-off, whatever the verdict; a missing code-owner review is that sign-off, so it is asked for once
+  nothing else, such as a conflict, a failed required check, a branch behind its base or running CI,
+  comes first), or the diff cannot be read to check;
 - the verdict is `UNVERIFIED` with low or missing confidence, or the PR names no issue;
-- a review is required, updating the branch from base failed, or the merge itself failed.
+- a review is required, updating the branch from base failed, or the merge itself failed, including
+  when GitHub still blocks it although every required check succeeded and nothing is pending.
 
 Mechanical blockers are not refusals: a PR behind base is updated from it and waits for the new
 checks (PRs ready at the same time merge one at a time), a failing check goes to the builder, a
@@ -87,7 +103,12 @@ The poller reads events continuously but works at most `FLEET_MAX_CONCURRENCY` a
 (default 5); a full pool delays work, not the reading of events. `FLEET_MAX_IN_PROGRESS_PER_REPO`
 (default 3) caps the issues in `fleet-in-progress` per repo, so one busy repo cannot take every
 slot. Each agent also has a wall-clock cap, 600 seconds by default and configurable per repo under
-`[agents.timeouts]`. See [Environment](../reference/environment.md).
+`[agents.timeouts]`. A prosecutor run that ends without a verdict is retried once, with up to 900 seconds;
+a second one leaves the PR waiting on a fleet-gap issue. The closer of an epic whose milestones have closed is
+handled the same way, and is not run again until an input changes: a new default-branch commit, an owner comment,
+an edited body, or a closed milestone or blocker. An implementer or builder run that ends without a verdict keeps its
+work, uncommitted changes included: the retry and the next dispatch continue from it and are told to. See
+[Environment](../reference/environment.md).
 
 ## Cost
 

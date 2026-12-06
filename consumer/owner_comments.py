@@ -200,6 +200,8 @@ def with_comments(repo_full_name: str, rows) -> list[dict]:
     """The rows of a `gh issue|pr list`, each with `comments` from fetch_raw_comments() (None when that item's
     could not be read). [] when `rows` is not a list."""
     out = []
+    if not isinstance(rows, list):  # a listing that failed is not "no items": logged, and read again next pass
+        log(f"owner_comments: the listing of {repo_full_name} could not be read: no items this pass")
     for row in rows if isinstance(rows, list) else []:
         try:
             comments = fetch_raw_comments(repo_full_name, int(row["number"]))
@@ -210,18 +212,20 @@ def with_comments(repo_full_name: str, rows) -> list[dict]:
     return out
 
 
-def fetch_owner_comments(repo_full_name: str, issue_number: int) -> list[dict]:
+def fetch_owner_comments(repo_full_name: str, issue_number: int, *, strict: bool = False):
     """The whole live pipeline: fetch every comment on the issue, keep only the ones a
     human repo owner/maintainer actually wrote, in GitHub's own chronological order --
     oldest first, "newest last", matching format_owner_comments_section()'s own section
     label. Never raises: a gh failure or malformed response degrades to "no owner comments
     found" (empty list), the same shape as genuinely having none -- a missing correction is
     a worse failure than a silently absent one, but this must never crash triage/implement/
-    closure over it.
+    closure over it. With `strict`, a failed read is COULD_NOT_READ instead, for a caller that defers.
     """
+    from consumer.reads import COULD_NOT_READ
+
     comments = fetch_raw_comments(repo_full_name, issue_number)
     if comments is None:
-        return []
+        return COULD_NOT_READ if strict else []
     bot_login = fleet_bot_login(repo_full_name)
     return filter_owner_comments(comments, bot_login)
 
@@ -279,6 +283,11 @@ class OwnerInput(NamedTuple):
             text += f"\n\nWhy the fleet is holding this item (its record): {self.reason}"
         return text
 
+    def inputs(self) -> str:
+        """section() without the record's reason, for a run's fingerprint (no_verdict.input_key()): the fleet
+        writes that reason, so a wait it records would otherwise read as a changed input."""
+        return self._replace(reason="").section()
+
     def newest_answer(self) -> dict | None:
         own = [a for a in self.answers if not a.get("source")]
         return max(own, key=lambda a: a["at"], default=None)
@@ -287,27 +296,39 @@ class OwnerInput(NamedTuple):
 _FILED_FROM = re.compile(r"^Filed from ([\w.-]+/[\w.-]+)#(\d+)\b", re.MULTILINE)
 
 
-def _filed_from(repo_full_name: str, number: int) -> tuple[str, int] | None:
+def _filed_from(repo_full_name: str, number: int):
+    """(repo, number) the issue says it was `Filed from`; None when it says none; COULD_NOT_READ when its body could
+    not be read."""
+    from consumer.reads import COULD_NOT_READ
+
     result = _run(["gh", "issue", "view", str(number), "--repo", repo_full_name, "--json", "body", "--jq", ".body"],
                   env=env_for(repo_full_name))
     if result.returncode != 0:
-        return None
+        return COULD_NOT_READ
     m = _FILED_FROM.search(result.stdout or "")
     return (m.group(1), int(m.group(2))) if m else None
 
 
-def item_answers(repo_full_name: str, number: int) -> list[dict]:
-    """The owner's answers on one issue (decision_reply.answers() over its live comments). Never raises."""
+def item_answers(repo_full_name: str, number: int, *, strict: bool = False):
+    """The owner's answers on one issue (decision_reply.answers() over its live comments). Never raises. A failed read
+    is [] ("no answers"), unless `strict`: then it is COULD_NOT_READ, for a caller that would act on there being none
+    (post a proposal, ask again) and defers instead."""
     from consumer.decision_reply import answers
+    from consumer.reads import COULD_NOT_READ
 
     try:
-        return answers(fetch_raw_comments(repo_full_name, number) or [], fleet_bot_login(repo_full_name))
+        comments = fetch_raw_comments(repo_full_name, number)
+        if strict and comments is None:
+            return COULD_NOT_READ
+        return answers(comments or [], fleet_bot_login(repo_full_name))
     except Exception:  # noqa: BLE001
-        return []
+        return COULD_NOT_READ if strict else []
 
 
-def _linked_prs(repo_full_name: str, issue_number: int) -> list[int]:
+def _linked_prs(repo_full_name: str, issue_number: int):
+    """The PRs that reference the issue; COULD_NOT_READ when they cannot be listed (never "none")."""
     from consumer.issue_ref import find_referenced_issue
+    from consumer.reads import COULD_NOT_READ
 
     result = _run(
         ["gh", "pr", "list", "--repo", repo_full_name, "--state", "all", "--search", f"#{issue_number}",
@@ -315,28 +336,34 @@ def _linked_prs(repo_full_name: str, issue_number: int) -> list[int]:
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
-        return []
+        return COULD_NOT_READ
     try:
         rows = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return []
+        return COULD_NOT_READ
+    if not isinstance(rows, list):
+        return COULD_NOT_READ
     return [int(r["number"]) for r in rows
             if isinstance(r, dict) and find_referenced_issue(r.get("body"), r.get("headRefName")) == issue_number]
 
 
-def _issue_of_pr(repo_full_name: str, pr_number: int) -> int | None:
+def _issue_of_pr(repo_full_name: str, pr_number: int):
+    """The issue the PR references; None when it references none; COULD_NOT_READ when the PR could not be read."""
     from consumer.issue_ref import find_referenced_issue
+    from consumer.reads import COULD_NOT_READ
 
     result = _run(
         ["gh", "pr", "view", str(pr_number), "--repo", repo_full_name, "--json", "body,headRefName"],
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
-        return None
+        return COULD_NOT_READ
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return None
+        return COULD_NOT_READ
+    if not isinstance(data, dict):
+        return COULD_NOT_READ
     return find_referenced_issue(data.get("body"), data.get("headRefName"))
 
 
@@ -344,43 +371,73 @@ def owner_input(item) -> OwnerInput:
     """The one place every agent brief gets the owner's input from. `item` is a
     consumer.transition.Item (repo, number, kind). For an issue: the owner's comments on it and on
     each PR that references it. For a PR: its own and its referenced issue's. Plus the item's
-    record reason. Never raises: anything unreadable is simply absent."""
+    record reason. Nothing that cannot be read is "no owner input" (an agent would run without the owner's latest
+    correction or answer): the item's own comments or record, the lookup of its linked PRs or issue, a linked item's
+    comments, and an issue's own answers or body. The dispatch is then left for redelivery (pool.RecordUnread). Only
+    the answers on the issue it was `Filed from`, which may be in a repo the fleet cannot read, are left out."""
+    from consumer import pool
+    from consumer.reads import COULD_NOT_READ
     repo, number = item.repo, item.number
+    is_pr = getattr(item, "kind", "issue") == "pr"
+    link_unread = False
     try:
-        if getattr(item, "kind", "issue") == "pr":
+        if is_pr:
             linked = _issue_of_pr(repo, number)
-            numbers = [number] + ([linked] if linked is not None else [])
+            link_unread = linked is COULD_NOT_READ
+            numbers = [number] + ([linked] if linked is not None and not link_unread else [])
         else:
-            numbers = [number] + _linked_prs(repo, number)
+            linked = _linked_prs(repo, number)
+            link_unread = linked is COULD_NOT_READ
+            numbers = [number] + ([] if link_unread else linked)
     except Exception:  # noqa: BLE001
         numbers = [number]
+        link_unread = True
+    if fetch_raw_comments(repo, number) is None:
+        pool.defer(f"{repo}#{number}: its comments could not be read, so the owner's input is unknown",
+                   pool.RecordUnread)
+    if link_unread:  # not "nothing linked": the owner's comments there would be missing from the brief
+        linked_what = "the issue it references" if is_pr else "its linked PRs"
+        pool.defer(f"{repo}#{number}: {linked_what} could not be looked up, so the owner's input is unknown",
+                   pool.RecordUnread)
     comments: list[dict] = []
     for n in dict.fromkeys(numbers):
         try:
-            comments += fetch_owner_comments(repo, n)
+            found = fetch_owner_comments(repo, n, strict=True)
         except Exception:  # noqa: BLE001
-            continue
+            found = COULD_NOT_READ
+        if found is COULD_NOT_READ:
+            pool.defer(f"{repo}#{number}: the comments of #{n} could not be read, so the owner's input is unknown",
+                       pool.RecordUnread)
+        comments += found
     comments.sort(key=lambda c: c.get("createdAt") or "")
     reason = ""
     try:
         from consumer import waiting
 
         _, rec = waiting.find_record(item)
+        if waiting.unknown(rec):
+            pool.defer(f"{repo}#{number}: its record could not be read, so the owner's decision is unknown",
+                       pool.RecordUnread)
         reason = (rec or {}).get("reason") or ""
         choice = (rec or {}).get("choice")
         if isinstance(choice, dict) and choice.get("option"):
             reason += ("\n\n" if reason else "") + (
                 f"The owner decided: {choice['option']}. Carry this decision out as this item's scope. "
                 f"{choice.get('decision') or ''}").strip()
+    except pool.AgentDeferred:
+        raise
     except Exception:  # noqa: BLE001
         pass
     given: list[dict] = []
     if getattr(item, "kind", "issue") != "pr":
-        given = item_answers(repo, number)
+        given = item_answers(repo, number, strict=True)
         try:
             source = _filed_from(repo, number)
         except Exception:  # noqa: BLE001
-            source = None
+            source = COULD_NOT_READ
+        if given is COULD_NOT_READ or source is COULD_NOT_READ:
+            pool.defer(f"{repo}#{number}: its owner answers or body could not be read, so the owner's input is unknown",
+                       pool.RecordUnread)
         if source and source != (repo, number):
             given = [{**a, "source": f"{source[0]}#{source[1]}"} for a in item_answers(*source)] + given
     return OwnerInput(comments, reason, tuple(given))

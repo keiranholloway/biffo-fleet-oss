@@ -1,4 +1,5 @@
-"""CI guard (ADR-0020): `needs-human` is only ever a DECISION -- a question with two or more options.
+"""CI guard (ADR-0020): `needs-human` is only ever a DECISION -- a question with two or more options -- except a
+failure in the fleet's own code or environment (escalate.OWN_CODE_FAULTS), which offers none.
 
 The guard enumerates the ALLOWED writers; anything not listed fails it. It does not list forbidden ones.
 """
@@ -32,7 +33,7 @@ ALLOWED_LABEL_WRITERS = frozenset({
     ("escalate.py", "decide"),  # the decider's proposal, else the fixed question and options
     ("escalate.py", "fail"),  # a failure with no condition to wait on: failure_decision()
     ("decision.py", "post_decision_proposal"),  # posts the proposal, then labels
-    ("waiting.py", "_park"),  # posts failure_decision() with the reason
+    ("waiting.py", "_park"),  # posts failure_decision() with the reason: a wait the item's own targets can never meet
 })
 
 
@@ -108,7 +109,7 @@ class WriterGuardTests(unittest.TestCase):
         self.assertTrue(d.decision.strip())
         self.assertGreaterEqual(len(d.options), 2)
 
-    def test_park_posts_a_question_with_options(self):
+    def test_a_wait_that_can_never_be_met_posts_a_question_with_options(self):
         from consumer import waiting
         from consumer.transition import Item
 
@@ -120,6 +121,18 @@ class WriterGuardTests(unittest.TestCase):
         body = posted[0][posted[0].index("--body") + 1]
         self.assertIn("**Decision:**", body)
         self.assertGreaterEqual(body.count("### Option:"), 2)
+
+    def test_a_check_the_fleet_cannot_evaluate_is_not_parked_with_options(self):
+        from consumer import waiting
+        from consumer.transition import Item
+
+        check = ("issue_closed", ("o/r#9",))
+        seen = {"unknown": {"since": 0, "error": "x"}}
+        with mock.patch.object(waiting, "_park") as park, mock.patch.object(waiting, "_clear"), \
+             mock.patch("consumer.escalate.fail", return_value=True) as fail:
+            self.assertTrue(waiting._unknown_expired(Item("o/r", 1), seen, [check]))
+        park.assert_not_called()
+        self.assertTrue(fail.call_args.kwargs["fault"])
 
 
 if __name__ == "__main__":

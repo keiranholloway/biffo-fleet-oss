@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import re
 
-from consumer.decision_options import RECOMMENDED_MARKER, DecisionOption, parse_decision_options
+from consumer.decision_options import RECOMMENDED_MARKER, DecisionOption, parse_decision_options, strip_action
 from consumer.owner_comments import is_owner_comment, trusted_comments
 
 PROPOSAL_MARKER = "Reserved-decision options proposed"  # == consumer.decision.DECISION_COMMENT_MARKER
 
 TRIAGE_NOT_READY = "Triage check: **NOT_READY**"  # == consumer.triage.format_not_ready_comment's opening
 ASK_HEADING = "**What we need from you:**"
+OWNER_STEPS_LEAD = "**You need to:**"  # == consumer.owner_steps.LEAD: an owner action's checklist, then its options
 
 _LEAD = re.compile(
     r"^(?:(?:ok(?:ay)?|yes|yep|i|we|let'?s|please)\W+)*"
@@ -33,8 +34,9 @@ def _is_triage_question(body: str) -> bool:
 
 
 def is_proposal(comment: dict, bot_login: str | None) -> bool:
-    body = (comment.get("body") or "").lstrip()
-    if not (body.startswith(PROPOSAL_MARKER) or _is_triage_question(body)):
+    body = strip_action(comment.get("body"))  # either layout: with the action line first, or without
+    checklist = body.startswith(OWNER_STEPS_LEAD) and f"\n{PROPOSAL_MARKER}" in body
+    if not (body.startswith(PROPOSAL_MARKER) or checklist or _is_triage_question(body)):
         return False
     return bool(trusted_comments([comment], bot_login=bot_login))
 

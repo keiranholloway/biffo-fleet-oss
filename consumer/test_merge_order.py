@@ -98,7 +98,7 @@ class MergeOrderTest(unittest.TestCase):
 
     def test_decide_waits_for_its_turn_instead_of_updating_when_another_pr_is_ahead(self):
         with patch("consumer.decide.pr_diff", return_value=""), patch("consumer.decide.current_head_sha", return_value="sha11"), \
-                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
                 patch("consumer.decide.squash_body_with_trailers", return_value=None), \
                 patch("consumer.decide.merge", return_value=False), \
                 patch("consumer.decide.merge_block_reason", return_value=(D.ACTION_BEHIND, "behind")):
@@ -149,7 +149,7 @@ class UnknownMergeStateTest(unittest.TestCase):
     def _decide(self, statuses, merges):
         results = list(merges)
         with patch("consumer.decide.pr_diff", return_value=""), patch("consumer.decide.current_head_sha", return_value="abc"), \
-                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
                 patch("consumer.decide.squash_body_with_trailers", return_value=None), \
                 patch("consumer.decide._run", side_effect=self._gh_view(statuses)), \
                 patch("consumer.decide.env_for", return_value={}), patch("time.sleep") as sleep, \
@@ -168,6 +168,7 @@ class UnknownMergeStateTest(unittest.TestCase):
         retry.assert_not_called()
         sleep.assert_called_once()
 
+    @patch("consumer.waiting.find_record", new=lambda *a, **k: (None, None))  # the fleet record is read: none
     def test_still_unknown_after_the_rereads_is_retried_later_not_a_check_suite_wait(self):
         with patch("consumer.pool.submit_background"):
             decision, merge, wait_on, retry, sleep = self._decide(["UNKNOWN"], [False])
@@ -185,7 +186,7 @@ class NoStatelessExitTest(unittest.TestCase):
         P = "consumer.decide."
         patches = [
             patch(P + "pr_diff", return_value=diff), patch(P + "current_head_sha", return_value=live),
-            patch(P + "open_high_severity_codeql_alerts", return_value=None),
+            patch(P + "open_high_severity_codeql_alerts", return_value=[]),
             patch(P + "squash_body_with_trailers", return_value=None),
             patch(P + "post_comment"), patch(P + "merge", return_value=merged),
             patch(P + "merge_block_reason", return_value=reason),
@@ -196,6 +197,7 @@ class NoStatelessExitTest(unittest.TestCase):
             patch("consumer.merge_order.ahead_of", return_value=None),
             patch("consumer.waiting.wait_on", side_effect=lambda *a, **k: states.append("waiting") or True),
             patch("consumer.waiting.wait_for_merge_retry", side_effect=lambda *a, **k: states.append("waiting") or True),
+            patch("consumer.waiting.wait_for_diff_retry", side_effect=lambda *a, **k: states.append("waiting") or True),
             patch("consumer.pool.submit_background"), patch("consumer.waiting.find_record", return_value=(None, None)),
             patch("consumer.escalate.decide", side_effect=lambda *a, **k: states.append("needs-human") or MagicMock(
                 __bool__=lambda s: True, describe=lambda: "ok")),
@@ -213,6 +215,7 @@ class NoStatelessExitTest(unittest.TestCase):
         self.assertTrue(decision.merged or working or any(s in ("waiting", "needs-human") for s in states),
                         f"{decision} left the PR stateless ({states})")
 
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_every_outcome_has_a_state(self):
         cases = {
             "merged": dict(merged=True),
@@ -229,13 +232,17 @@ class NoStatelessExitTest(unittest.TestCase):
             "unknown settled to clean, merge fails": dict(reason=(D.ACTION_RETRY_MERGE, "again")),
             "broken": dict(token="BROKEN"),
             "unverified": dict(token="UNVERIFIED"),
-            "no verdict": dict(token=None),
             "diff unreadable": dict(diff=None),
         }
         for name, kwargs in cases.items():
             with self.subTest(name):
                 decision, states = self.run_outcome(**kwargs)
                 self.assertHasState(decision, states)
+        with self.subTest("no verdict twice"), patch("consumer.waiting.update_record", return_value=True), \
+                patch("consumer.no_verdict._counted", return_value=({}, {"runs": 1}, {})), \
+                patch("consumer.waiting.reaches", return_value=False), \
+                patch("consumer.capability_gap.file_capability_gap", return_value=900):
+            self.assertHasState(*self.run_outcome(token=None))  # the first one is retried (test_no_verdict.py)
 
 
 class DevProtectionTest(unittest.TestCase):

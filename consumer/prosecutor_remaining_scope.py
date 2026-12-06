@@ -17,6 +17,7 @@ import subprocess
 from consumer.credentials import env_for
 from consumer.filing_failure import preserve_failed_filing
 from consumer.owner_comments import fetch_raw_comments, fleet_bodies, trusted_issues
+from consumer.reads import COULD_NOT_READ
 
 SCOPE_HEADER = re.compile(r"^### Remaining scope\s*$", re.MULTILINE)
 ANY_BLOCK_HEADER = re.compile(
@@ -98,21 +99,26 @@ def fork_marker(parent: int | None, digest: str) -> str:
     return f"<!-- remaining-scope-fork parent:{parent if parent is not None else 'none'} hash:{digest} -->"
 
 
-def find_existing_fork(repo_full_name: str, title: str, digest: str) -> int | None:
+def find_existing_fork(repo_full_name: str, title: str, digest: str):
     """An OPEN issue in the repo carrying the same remainder hash (any parent; the fleet's own issues
-    only) or the same normalised title (the fleet's or an owner's). None when nothing matches or the
-    search fails."""
-    result = _run(
-        ["gh", "issue", "list", "--repo", repo_full_name, "--state", "open", "--limit", "200",
-         "--json", "number,title,body,author"],
-        env=env_for(repo_full_name),
-    )
+    only) or the same normalised title (the fleet's or an owner's). None when nothing matches. COULD_NOT_READ when
+    the search fails: never "no fork", which files the same remainder a second time. Callers file nothing."""
+    try:
+        result = _run(
+            ["gh", "issue", "list", "--repo", repo_full_name, "--state", "open", "--limit", "200",
+             "--json", "number,title,body,author"],
+            env=env_for(repo_full_name),
+        )
+    except (RuntimeError, OSError, subprocess.SubprocessError):  # no token for the owner, gh not runnable
+        return COULD_NOT_READ
     if result.returncode != 0:
-        return None
+        return COULD_NOT_READ
     try:
         issues = json.loads(result.stdout or "[]")
     except ValueError:
-        return None
+        return COULD_NOT_READ
+    if not isinstance(issues, list):
+        return COULD_NOT_READ
     want = normalise_title(title)
     for issue in trusted_issues(issues, owners=True):
         m = FORK_MARKER_RE.search(issue.get("body") or "")
@@ -136,9 +142,13 @@ def is_fork_of_fork(parent_body: str, title: str, body: str, digest: str) -> boo
     return bool(normalised_body) and normalised_body in normalised_parent
 
 
-def record_pending(repo_full_name: str, parent: int, kind: str, title: str, body: str, digest: str) -> bool:
-    """Records a non-code remainder as `### Pending` on the linked issue (once per hash)."""
+def record_pending(repo_full_name: str, parent: int, kind: str, title: str, body: str, digest: str):
+    """Records a non-code remainder as `### Pending` on the linked issue (once per hash). True when it is recorded,
+    False when the comment failed. COULD_NOT_READ when the issue's comments could not be read: never "not recorded
+    yet" (the Pending comment would be posted a second time); nothing is posted."""
     existing = fetch_raw_comments(repo_full_name, parent)
+    if existing is None:
+        return COULD_NOT_READ
     marker = f"<!-- remaining-scope-pending hash:{digest} -->"
     if any(marker in body for body in fleet_bodies(existing)):
         return True
@@ -186,28 +196,38 @@ def parse_scope_blocks(text: str) -> list[tuple[str, str]]:
     return blocks
 
 
-def filed_comment_body(repo_full_name: str, pr_number: int) -> str | None:
+def filed_comment_body(repo_full_name: str, pr_number: int):
     """The body of the PR's fleet comment carrying FILED_MARKER (the one post_filed_comment()
-    posted), or None if there is none or the comments can't be read."""
-    comments = fetch_raw_comments(repo_full_name, pr_number)
+    posted), or None if there is none. COULD_NOT_READ when the comments cannot be read: never "none"."""
+    try:
+        comments = fetch_raw_comments(repo_full_name, pr_number)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return COULD_NOT_READ
+    if comments is None:
+        return COULD_NOT_READ
     return "\n".join(body for body in fleet_bodies(comments) if FILED_MARKER in body) or None
 
 
-def already_filed(repo_full_name: str, pr_number: int) -> bool:
+def already_filed(repo_full_name: str, pr_number: int):
     """Dedup guard: a PR re-prosecuted after a push (rebase, a fresh commit) would
     otherwise refile the same remaining scope every single time. Checks the PR's own
     comments for this module's own marker, posted by post_filed_comment() below. Named
     limitation, not silently assumed away: a genuinely NEW remaining scope found on a
     later prosecution of the same PR won't get filed once the marker exists -- acceptable
     for this scope, the same trade-off closure.py's own once-per-issue markers make.
+    COULD_NOT_READ when the comments cannot be read: never "not filed yet" (it would refile). The pipeline files
+    nothing then, as prosecutor_defects.already_filed() does.
     """
-    return filed_comment_body(repo_full_name, pr_number) is not None
-
-
-def filed_issue_links(repo_full_name: str, pr_number: int) -> list[str] | None:
-    """The forked issues ('#N: title' lines) listed in the PR's filed-marker comment, or
-    None if the marker is absent."""
     body = filed_comment_body(repo_full_name, pr_number)
+    return COULD_NOT_READ if body is COULD_NOT_READ else body is not None
+
+
+def filed_issue_links(repo_full_name: str, pr_number: int):
+    """The forked issues ('#N: title' lines) listed in the PR's filed-marker comment, or
+    None if the marker is absent. COULD_NOT_READ when the comments cannot be read: never "absent"."""
+    body = filed_comment_body(repo_full_name, pr_number)
+    if body is COULD_NOT_READ:
+        return COULD_NOT_READ
     if body is None:
         return None
     return re.findall(r"^- (#\d+: .*)$", body, re.MULTILINE)
@@ -262,17 +282,28 @@ def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, ful
     if not blocks:
         return "no parseable 'Remaining scope' blocks: nothing to file"
 
-    if already_filed(repo_full_name, pr_number):
+    filed_before = already_filed(repo_full_name, pr_number)
+    if filed_before is COULD_NOT_READ:  # as prosecutor_defects: nothing is filed over a read that failed
+        print(f"prosecutor_remaining_scope: comments of {repo_full_name}#{pr_number} could not be read, filing nothing",
+              flush=True)
+        return "the PR's comments could not be read: nothing filed"
+    if filed_before:
         return "already filed on an earlier prosecution of this PR: skipped"
 
     parent_body = ""
     if parent_issue is not None:
-        from consumer.dispatch import fetch_issue
-        parent_body = ((fetch_issue(repo_full_name, parent_issue) or {}).get("body") or "")
+        from consumer.closure import fetch_issue
+        parent = fetch_issue(repo_full_name, parent_issue, strict=True)
+        if parent is COULD_NOT_READ:  # not "no parent text": a fork of a live-criterion fork would be filed as code
+            print(f"prosecutor_remaining_scope: {repo_full_name}#{parent_issue} could not be read, filing nothing",
+                  flush=True)
+            return "the parent issue could not be read: nothing filed"
+        parent_body = (parent or {}).get("body") or ""
 
     filed: list[tuple[str, int]] = []
     notes: list[str] = []
     pending: list[str] = []
+    unread: list[str] = []
     for title, body in blocks:
         digest = remainder_hash(title, body)
         kind = classify_remainder(title, body)
@@ -282,7 +313,12 @@ def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, ful
                 and _LIVE_SIGNALS.search(own_scope_text(parent_body)):
             kind = KIND_LIVE
         if kind != KIND_CODE:
-            if parent_issue is not None and record_pending(repo_full_name, parent_issue, kind, title, body, digest):
+            recorded = (record_pending(repo_full_name, parent_issue, kind, title, body, digest)
+                        if parent_issue is not None else False)
+            if recorded is COULD_NOT_READ:
+                notes.append(f"{kind} remainder {title!r}: not recorded, #{parent_issue}'s comments could not be read")
+                unread.append(title)
+            elif recorded:
                 notes.append(f"{kind} remainder {title!r}: recorded as Pending on #{parent_issue}, not forked")
                 pending.append(title)
             else:
@@ -294,6 +330,10 @@ def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, ful
             notes.append(msg)
             continue
         existing = find_existing_fork(repo_full_name, title, digest)
+        if existing is COULD_NOT_READ:  # nothing is filed over a search that failed
+            notes.append(f"remainder {title!r}: not filed, the repo's open issues could not be read")
+            unread.append(title)
+            continue
         if existing is not None:
             notes.append(f"remainder {title!r}: linked to existing #{existing}, not refiled")
             filed.append((title, existing))
@@ -301,6 +341,9 @@ def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, ful
         issue_number = file_scope_issue(repo_full_name, pr_number, title, body, claim, parent_issue)
         if issue_number is not None:
             filed.append((title, issue_number))
+
+    if unread:  # no filed-marker comment: the next prosecution reads again and files only what is still missing
+        return "; ".join(notes) + f" (nothing marked filed: {len(unread)} block(s) could not be checked)"
 
     # Every block forked or recorded as Pending: the remainder is tracked, so the PR carries the marker and the
     # SURVIVES-INCOMPLETE merge goes ahead (an owner-only remainder alone would hold the PR for good).

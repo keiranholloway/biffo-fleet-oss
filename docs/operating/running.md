@@ -57,6 +57,14 @@ Run `biffo-fleet run` under systemd (or similar) with `Restart=always`. With the
 The poller touches the heartbeat file (`[paths] heartbeat_path`); its second line holds the
 deployed commit. On start it logs `poll: listening on ... at <sha>`.
 
+## A failed permission lookup
+
+An issue is triaged only for a trusted author, and a parked one re-triaged after a body edit only for an editor with
+write access. A lookup that fails is not a "no": it is checked again at the following check passes, and
+`pending-intake.json` in the state directory keeps the pending check across restarts. Past `retries.per_item` retries
+an opened issue waits on the fleet-gap issue; an edited one keeps its labels, is named on that issue, and is checked
+again once it closes.
+
 ## Claude usage limit
 
 A run that ends on a usage limit (or the API's rate-limit or overloaded error) pauses the whole fleet until the
@@ -67,6 +75,10 @@ the reset and runs again what it deferred. The log shows `usage-limit: PAUSE` an
 
 When the limit is hit on 3 or more of the last 7 days, or one pause lasts more than 6 hours, the fleet opens one
 decision issue in its own repo and reuses it.
+
+With `[aws] dashboard_bucket` set, the current pause and the hits of the last 7 days are also
+[published to that bucket](install.md#publishing-the-usage-limit-status). A failed write is logged
+(`usage-limit: could not publish`) and holds nothing up.
 
 ## Self-deploy
 

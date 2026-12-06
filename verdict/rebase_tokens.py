@@ -1,5 +1,7 @@
-"""Conflict-resolution verdict vocabulary. Two tokens, same no-partial-credit discipline
-as verdict/build_tokens.py -- the rebaser never commits or pushes itself even on
+"""Conflict-resolution verdict vocabulary. Three tokens: RESOLVED, COULD_NOT_RESOLVE, and
+BOUNDS_EXTENSION_NEEDED (the resolution needs something outside fleet-bounds.yml, see
+consumer/bounds_extension.py). Same no-partial-credit discipline as
+verdict/build_tokens.py -- the rebaser never commits or pushes itself even on
 RESOLVED, see consumer/rebase.py's finish_merge_and_push(), which additionally refuses to
 trust a RESOLVED claim at all if any literal conflict marker survives in the resolved
 files -- this is the highest-judgment, highest-blast-radius agent in the pipeline

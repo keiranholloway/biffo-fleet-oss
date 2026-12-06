@@ -95,6 +95,9 @@ class ClaimReadyIssueTest(unittest.TestCase):
         p = patch.dict("os.environ", {"FLEET_STATE_DIR": d.name})
         p.start()
         self.addCleanup(p.stop)
+        p = patch("consumer.budget.allow", return_value=True)  # budget unspent (its own tests: test_budget)
+        p.start()
+        self.addCleanup(p.stop)
 
     @patch("consumer.issue_state.current_issue_view", return_value=(False, {"waiting"}))
     @patch("consumer.transition.transition")

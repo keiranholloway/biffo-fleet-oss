@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from consumer import prosecutor_remaining_scope
@@ -84,12 +85,12 @@ class AlreadyFiledTest(unittest.TestCase):
 
     @patch("consumer.owner_comments.env_for")
     @patch("consumer.owner_comments._run")
-    def test_gh_failure_fails_closed_to_false(self, mock_run, mock_env):
-        # Fail-first target: a broken `gh` call must never look like "already filed" and
-        # silently suppress a real filing.
+    def test_unreadable_comments_count_as_filed(self, mock_run, mock_env):
+        # guards: biffo-fleet#1144 -- a failed read was "nothing filed yet", so a re-prosecution whose
+        # comment read failed filed the same defects again. Refiling is worse than not filing.
         mock_env.return_value = FAKE_ENV
-        mock_run.return_value = completed(1, stderr="not found")
-        self.assertFalse(prosecutor_defects.already_filed("owner/repo", 6))
+        mock_run.return_value = completed(1, stderr="HTTP 502")
+        self.assertTrue(prosecutor_defects.already_filed("owner/repo", 6))
 
 
 class FileDefectIssueTest(unittest.TestCase):
@@ -163,6 +164,63 @@ class DispatchProsecutorDefectsTest(unittest.TestCase):
         outcome = prosecutor_defects.dispatch_prosecutor_defects("owner/repo", 6, SAMPLE_SINGLE)
         mock_comment.assert_not_called()
         self.assertIn("filing failed for every defect", outcome)
+
+
+class BoundedFilingTest(unittest.TestCase):
+    """biffo-fleet#1144: a finding whose cause an open issue covers is added there, and one prosecution
+    files at most one new issue."""
+
+    def setUp(self):
+        patches = {
+            "already": patch("consumer.prosecutor_defects.already_filed", return_value=False),
+            "comment": patch("consumer.prosecutor_defects.post_filed_comment", return_value=True),
+            "file": patch("consumer.prosecutor_defects.file_defect_issue", return_value=1200),
+            "env": patch("consumer.prosecutor_defects.env_for", return_value=FAKE_ENV),
+            "run": patch("consumer.prosecutor_defects._run"),
+        }
+        self.m = {k: p.start() for k, p in patches.items()}
+        for p in patches.values():
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def block(title, body):
+        return f"### Unrelated defect found\n{title}\n{body}\n\n"
+
+    def issue_read(self, state="open", body="Original body.", pr=False):
+        return completed(0, stdout=json.dumps({"state": state, "body": body, "pr": pr}))
+
+    def test_a_named_open_issue_gets_the_finding_and_nothing_is_filed(self):
+        self.m["run"].side_effect = [self.issue_read(), completed(0)]
+        text = self.block("Reader X treats a failed read as absent", "Same cause as #997\nDetails of X.") + "VERDICT: SURVIVES"
+        outcome = prosecutor_defects.dispatch_prosecutor_defects("o/r", 6, text)
+        self.m["file"].assert_not_called()
+        patch_call = self.m["run"].call_args_list[1].args[0]
+        self.assertEqual(patch_call[:4], ["gh", "api", "-X", "PATCH"])
+        self.assertIn("repos/o/r/issues/997", patch_call)
+        written = patch_call[-1]
+        self.assertTrue(written.startswith("body=Original body."))
+        self.assertIn("Details of X.", written)
+        self.assertNotIn("Same cause as", written)
+        self.m["comment"].assert_called_once_with("o/r", 6, [], [("Reader X treats a failed read as absent", 997)])
+        self.assertIn("added 1", outcome)
+
+    def test_a_named_closed_issue_or_unreadable_one_is_filed_as_before(self):
+        for read in (self.issue_read(state="closed"), completed(1, stderr="HTTP 502"), self.issue_read(pr=True)):
+            with self.subTest(read=read):
+                self.m["file"].reset_mock()
+                self.m["run"].side_effect = [read]
+                text = self.block("T", "Same cause as #5\nBody.")
+                prosecutor_defects.dispatch_prosecutor_defects("o/r", 6, text)
+                self.m["file"].assert_called_once_with("o/r", 6, "T", "Body.")
+
+    def test_several_new_causes_file_one_issue_holding_them_all(self):
+        text = self.block("A", "Body A.") + self.block("B", "Body B.") + self.block("C", "Body C.")
+        prosecutor_defects.dispatch_prosecutor_defects("o/r", 6, text)
+        self.m["file"].assert_called_once()
+        repo, pr, title, body = self.m["file"].call_args.args
+        self.assertEqual(title, "A")
+        for part in ("Body A.", "**B**", "Body B.", "**C**", "Body C."):
+            self.assertIn(part, body)
 
 
 if __name__ == "__main__":

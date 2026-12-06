@@ -20,6 +20,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from consumer import no_verdict, pool
+from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.ci_evidence import default_branch_ci_evidence
 from consumer.closure import check_issue_closure
@@ -168,13 +170,17 @@ def _resolved_repos_section(resolved_repos: list[str] | None) -> str:
     )
 
 
-def run_triage_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None, str]:
+def run_triage_check(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+                     result: dict | None = None) -> tuple[str | None, str]:
     """Runs consumer/runner/ (triage) and bin/extract_verdict.py triage from ORCHESTRATOR_HOME,
     exactly as run_closure_check() in closure.py does for the closer -- with the correct
     GH_TOKEN for repo_full_name's owner in its environment, plus read-only CloudWatch
     Logs/Metrics access when configured (agent_env_for) -- because an issue can look plausible until you check whether the live
-    symptom it cites has actually been measured, which the checkout alone can't answer.
+    symptom it cites has actually been measured, which the checkout alone can't answer. `timeout`
+    overrides the repo's wall-clock cap; with no token, result["cause"] names why (one of no_verdict.CAUSES).
     """
+    result = {} if result is None else result
+    timeout = timeout or agent_timeout_for(repo_full_name)
     output_path = agent_output_path("triage")
     try:
         try:
@@ -182,12 +188,14 @@ def run_triage_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[st
                 [sys.executable, "-m", "consumer.runner", "triage", brief, str(output_path), str(workdir)],
                 cwd=ORCHESTRATOR_HOME,
                 env=agent_env_for(repo_full_name),
-                timeout=agent_timeout_for(repo_full_name),
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"triage: triage agent {kill_reason(e, agent_timeout_for(repo_full_name))}; not retrying")
+            log(f"triage: triage agent {kill_reason(e, timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None, killed("triage agent", e)
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the triage agent produced no output at all)"
 
         full_text = read_result_text(output_path)
@@ -197,6 +205,7 @@ def run_triage_check(workdir: Path, brief: str, repo_full_name: str) -> tuple[st
             cwd=ORCHESTRATOR_HOME,
         )
         if extract.returncode != 0:
+            result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
         return extract.stdout.strip(), full_text
     finally:
@@ -222,28 +231,42 @@ def _needs_human_outcome(labelled: bool) -> str:
 
 
 def _blocked_outcome(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str,
-                     targets: list[str], ok: list[bool], full_text: str, workdir) -> str:
+                     targets: list[str], ok: list[bool], full_text: str, workdir, claimed: bool = False) -> str:
     """The BLOCKED_ON outcome. A wait that could not be recorded is a fault, never an outcome: the
-    issue must leave triage with a state, so unless it already carries one (wait_on's own refusal
-    escalates) it goes to needs-human with a comment naming the target(s)."""
+    issue must leave triage with a state, so unless it already carries one other than `ready` (wait_on's
+    own refusal escalates) it goes to needs-human with a comment naming the target(s). `ready` alone is
+    no route: the next claim pass would triage the issue again for as long as the write keeps failing.
+    `claimed`: the caller is the implementer's open-PR check, holding the claim, so in-progress is no route
+    either (releasing the claim would put the issue back to `ready`). Labels or owner answers that cannot be read
+    leave the step for redelivery (pool.RecordUnread)."""
     names = ", ".join(targets)
     if all(ok):
         return f"BLOCKED_ON: {names} (wait recorded)"
-    from consumer.issue_state import RECOGNISED_STATE_LABELS, current_issue_labels
+    from consumer.issue_state import IN_PROGRESS_LABELS, RECOGNISED_STATE_LABELS, STATE_READY, current_issue_labels
 
     labels = current_issue_labels(repo_full_name, issue_number)
-    if labels is not None and labels & RECOGNISED_STATE_LABELS:
+    if labels is None:  # not "no state": it may already carry one, and would be parked over it
+        pool.defer(f"{repo_full_name}#{issue_number}: its labels could not be read", pool.RecordUnread)
+    no_route = {STATE_READY} | (IN_PROGRESS_LABELS if claimed else set())
+    if labels is not None and labels & (RECOGNISED_STATE_LABELS - no_route):
         return f"BLOCKED_ON: {names} (wait FAILED; issue already has a state)"
     failed = [t for t, good in zip(targets, ok) if not good] or targets
     why = (f"the wait on {', '.join(failed)} could not be recorded (the target could not be linked or "
            "the wait record could not be written)")
+    item = Item(repo_full_name, issue_number)
+    found = f"{'The open-PR check before implementing' if claimed else 'Triage'} found this issue blocked on {names}"
+    answer = waiting.unacted_answer(item)
+    if answer is COULD_NOT_READ:  # never a new proposal over an answer that may be there
+        pool.defer(f"{repo_full_name}#{issue_number}: its owner answers could not be read", pool.RecordUnread)
     labelled = decide(
-        Item(repo_full_name, issue_number), context=f"Title: {issue_title}\n\n{issue_body}",
-        reserved=f"Triage found this issue blocked on {names}, but {why}. Decide what it should wait on, or release it.",
-        fallback_comment=(f"Triage found this issue blocked on {names}, but {why}. Labelled needs-human so it is "
+        # With an owner answer not yet acted on, a proposal is skipped and nothing is labelled: post the fault itself.
+        item, context=f"Title: {issue_title}\n\n{issue_body}", propose=answer is None,
+        reserved=f"{found}, but {why}. Decide what it should wait on, or release it.",
+        fallback_comment=(f"{found}, but {why}. Labelled needs-human so it is "
                           "not left without a state; fix or remove the dependency and the fleet will pick it up again."
                           f"\n\n(via {PRODUCT_NAME})"),
-        agent="triage", outcome="NOT_READY", workdir=workdir, post_comment=_post_comment_for_decide)
+        agent=None if claimed else "triage", outcome=None if claimed else "NOT_READY", workdir=workdir,
+        post_comment=_post_comment_for_decide)
     return f"BLOCKED_ON: {names} (wait FAILED), {labelled.describe()}"
 
 
@@ -270,17 +293,33 @@ def format_epic_comment(full_text: str) -> str:
 
 def _held_wait(repo_full_name: str, issue_number: int) -> str | None:
     """Triage may add waits but never drop one it did not create: an item still waiting on an open item stays
-    `waiting` on it when triage reads the body as READY. None when nothing is open (or the record is unreadable)."""
-    try:
-        from consumer import waiting
+    `waiting` on it when triage reads the body as READY. None when nothing is open. A record that cannot be read is
+    never "nothing open" (a held item would be released to `ready`): the step is left for redelivery
+    (pool.RecordUnread)."""
+    from consumer import waiting
 
-        item = Item(repo_full_name, issue_number)
-        open_ = waiting.open_waits(item)
-        if not open_:
-            return None
-        return f"READY: left waiting -- recorded wait on open {', '.join(open_)} is kept"
+    try:
+        open_ = waiting.open_waits(Item(repo_full_name, issue_number))
     except Exception:  # noqa: BLE001
+        open_ = COULD_NOT_READ
+    if open_ is COULD_NOT_READ:
+        pool.defer(f"{repo_full_name}#{issue_number}: its record could not be read, so its waits are unknown",
+                   pool.RecordUnread)
+    if not open_:
         return None
+    return f"READY: left waiting -- recorded wait on open {', '.join(open_)} is kept"
+
+
+def _existing_labels(repo_full_name: str, issue_number: int) -> set:
+    """The issue's labels. Labels that cannot be read are never "no labels" (an epic would then take the triage token
+    instead of the planner): the triage is left for redelivery (pool.RecordUnread)."""
+    try:
+        labels = epic_issue_labels(repo_full_name, issue_number)
+    except Exception:  # noqa: BLE001 -- no credentials for the repo
+        labels = None
+    if labels is None:
+        pool.defer(f"{repo_full_name}#{issue_number}: its labels could not be read", pool.RecordUnread)
+    return set(labels)
 
 
 def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str, default_branch: str,
@@ -305,13 +344,22 @@ def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title:
     (consumer.closure.check_issue_closure) for independent verification: triage's own reasoning can say outright "the resync ... looks
     done", but NOT_READY would have parked it at needs-human anyway. Only if the closer,
     armed with that evidence, still can't confirm it does this reach needs-human -- a
-    genuinely earned stop condition, not a default. No verdict at all (the checkout was
-    unusable, or the agent was genuinely unsure) leaves the issue completely untouched --
-    for a later attempt, not forced into any bucket.
+    genuinely earned stop condition, not a default. A run without a verdict, with a NOT_READY that has no
+    `### Ask`, or with a BLOCKED_ON that has neither a `### Blocked on:` target nor an
+    `### Unresolved prerequisite:`, and no other route, is routed by no_verdict.settle(): counted, retried once,
+    then the issue waits on a fleet gap.
     """
     from consumer.discard_pr import resolved_discards
     discarded = resolved_discards(repo_full_name, issue_number, issue_title, issue_body)
-    blocked = route_to_open_pr(repo_full_name, issue_number, issue_title, issue_body, exclude=discarded)
+    if discarded is COULD_NOT_READ:  # not "none discarded": triage would wait on a PR the owner said to discard
+        pool.defer(f"{repo_full_name}#{issue_number}: the owner's decision could not be read", pool.RecordUnread)
+    workdir = None
+
+    def wait_failed(targets: list[str], ok: list[bool]) -> str:
+        return _blocked_outcome(repo_full_name, issue_number, issue_title, issue_body, targets, ok, "", workdir)
+
+    blocked = route_to_open_pr(repo_full_name, issue_number, issue_title, issue_body, exclude=discarded,
+                               on_failed=wait_failed)
     if blocked:
         return blocked
 
@@ -335,22 +383,57 @@ def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title:
     workdir = checkout_pr(repo_full_name, default_branch)
     write_dispatch_status(workdir, repo_full_name, issue_number, "triaging")
     try:
-        owner_comments_text = owner_input(Item(repo_full_name, issue_number)).section()
+        owner = owner_input(Item(repo_full_name, issue_number))
+        owner_comments_text = owner.section()
         referenced_specs_text = fetch_referenced_specs_section(repo_full_name, issue_number, issue_body)
         resolved = find_bare_repo_mentions(f"{issue_title}\n{issue_body}\n{owner_comments_text}", load_enabled_repos())
         ci = default_branch_ci_evidence(repo_full_name, default_branch, f"{issue_title}\n{issue_body}\n{owner_comments_text}")
         brief = build_triage_brief(issue_title, issue_body, workdir, owner_comments_text, referenced_specs_text, resolved, ci)
-        token, full_text = run_triage_check(workdir, brief, repo_full_name)
+        routed: dict = {}  # what unusable() read or did for the run it accepted
 
-        if token is None:
-            return "NONE: left untouched"
+        def unusable(value) -> bool:
+            """True for a run settle() counts as one without a verdict: no token, or a NOT_READY with no
+            `### Ask`, or a BLOCKED_ON with no `### Blocked on:` target and no `### Unresolved prerequisite:`,
+            that is not routed without one (an epic goes to the planner, a missing symbol that an open PR adds
+            to a wait on that PR)."""
+            routed.clear()
+            token, full_text = value
+            if token is None:
+                return True
+            if token == "NOT_READY":
+                if extract_ask(full_text) is not None:
+                    return False
+                lacks = "an ask"
+            elif token == "BLOCKED_ON":
+                if parse_blocked_targets(full_text, repo_full_name) or parse_unresolved_prerequisites(full_text):
+                    return False
+                lacks = "a target or an unresolved prerequisite"
+            else:
+                return False
+            labels = _existing_labels(repo_full_name, issue_number)
+            if STATE_EPIC in labels:
+                routed["labels"] = labels
+                return False
+            routed["symbol"] = route_missing_symbols(
+                repo_full_name, issue_number, workdir, default_branch, parse_missing_symbols(full_text),
+                on_failed=wait_failed)
+            if routed["symbol"]:
+                return False
+            log(f"triage: {repo_full_name}#{issue_number} {token} without {lacks}, counted as no verdict")
+            return True
+
+        settled = no_verdict.settle(
+            Item(repo_full_name, issue_number), "triage",
+            no_verdict.input_key(issue_title, issue_body, owner.inputs()),
+            lambda timeout, result: run_triage_check(workdir, brief, repo_full_name, timeout=timeout, result=result),
+            missing=unusable, resume=no_verdict.RESUME_TRIAGE)
+        token, full_text = settled.value
+        if settled.waiting:
+            return settled.waiting
 
         # An issue that already carries `epic` always goes to the planner, whatever the agent
         # answered: the owner's approval of the decomposition is never skipped by a triage judgement.
-        try:
-            existing_labels = epic_issue_labels(repo_full_name, issue_number) or set()
-        except Exception:  # noqa: BLE001 -- unreadable labels: fall through to the token
-            existing_labels = set()
+        existing_labels = routed.get("labels") or _existing_labels(repo_full_name, issue_number)
         if STATE_EPIC in existing_labels and token != "EPIC":
             print(f"triage: {repo_full_name}#{issue_number} already carries `epic`; token {token} overridden -> planner", flush=True)
             plan_outcome = dispatch_planner(
@@ -360,8 +443,9 @@ def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title:
             return f"EPIC: already labelled epic (triage said {token}), planner: {plan_outcome}"
 
         if token in ("BLOCKED_ON", "NOT_READY"):
-            via_symbol = route_missing_symbols(
-                repo_full_name, issue_number, workdir, default_branch, parse_missing_symbols(full_text))
+            via_symbol = routed.get("symbol") or route_missing_symbols(
+                repo_full_name, issue_number, workdir, default_branch, parse_missing_symbols(full_text),
+                on_failed=wait_failed)
             if via_symbol:
                 return via_symbol
 
@@ -372,15 +456,17 @@ def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title:
             if log_blocked:
                 print(f"triage: BLOCKED_ON local targets {log_blocked}", flush=True)
             if not targets:
+                # unusable() counted or routed a run that has neither a target nor an unresolved prerequisite.
                 # A prerequisite that cannot be resolved to a concrete issue is the only
                 # BLOCKED_ON that becomes an ask -- and the ask names what is unresolvable.
                 unresolved = parse_unresolved_prerequisites(full_text)
-                if not unresolved:
-                    return "BLOCKED_ON: no `### Blocked on:` target given, left untouched"
                 # Triage could not name the producing issue: try to resolve the release/deploy
                 # to one deterministically before ever asking the owner.
                 targets = resolve_release_prerequisites(
                     repo_full_name, issue_number, f"{issue_title}\n{issue_body}\n{owner_comments_text}", unresolved)
+                if targets is COULD_NOT_READ:  # not "unresolved": the owner is not asked about a prerequisite unread
+                    pool.defer(f"{repo_full_name}#{issue_number}: its release prerequisites could not be read",
+                               pool.RecordUnread)
                 if targets:
                     ok = [depend_on_target(repo_full_name, issue_number, t, "release resolved to its producing issue",
                                            until_closed=True) for t in targets]
@@ -405,15 +491,14 @@ def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title:
             return _blocked_outcome(repo_full_name, issue_number, issue_title, issue_body, targets, ok, full_text, workdir)
 
         if token == "NOT_READY":
-            ask = extract_ask(full_text)
-            if ask is None:
-                # A NOT_READY that doesn't say what it needs from the human is unusable,
-                # same as a missing verdict: leave the issue untouched for a later attempt.
-                return "NONE: NOT_READY without an ask, left untouched"
+            ask = extract_ask(full_text)  # never None here: unusable() counted or routed a run without one
             reserved = extract_reserved_decision(full_text) or ask
             from consumer import waiting
 
-            if waiting.unacted_answer(Item(repo_full_name, issue_number)) is not None:
+            answer = waiting.unacted_answer(Item(repo_full_name, issue_number))
+            if answer is COULD_NOT_READ:  # never ask again over an answer that may be there
+                pool.defer(f"{repo_full_name}#{issue_number}: its owner answers could not be read", pool.RecordUnread)
+            if answer is not None:
                 # The owner answered and no agent but triage has run since: it is not asked again.
                 print(f"triage: {repo_full_name}#{issue_number} NOT_READY after an unacted owner answer -- proceeding on it", flush=True)
                 held = _held_wait(repo_full_name, issue_number)
@@ -486,6 +571,10 @@ def check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title: 
                            default_branch: str, keep_ready: bool = False) -> str:
     """_check_ready_for_triage(), and a READY verdict is recorded against the issue's body so the issue is not
     triaged again while it stays `ready` with that body (budget.triaged_ready)."""
+    from consumer import capability_gap
+    held = capability_gap.held_for_owner(repo_full_name, issue_number, issue_title, issue_body, "triage")
+    if held:  # no `ready` label, no planner: the owner decides a gap issue
+        return held
     outcome = _check_ready_for_triage(repo_full_name, issue_number, issue_title, issue_body, default_branch,
                                       keep_ready=keep_ready)
     if outcome.startswith("READY"):

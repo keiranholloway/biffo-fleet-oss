@@ -3,6 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from consumer._testing import no_decider
 from consumer import waiting
 from consumer.test_needs_human import R
 from consumer.test_verification_outcomes import CloserBase
@@ -11,6 +12,7 @@ from consumer.transition import Item
 BLOCKER = "example-owner/biffo-template#32"
 
 
+@no_decider
 class WaitsTest(CloserBase):
     def setUp(self):
         super().setUp()

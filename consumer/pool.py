@@ -23,6 +23,11 @@ class UsageLimited(AgentDeferred):
     handlers that would otherwise record a failure let it through and put back what they had changed."""
 
 
+class RecordUnread(AgentDeferred):
+    """The deferral of a failure that could not be recorded (the item's fleet record could not be read): no restart
+    follows, so a claim held for the work is put back for the redelivery."""
+
+
 _local = threading.local()
 
 
@@ -30,8 +35,17 @@ def deferred_on_this_thread() -> bool:
     return bool(getattr(_local, "deferred", False))
 
 
+def deferral() -> tuple[type[AgentDeferred], str] | None:
+    """Which deferral this thread's message was (the error class and its reason); None when it was not deferred."""
+    if not deferred_on_this_thread():
+        return None
+    return getattr(_local, "error", None) or AgentDeferred, getattr(_local, "reason", "")
+
+
 def clear_deferred() -> None:
     _local.deferred = False
+    _local.error = None
+    _local.reason = ""
     _local.on_start = None
     _local.on_cut = []
 
@@ -54,6 +68,8 @@ def defer(reason: str, error: type[AgentDeferred] = AgentDeferred):
     marked a fleet fault and not counted (a run of self-deploys could otherwise spend its budget
     on runs the fleet itself stopped). A crash (OOM, signal) never comes through here, so crash loops stay bounded."""
     _local.deferred = True
+    _local.error = error
+    _local.reason = reason
     _local.on_start = None
     marks, _local.on_cut = getattr(_local, "on_cut", []), []
     for mark in marks:
@@ -62,6 +78,19 @@ def defer(reason: str, error: type[AgentDeferred] = AgentDeferred):
         except Exception:  # noqa: BLE001 -- the record is advisory; the deferral must still happen
             pass
     raise error(reason)
+
+
+def skip_unread(run) -> tuple:
+    """run(), the step of one item in a loop over many: (its result, None), or (None, its RecordUnread) so the caller
+    goes on to the next item. One item's unreadable record must not stop the others: a record that stays unreadable
+    would stop them on every pass. The thread's deferral mark is cleared (it is per item); a caller holding a message
+    defers again once its loop is done. Every other deferral (a drain, a usage limit, no disk headroom) holds for all
+    items and propagates."""
+    try:
+        return run(), None
+    except RecordUnread as e:
+        clear_deferred()
+        return None, e
 
 
 class Dispatcher:
@@ -211,7 +240,11 @@ class agent_slot:
             self.d.acquire_agent()
         record, _local.on_start = getattr(_local, "on_start", None), None
         if record is not None:  # the agent starts: its attempt is charged now (budget.allow() recorded nothing)
-            record()
+            try:
+                record()
+            except BaseException:  # not started (an attempt that could not be charged defers): free the slot
+                self.__exit__(None, None, None)
+                raise
         return self
 
     def __exit__(self, *exc):

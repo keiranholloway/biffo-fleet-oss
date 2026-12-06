@@ -46,6 +46,13 @@ the merged commit, a `### Heading` block in a later verdict comment, a command a
 response, a workflow run). Never write an item nobody can observe; it would wait for ever after the merge. Where
 the epic's own after-merge item has no observable form, ask for one: return `NEEDS_DECISION`, quoting the item.
 
+A `Verified after merge` item also names the event that will make it observable, in a form the fleet can wait on: an
+issue or PR the item is itself about (`owner/repo#N`), `workflow_succeeded(<owner/repo>, <workflow file>, <sha>)`,
+`delivered(<owner/repo>, <sha>)`, `release_published(<owner/repo>, <tag>)`, or `agent_ran(<agent>, <sha>)` (the next
+run of that fleet agent, `epic_closer` for a closer run on an epic, on fleet code containing `<sha>`; before the merge
+say "the merge commit"). An item that is only "X never happens" also says which run has to happen for that to be
+checked: "none happened because nothing ran" proves nothing. Never name an unrelated item as a stand-in for an event.
+
 Format each milestone as its own block, in this exact shape, so a deterministic step can parse it
 without guessing:
 
@@ -63,7 +70,10 @@ paragraph: a deterministic step recognises them only on their own lines. When th
 
 A milestone only the owner can carry out (nothing to build, e.g. it needs a key no agent holds) says so in one
 paragraph with this sentence: `This is an owner action with no code to build, so do not dispatch an implementer.`
-A deterministic step recognises it and hands the issue to the owner instead of the implementer.
+A deterministic step recognises it and hands the issue to the owner instead of the implementer. Give it a
+`Depends-on:` line naming every milestone whose code the action needs (without one it waits on all earlier milestones
+with code to build). Say what the action must achieve and how it is checked; do not guess commands, paths, keys or
+values for code that does not exist yet: the fleet works the steps out from what merged.
 
 If the brief lists "Other repos a milestone may be filed in", a milestone whose work belongs in one
 of those repos (rather than the epic's own) gets a line `Repo: owner/repo` inside its block, using
@@ -109,10 +119,21 @@ Return exactly one of:
 - **`NEEDS_DECISION`** -- the epic's own text reserves a real decision that has to be made before
   any sensible breakdown can be drafted. State exactly what decision is missing, quoting the epic's
   own words where you can -- never a vague "this needs more thought".
+- **`BOUNDS_EXTENSION_NEEDED`** -- the plan needs something outside the fleet's bounded sets (see
+  "Bounds" above). Write the `### Bounds change` section before this line.
 
-If you cannot confidently reach either -- you ran out of reasonable effort, the checkout itself was
-unusable, or you are genuinely unsure -- do not guess. Write no `VERDICT:` line at all. An epic with
-no verdict is left exactly as it was, for a later attempt, not forced into either bucket.
+## When you cannot reach a verdict
+
+If you could not finish the proposal -- you ran out of reasonable effort, or the checkout itself was
+unusable -- do not guess. Write no `VERDICT:` line at all, and say what stopped you.
+
+That is not a quiet way to leave the epic alone: the fleet counts the run as unfinished. It runs you
+once more, and after a second run without a verdict the epic is put at `waiting` on the fleet-gap
+issue "CAPABILITY: an agent run ends without a verdict twice" until that one closes.
+
+A run that did finish ends with a verdict, even when doubts remain: `NEEDS_DECISION` where a real
+decision is missing, the bounds outcome above where it applies, otherwise `PLAN`, which a human reads
+and approves before anything is built.
 
 ## How your verdict is recorded
 
@@ -124,9 +145,9 @@ and looks for exactly one line, and only the LAST such line in your final messag
 VERDICT: <TOKEN>
 ```
 
-where `<TOKEN>` is exactly one of the two words above. Write it as the literal last line of your
+where `<TOKEN>` is exactly one of the three words above. Write it as the literal last line of your
 final message, nothing after it. If you do not write this line, the workflow treats your run as
-having reached no conclusion at all -- the epic is left untouched, exactly as if you had never run.
+one that never finished (see "When you cannot reach a verdict").
 
-Everything before that line is your proposal (on `PLAN`) or your reasoning (on `NEEDS_DECISION`);
+Everything before that line is your proposal (on `PLAN`) or your reasoning (otherwise);
 write as much as you need. The line itself must stand alone, with nothing else on it.

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from pathlib import Path
 
 from consumer import config
 from consumer.credentials import env_for, git_identity_env
+from consumer.reads import COULD_NOT_READ, error_line
 
 FLEET_REPO = config.get().fleet_repo  # [repos] fleet
 DEPLOY_DIR = Path(__file__).resolve().parent.parent
@@ -113,16 +115,39 @@ def _git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
 RUNNING_SHA: str | None = None
 
 
-def running_includes(sha: str) -> bool:
-    """True when the code this process runs contains commit `sha`. Fails closed: an unknown running commit, or one
-    the deploy clone cannot place, is not a yes."""
+def running_includes(sha: str):
+    """True when the code this process runs contains commit `sha`, False when it does not (or `sha` is empty or not a
+    commit the deploy clone has). COULD_NOT_READ when the running commit is unknown or git could not say: never "does
+    not contain it"."""
+    if not sha:
+        return False
     running = RUNNING_SHA or current_sha()
-    if not sha or running == "unknown":
-        return False
+    if running == "unknown":
+        return COULD_NOT_READ
+    return ancestry(sha, running)
+
+
+def ancestry(sha: str, commit: str):
+    """ancestry_answer() of `git merge-base --is-ancestor sha commit` in the deploy clone."""
     try:
-        return _git("merge-base", "--is-ancestor", sha, running).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        result = _git("merge-base", "--is-ancestor", sha, commit)
+    except (OSError, subprocess.SubprocessError) as e:
+        _log(f"self-deploy: could not read whether {commit[:10]} contains {sha[:10]}: {type(e).__name__}")
+        return COULD_NOT_READ
+    return ancestry_answer(result, sha, commit)
+
+
+def ancestry_answer(result: subprocess.CompletedProcess, sha: str, commit: str):
+    """What a `git merge-base --is-ancestor sha commit` run says: True or False (exit 0 or 1; False too when git says
+    the clone has no commit `sha`, so nothing in it contains it), else COULD_NOT_READ (logged): an error is never "not
+    an ancestor"."""
+    if result.returncode in (0, 1):
+        return result.returncode == 0
+    if re.search(rf"(Not a valid (commit|object) name|bad object) {re.escape(sha)}\b", result.stderr or ""):
         return False
+    _log(f"self-deploy: could not read whether {commit[:10]} contains {sha[:10]}: git exit {result.returncode}: "
+         f"{error_line(result.stderr)}")
+    return COULD_NOT_READ
 
 
 def current_sha(cwd: Path | None = None) -> str:
@@ -343,6 +368,10 @@ def _deploy() -> str:
     global _deployed_sha, _pending_since
     received = time.time()
     link = current_link()
+    if link is None and not (DEPLOY_DIR / ".git").exists():  # the container image, or a package install
+        _log(f"self-deploy: off, {DEPLOY_DIR} is not a git clone; upgrade by installing the new version "
+             "(for the container, pull or build a new image)")
+        return "not-migrated"
     if link is None or not link.is_symlink():
         _log(f"self-deploy: {DEPLOY_DIR} is not a release directory under a `current` symlink "
              f"({releases_root()}); not deploying until the install is migrated (consumer/README.md)")
@@ -360,7 +389,11 @@ def _deploy() -> str:
     if new_sha in (old_sha, _deployed_sha):
         _log(f"self-deploy: already at {old_sha}, nothing to deploy")
         return "up-to-date"
-    if _git("merge-base", "--is-ancestor", old_sha, new_sha).returncode != 0:
+    forward = ancestry(old_sha, new_sha)
+    if forward is COULD_NOT_READ:  # not "not a fast-forward": nothing is deployed, the next merge looks again
+        _log(f"self-deploy: could not read whether {new_sha} is a fast-forward of {old_sha}, not deploying")
+        return "merge-failed"
+    if not forward:
         _log(f"self-deploy: {new_sha} is not a fast-forward of {old_sha}")
         return "merge-failed"
 
@@ -370,8 +403,12 @@ def _deploy() -> str:
     if release is None:
         return "merge-failed"
 
-    changed = _git("diff", "--name-only", old_sha, new_sha).stdout.split()
-    if any(Path(f).name in DEPENDENCY_MANIFESTS and "/" not in f for f in changed):
+    diff = _git("diff", "--name-only", old_sha, new_sha)
+    changed = diff.stdout.split() if diff.returncode == 0 else None
+    if changed is None:  # not "no manifest changed": the sync is never skipped over a diff that could not be read
+        _log(f"self-deploy: git diff {old_sha[:7]}..{new_sha[:7]} failed ({(diff.stderr or '').strip()[:200]}); "
+             "syncing dependencies anyway")
+    if changed is None or any(Path(f).name in DEPENDENCY_MANIFESTS and "/" not in f for f in changed):
         failure = sync_dependencies(release)
         if failure is not None:
             _log(f"self-deploy: venv sync failed: {failure[-500:]}")

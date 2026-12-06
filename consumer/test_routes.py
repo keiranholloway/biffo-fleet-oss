@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from consumer import decide as D
-from consumer._testing import labels_written
+from consumer._testing import labels_written, no_decider, pr_names_no_issue
 from consumer.transition import Item
 from consumer.routes import DECISION, FAILURE, CLOSED, ROUTES, apply_route, route_for
 from verdict.tokens import TOKENS
@@ -22,6 +22,7 @@ class ProsecutorRoutesTest(unittest.TestCase):
         self.assertIsNone(route_for("prosecutor", "SURVIVES").state)
         self.assertIsNone(route_for("prosecutor", "SURVIVES-INCOMPLETE").state)
 
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_labels_written_by_decide(self):
         # UNVERIFIED is needs-human (escalate.fail writes the label); BROKEN/INERT write no label: the builder works the PR.
         for token in ("BROKEN", "INERT", "UNVERIFIED"):
@@ -51,6 +52,7 @@ class ProsecutorRoutesTest(unittest.TestCase):
                     patch("consumer.decide.filed_issue_links", return_value=["x"]), \
                     patch("consumer.decide.current_head_sha", return_value=SHA), \
                     patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
+                    patch("consumer.decide.squash_body_with_trailers", return_value=None), \
                     patch("consumer.decide.post_comment"), \
                     patch("consumer.transition._write_issue") as w, \
                     patch("consumer.decide.merge", return_value=True):
@@ -61,6 +63,7 @@ class ProsecutorRoutesTest(unittest.TestCase):
         for agent in ("builder", "rebaser"):
             self.assertEqual(route_for(agent, "BOUNDS_EXTENSION_NEEDED").state, "needs-human")
 
+    @patch("consumer.decide._head_with_ci_running", new=lambda *a, **k: None)  # the CI is read: none running
     def test_defect_routes_hold_even_with_high_confidence(self):
         # decide() merges non-merge routes only on a confidence merge; a defect verdict is never overridable.
         for token in ("BROKEN", "INERT"):
@@ -107,6 +110,7 @@ ISSUE_LABEL_ROUTES = {
 }
 
 
+@no_decider
 class IssueRoutesTest(unittest.TestCase):
     def test_every_issue_route_is_covered_here(self):
         issue = {k for k, r in ROUTES.items() if r.kind == "issue"}
@@ -212,6 +216,7 @@ class HumanKindTest(unittest.TestCase):
             apply_route("triage", "NOT_READY", "o/r", 4, fault=exception_fault(OSError("x")))
 
 
+@pr_names_no_issue
 class CapabilityRoutesTest(unittest.TestCase):
     def test_each_failure_route_takes_the_fault_as_its_cause(self):
         from consumer.escalate import exception_fault

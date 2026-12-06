@@ -21,6 +21,7 @@ from consumer.decide import (
 from consumer.filing_failure import preserve_failed_filing
 from consumer.issue_state import STATE_READY
 from consumer.owner_comments import trusted_issues
+from consumer.reads import COULD_NOT_READ
 
 MARKER_TEMPLATE = "<!-- fleet-merged-red-check: repo={repo} check={check} -->"
 OPEN_ISSUE_LIMIT = 500
@@ -93,12 +94,23 @@ def file_red_check_issue(repo_full_name: str, check: dict, pr_number: int, head_
 def check_merged_pr(repo_full_name: str, pr_number: int, head_sha: str,
                     base_ref: str | None, context: str = "webhook") -> str:
     """Inspects the merged PR's full rollup and files one deduped `ready` issue per
-    non-required failed check. Returns a human-readable outcome."""
-    failed = [c for c in failed_check_details(repo_full_name, pr_number) if c.get("runner_lost") is None]
+    non-required failed check. A check whose dedup lookup could not be read is not filed. Returns a human-readable
+    outcome."""
+    details = failed_check_details(repo_full_name, pr_number)
+    if details is COULD_NOT_READ:  # not "no completed failed checks". Not deferred: the handler also ran a deploy.
+        return "the check rollup could not be read, not checked"
+    unknown = [c["name"] for c in details if c.get("unknown")]
+    if unknown:  # a lost runner cannot be told from a failure: no red-check issue is filed for it
+        log(f"merged_check: {repo_full_name} PR #{pr_number}: the jobs of {', '.join(unknown)} could not be read, "
+            "not filed")
+    failed = [c for c in details if c.get("runner_lost") is None and not c.get("unknown")]
     if not failed:
-        return "no completed failed checks"
+        return ("the failed jobs of " + ", ".join(unknown) + " could not be read, not checked") if unknown \
+            else "no completed failed checks"
     base = base_ref or base_branch_name(repo_full_name, pr_number)
     required = required_check_contexts(repo_full_name, base) if base else None
+    # `required` None stays "none required": required_check_contexts() gives None for a branch with no protection
+    # too, and a red check on such a repo must still be filed. A required check filed by mistake is still a red one.
     offenders = non_required_failures(failed, required)
     if not offenders:
         return "only required checks failed (or none non-required)"
@@ -108,25 +120,33 @@ def check_merged_pr(repo_full_name: str, pr_number: int, head_sha: str,
         if tracked:
             outcomes.append(f"{check['name']}: already tracked")
         elif tracked is None:
-            # Can't verify dedup; fail loud rather than silent -- file anyway.
-            outcomes.append(f"{check['name']}: dedup lookup failed, filed={file_red_check_issue(repo_full_name, check, pr_number, head_sha)}")
+            # The open issues could not be read, so whether one already tracks this check is unknown: nothing is
+            # filed (a duplicate each time the lookup fails). Not deferred: the handler also ran a deploy.
+            log(f"merged_check: {repo_full_name} PR #{pr_number} could not read the open issues, so "
+                f"'{check['name']}' is not filed")
+            outcomes.append(f"{check['name']}: dedup lookup failed, not filed")
         else:
             outcomes.append(f"{check['name']}: filed={file_red_check_issue(repo_full_name, check, pr_number, head_sha)}")
     return "; ".join(outcomes)
 
 
 def find_merged_pr_by_sha(repo_full_name: str, head_sha: str) -> dict | None:
-    """The merged PR whose head commit is head_sha, or None."""
+    """The merged PR whose head commit is head_sha, or None (also when the listing could not be read, which is
+    logged as "could not read": the late check is then not inspected, as before)."""
     result = _run(
         ["gh", "pr", "list", "--repo", repo_full_name, "--state", "merged", "--search", head_sha,
          "--json", "number,headRefOid,baseRefName", "--limit", "10"],
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
+        log(f"merged_check: could not read the merged PRs of {repo_full_name} for {head_sha[:10]}: "
+            f"{(result.stderr or '').strip()[:200]}: no merged-PR check this time")
         return None
     try:
         prs = json.loads(result.stdout)
     except json.JSONDecodeError:
+        log(f"merged_check: could not read the merged PRs of {repo_full_name} for {head_sha[:10]}: output is not "
+            "JSON: no merged-PR check this time")
         return None
     for pr in prs if isinstance(prs, list) else []:
         if isinstance(pr, dict) and pr.get("headRefOid") == head_sha and pr.get("number"):

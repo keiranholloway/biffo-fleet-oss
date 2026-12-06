@@ -1,4 +1,6 @@
+import re
 import unittest
+from pathlib import Path
 
 from verdict.rebase_tokens import TOKENS, extract
 
@@ -21,6 +23,14 @@ class ExtractTest(unittest.TestCase):
         for token in TOKENS:
             with self.subTest(token=token):
                 self.assertEqual(extract(f"VERDICT: {token}"), token)
+
+
+class BriefStatesTheTokensTest(unittest.TestCase):
+    BRIEF = Path(__file__).resolve().parents[1] / ".claude" / "agents" / "rebaser.md"
+
+    def test_verdict_list_names_every_token(self):
+        listed = self.BRIEF.read_text().split("## Your verdict", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(sorted(re.findall(r"^- \*\*`([A-Z_]+)`\*\*", listed, re.MULTILINE)), sorted(TOKENS))
 
 
 if __name__ == "__main__":

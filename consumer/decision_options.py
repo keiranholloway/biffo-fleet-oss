@@ -22,6 +22,10 @@ import re
 from typing import NamedTuple
 
 MIN_OPTIONS = 2
+# The first line of every comment the fleet posts with `needs-human` starts with this and names the owner's action
+# (consumer/decision.py: action_line()). Readers of a comment's opening skip it (strip_action()), so comments
+# written before it existed and after are read the same way.
+ACTION_LEAD = "**Your action:**"
 MAX_OPTIONS = 4
 RECOMMENDED_MARKER = "**Recommended**"
 
@@ -95,3 +99,11 @@ def option_action(body: str) -> OptionAction | None:
             if cond:
                 conditions.append(cond)
     return OptionAction(note, conditions) if note else None
+
+
+def strip_action(body: str | None) -> str:
+    """`body` without its leading action line (ACTION_LEAD), left-stripped: the comment as it opened before #1163."""
+    text = (body or "").lstrip()
+    if text.startswith(ACTION_LEAD):
+        text = text.split("\n", 1)[1].lstrip() if "\n" in text else ""
+    return text

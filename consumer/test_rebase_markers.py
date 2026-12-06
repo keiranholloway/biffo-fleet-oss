@@ -88,7 +88,7 @@ class MarkersLeftGetOneMorePassTest(unittest.TestCase):
         """`passes` are (token, file text after the pass) for each rebaser run, in order."""
         runs = iter(passes)
 
-        def rebaser(workdir, brief, repo):
+        def rebaser(workdir, brief, repo, **_):
             token, text = next(runs)
             self.file.write_text(text)
             return token, f"pass verdict {token}"

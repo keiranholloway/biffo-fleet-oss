@@ -109,6 +109,14 @@ still failed -- never that you decided not to.
    "works better", an event nobody can see) would wait for ever after the merge: it is a NOT_READY
    finding, and the `### Ask` quotes the item and asks for an observable form of it.
 
+   A `Verified after merge` item also names the event that will make it observable, in a form the fleet can wait on:
+   an issue or PR the item is itself about, `workflow_succeeded(...)`, `delivered(...)`, `release_published(...)`, or
+   `agent_ran(<agent>, <sha>)` (the next run of that fleet agent, `epic_closer` for a closer run on an epic, on fleet
+   code containing `<sha>`, which before the merge is "the merge commit"). An item that is only "X never happens" also
+   says which run has to happen for that to be checked. Where the item's own words settle the event, state its form in
+   your reasoning; where they do not (including a "never happens" item with no run to check it on), that is the same
+   NOT_READY finding. Never name an unrelated item as a stand-in for an event.
+
 4. **Or is this actually a tracker for several other issues?** An epic, a phase index, a
    retrospective with no fix of its own, a multi-milestone programme -- this is not a defect in the
    issue, it is a different KIND of issue, and it gets its own verdict: `EPIC`, not `NOT_READY`. Do
@@ -179,9 +187,11 @@ Return exactly one of:
   Never write this block for the other NOT_READY reasons (missing reference, no way to tell when
   it's done).
 
-  A `NOT_READY` without a non-empty `### Ask` block is discarded as if no verdict was written.
-  Humans make judgement calls and product decisions; never use `NOT_READY` for size, splitting,
-  or a repo the consumer already resolved.
+  A `NOT_READY` without a non-empty `### Ask` block asks nobody: unless the fleet can route it
+  without one (a `### Missing symbol` that an open PR adds, or an issue already labelled `epic`), the
+  run counts as one that never finished (see "When you cannot reach a verdict"). Humans make
+  judgement calls and product decisions; never use `NOT_READY` for size, splitting, or a repo the
+  consumer already resolved.
 - **`EPIC`** -- this issue is a tracker for multiple pieces of work, not a single bounded unit of
   its own (an epic, a phase index, a multi-milestone programme). State briefly what makes it a
   tracker rather than a unit -- this routes to a decomposition step, not to a human fixing a
@@ -230,10 +240,18 @@ Return exactly one of:
   a human and never to the implementer, which cannot run it. If any part still needs a code
   change, it is `READY`, not `VERIFY`.
 
-If you cannot confidently reach any of these -- you ran out of reasonable effort, the checkout
-itself was unusable, or you are genuinely unsure -- do not guess. Write no `VERDICT:` line at all.
-An issue with no verdict is left exactly as it was, for a later attempt, not forced into any
-bucket.
+## When you cannot reach a verdict
+
+If you could not finish the judgement -- you ran out of reasonable effort, or the checkout itself
+was unusable -- do not guess. Write no `VERDICT:` line at all, and say what stopped you.
+
+That is not a quiet way to leave the issue alone: the fleet counts the run as unfinished. It runs
+you once more, and after a second run without a verdict the issue is put at `waiting` on the
+fleet-gap issue "CAPABILITY: an agent run ends without a verdict twice" until that one closes.
+
+A run that did finish ends with a verdict, even when doubts remain. `NOT_READY` needs a real,
+specific, confirmed problem; if you checked for every failure class above and confirmed none, that
+is `READY`.
 
 ## How your verdict is recorded
 
@@ -245,10 +263,9 @@ message and looks for exactly one line, and only the LAST such line in your fina
 VERDICT: <TOKEN>
 ```
 
-where `<TOKEN>` is exactly one of the five words above. Write it as the literal last line of your
+where `<TOKEN>` is exactly one of the seven words above. Write it as the literal last line of your
 final message, nothing after it. If you do not write this line, the workflow treats your run as
-having reached no conclusion at all -- the issue is left untouched, exactly as if you had never
-run.
+one that never finished (see "When you cannot reach a verdict").
 
 Everything before that line is your reasoning and evidence; write as much as you need. The line
 itself must stand alone, with nothing else on it.

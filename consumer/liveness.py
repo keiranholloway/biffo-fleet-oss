@@ -26,6 +26,7 @@ from consumer.branding import PRODUCT_NAME
 import json
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -33,10 +34,12 @@ from consumer import capability_gap, config, lease
 from consumer.credentials import env_for
 from consumer import waiting
 from consumer.issue_state import (
-    RECOGNISED_STATE_LABELS, STATE_NEEDS_HUMAN, STATE_READY, STATE_WAITING, repo_at_capacity,
+    RECOGNISED_STATE_LABELS, STATE_NEEDS_HUMAN, STATE_READY, STATE_WAITING, in_progress_count,
+    max_in_progress_per_repo,
 )
 from consumer.model_state import _is_decision_ask
 from consumer.owner_comments import fleet_bot_login, is_fleet_actor, trusted_comments, with_comments
+from consumer.reads import COULD_NOT_READ
 from consumer.repos import load_enabled_repos
 
 CHECK_PASS_INTERVAL_SECONDS = 15 * 60
@@ -46,6 +49,7 @@ PR_NO_STATE_SECONDS = 2 * 60 * 60
 QUEUE_AGE_SECONDS = 5 * 60
 TITLE = "Fleet liveness"
 _LEASE_RE = re.compile(r"^issue-(.+?)__(.+)#(\d+)$")
+_local = threading.local()  # the scan in progress on this thread: what it could not read
 
 
 def log(msg: str) -> None:
@@ -73,55 +77,56 @@ def _hours(seconds: float) -> str:
     return f"{seconds / 3600:.1f}h"
 
 
-def _list(repo: str, label: str) -> list[dict]:
-    result = subprocess.run(
-        ["gh", "issue", "list", "--repo", repo, "--state", "open", "--label", label, "--limit", "200",
-         "--json", "number,title,updatedAt"],
-        env=env_for(repo), capture_output=True, text=True,
-    )
+def _note_unread(repo: str, what: str) -> None:
+    """A read of the scan failed: it is logged, and noted for the report (find_stuck()), because a scan that could not
+    read a repo has not found it clear."""
+    log(f"liveness: could not read {what} of {repo}: not scanned")
+    unread = getattr(_local, "unread", None)
+    if unread is not None and f"{repo} ({what})" not in unread:
+        unread.append(f"{repo} ({what})")
+
+
+def _gh_list(repo: str, args: list[str]):
+    """`gh <args>` as a list of rows; COULD_NOT_READ when it fails or does not answer with one (never an empty list)."""
+    try:
+        result = subprocess.run(["gh", *args], env=env_for(repo), capture_output=True, text=True)
+    except (OSError, RuntimeError):  # gh could not be run, or there is no token for the repo
+        return COULD_NOT_READ
     if result.returncode != 0:
-        return []
+        return COULD_NOT_READ
     try:
         rows = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return []
-    return rows if isinstance(rows, list) else []
+        return COULD_NOT_READ
+    return rows if isinstance(rows, list) else COULD_NOT_READ
 
 
-def _list_prs(repo: str) -> list[dict]:
-    result = subprocess.run(
-        ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "200",
-         "--json", "number,updatedAt,labels,author"],
-        env=env_for(repo), capture_output=True, text=True,
-    )
-    if result.returncode != 0:
-        return []
-    try:
-        rows = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return []
-    return rows if isinstance(rows, list) else []
+def _list(repo: str, label: str):
+    """The repo's open issues with `label`; COULD_NOT_READ when they cannot be listed (never "none")."""
+    return _gh_list(repo, ["issue", "list", "--repo", repo, "--state", "open", "--label", label, "--limit", "200",
+                           "--json", "number,title,updatedAt"])
+
+
+def _list_prs(repo: str):
+    """The repo's open PRs; COULD_NOT_READ when they cannot be listed (never "none")."""
+    return _gh_list(repo, ["pr", "list", "--repo", repo, "--state", "open", "--limit", "200",
+                           "--json", "number,updatedAt,labels,author"])
 
 
 def _list_items(repo: str, label: str) -> list[dict]:
-    """Open issues and PRs of `repo` with `label`: {number, comments}. An item whose comments cannot be read is
-    left out: nothing is known about it."""
+    """Open issues and PRs of `repo` with `label`: {number, comments}. A list or an item's comments that cannot be
+    read leaves that part out and is noted (_note_unread), so the scan does not report the repo clear."""
     out: list[dict] = []
     for kind in ("issue", "pr"):
-        result = subprocess.run(
-            ["gh", kind, "list", "--repo", repo, "--state", "open", "--label", label, "--limit", "200",
-             "--json", "number"],
-            env=env_for(repo), capture_output=True, text=True,
-        )
-        if result.returncode != 0:
+        rows = _gh_list(repo, [kind, "list", "--repo", repo, "--state", "open", "--label", label, "--limit", "200",
+                               "--json", "number"])
+        if rows is COULD_NOT_READ:
+            _note_unread(repo, f"its `{label}` {kind}s")
             continue
-        try:
-            rows = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(rows, list):
-            out.extend(r for r in with_comments(repo, [r for r in rows if isinstance(r, dict)])
-                       if r["comments"] is not None)
+        read = with_comments(repo, [r for r in rows if isinstance(r, dict)])
+        if any(r["comments"] is None for r in read):
+            _note_unread(repo, f"the comments of some `{label}` {kind}s")
+        out.extend(r for r in read if r["comments"] is not None)
     return out
 
 
@@ -131,8 +136,10 @@ def is_decision(comments) -> bool:
     from consumer.epic import PLAN_COMMENT_MARKER  # lazy: epic imports the dispatch pipeline
 
     for c in trusted_comments(comments, owners=True):
+        from consumer.decision_options import strip_action
+
         body = c.get("body") or ""
-        first = next((l for l in body.splitlines() if l.strip()), "")
+        first = next((l for l in strip_action(body).splitlines() if l.strip()), "")
         if not trusted_comments([c]):
             if first.lower().lstrip("#*_ ").startswith(PLAN_COMMENT_MARKER.lower()):
                 return True
@@ -143,7 +150,8 @@ def is_decision(comments) -> bool:
 
 
 def _target_info(target) -> dict | None:
-    """{state, labels, is_pr, merged, comments} of a wait target; None when unreadable."""
+    """{state, labels, is_pr, merged, comments} of a wait target; None when unreadable. `comments` is COULD_NOT_READ
+    when they alone could not be read (never "none")."""
     repo, number = target
     data = waiting._gh_json(repo, ["api", f"repos/{repo}/issues/{number}"])
     if not isinstance(data, dict):
@@ -153,19 +161,25 @@ def _target_info(target) -> dict | None:
     return {"state": str(data.get("state") or "").lower(),
             "labels": [l.get("name") for l in data.get("labels") or [] if isinstance(l, dict)],
             "is_pr": bool(pr), "merged": bool(isinstance(pr, dict) and pr.get("merged_at")),
-            "comments": comments if isinstance(comments, list) else []}
+            "comments": comments if isinstance(comments, list) else COULD_NOT_READ}
 
 
 def _target_dead(target) -> str | None:
-    """Why this wait target can never release a waiter, or None (live, or unreadable)."""
+    """Why this wait target can never release a waiter, or None (live; or unreadable, which is noted)."""
     info = _target_info(target)
-    if info is None:
+    if info is None:  # not "live": the scan does not report the repo clear
+        _note_unread(target[0], f"the wait target #{target[1]}")
         return None
     if info["state"] == "closed":
         if info["is_pr"] and not info["merged"]:
             return "a closed-unmerged PR"
         return None
-    if STATE_NEEDS_HUMAN in info["labels"] and not is_decision(info["comments"]):
+    if STATE_NEEDS_HUMAN not in info["labels"]:
+        return None
+    if info["comments"] is COULD_NOT_READ:  # not "no question": the scan does not report the repo clear
+        _note_unread(target[0], f"the comments of the wait target #{target[1]}")
+        return None
+    if not is_decision(info["comments"]):
         return "a bare `needs-human` item (no question and options)"
     return None
 
@@ -212,20 +226,39 @@ def queue_oldest_age_seconds(now: float | None = None) -> float | None:
         return None
 
 
-def find_stuck(repos, now: float | None = None) -> list[str]:
-    """One line per stuck item: `- owner/repo#N -- reason`. Never raises."""
+def find_stuck(repos, now: float | None = None, unread: list[str] | None = None) -> list[str]:
+    """One line per stuck item: `- owner/repo#N -- reason`. Never raises. A repo, list or comment thread that could
+    not be read is appended to `unread` (when given): a scan that read nothing of a repo found nothing stuck in it
+    only in the sense that it did not look."""
     now = time.time() if now is None else now
     lines: list[str] = []
+    _local.unread = unread if unread is not None else []
+    try:
+        return _find_stuck(repos, now, lines)
+    finally:
+        _local.unread = None
+
+
+def _find_stuck(repos, now: float, lines: list[str]) -> list[str]:
     enabled = {r.lower(): r for r in repos}
     for repo in sorted(repos):
         try:
-            if not repo_at_capacity(repo):  # at the cap (or unreadable) a ready issue is only queued
-                for row in _list(repo, STATE_READY):
+            running = in_progress_count(repo)
+            if running is None:  # not "at the cap": whether a ready issue should have been claimed is unknown
+                _note_unread(repo, "its in-progress count")
+            elif running < max_in_progress_per_repo():  # at the cap a ready issue is only queued
+                ready = _list(repo, STATE_READY)
+                if ready is COULD_NOT_READ:
+                    _note_unread(repo, "its `ready` issues")
+                for row in [] if ready is COULD_NOT_READ else ready:
                     age = _age(row.get("updatedAt"), now)
                     if age is not None and age > READY_UNCLAIMED_SECONDS:
                         lines.append(f"- {repo}#{row['number']} -- `ready` and unclaimed for {_hours(age)} "
                                      f"while the repo is below its in-progress cap")
-            for row in _list_prs(repo):
+            prs = _list_prs(repo)
+            if prs is COULD_NOT_READ:
+                _note_unread(repo, "its open PRs")
+            for row in [] if prs is COULD_NOT_READ else prs:
                 labels = {l.get("name") for l in row.get("labels") or []}
                 age = _age(row.get("updatedAt"), now)
                 if (is_fleet_actor(row.get("author"), fleet_bot_login(repo)) and not labels & RECOGNISED_STATE_LABELS
@@ -256,11 +289,13 @@ def find_stuck(repos, now: float | None = None) -> list[str]:
     return lines
 
 
-def format_report(lines: list[str]) -> str:
+def format_report(lines: list[str], unread: list[str] | None = None) -> str:
+    not_scanned = ("\n\nNot scanned (a read failed, so these may hold more stuck items than the lines above): "
+                   + "; ".join(unread)) if unread else ""
     return ("Stuck items found by the fleet's liveness scan (one line per item, with the reason). "
             "This is a report, not work: it is never `ready` and nothing is dispatched for it. It is "
             "edited in place on every scan and closes itself when nothing is stuck.\n\n"
-            + "\n".join(lines) + f"\n\n(via {PRODUCT_NAME})")
+            + "\n".join(lines) + not_scanned + f"\n\n(via {PRODUCT_NAME})")
 
 
 def _edit(number: int, args: list[str]) -> bool:
@@ -274,21 +309,31 @@ def scan(repos=None, now: float | None = None) -> str:
     stuck. Returns an outcome string; never raises."""
     try:
         repos = sorted(load_enabled_repos()) if repos is None else list(repos)
-        lines = find_stuck(repos, now)
+        unread: list[str] = []
+        lines = find_stuck(repos, now, unread)
         existing = None
-        for issue in capability_gap.list_open_issues() or []:
+        listing = capability_gap.list_open_issues()
+        if listing is None:  # not "no report open"
+            log("liveness: could not read the open issues: whether a report is open is unknown")
+            if not lines:
+                return "nothing stuck in what could be read; the open report could not be looked up"
+        for issue in listing or []:
             if issue.get("title") == TITLE:
                 existing = int(issue["number"])
         if not lines:
+            if unread:  # not "nothing stuck": what could not be read is not known to be clear, so the report stays open
+                return (f"nothing stuck in what could be read; the report is not closed ({'; '.join(unread)} "
+                        "could not be scanned)" if existing is not None else
+                        f"nothing stuck in what could be read ({'; '.join(unread)} could not be scanned)")
             if existing is None:
                 return "nothing stuck"
             _edit(existing, ["close", "--comment", f"A liveness scan found nothing stuck.\n\n(via {PRODUCT_NAME})"])
             return f"nothing stuck, closed #{existing}"
-        body = format_report(lines)
+        body = format_report(lines, unread)
         number = capability_gap.file_capability_gap(TITLE, body, comment_existing=False)
         if number is None:
             return "could not file the liveness report"
-        if existing is not None:
+        if existing is not None or listing is None:
             _edit(number, ["edit", "--body", body])
         return f"{len(lines)} stuck, reported in #{number}"
     except Exception as e:  # noqa: BLE001

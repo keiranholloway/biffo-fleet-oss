@@ -5,7 +5,7 @@ own, with credentials you gave it.
 
 ## Agents run unconfined on the host
 
-In v1 there is **no container or sandbox**. An agent is a `claude` process running as the poller's
+Installed on a host, there is **no container or sandbox**. An agent is a `claude` process running as the poller's
 Unix user, in a checkout of the target repo, and it can run any command that user can. The
 permission settings per agent (`.claude/settings/<agent>.settings.json`) deny mutating `git` and
 `gh` verbs, raw network tools and so on, but that is a guard against mistakes, not a security
@@ -18,7 +18,39 @@ Therefore:
 - Enable only repos whose contents and issue authors you trust. Issue and PR text is untrusted
   input to the agents.
 - Give the machine and the App only the access the enabled repos need.
-- Container isolation is on the roadmap; until then, the machine is the boundary.
+- For a host install, the machine is the boundary.
+
+## The container image
+
+The [container image](../operating/container.md) puts a boundary between the fleet and the host. It
+puts **none between the agents and the fleet**.
+
+What it protects, run as documented:
+
+- The host's files, processes and users are out of an agent's reach. Only the `biffo-fleet-data`
+  volume is mounted; the Docker socket is not, and the container is not privileged.
+- The poller and agents run as a non-root user (uid 10001) that cannot modify the installed code;
+  `--cap-drop ALL --security-opt no-new-privileges` removes capabilities and setuid escalation.
+- `--memory` bounds how much of the host's memory the fleet can take.
+
+What it does not protect:
+
+- **Agents share the container with the App's private key.** They run as the same user as the poller,
+  in the same filesystem, so an agent, or a repo's script, hook or test that runs during one, can read
+  the App key, the webhook secret, the Claude login or API key, the config and the state. With the key
+  it can act as the App on every installation, with all the App's permissions. The read-only token and
+  the `gh` wrapper that agents are given do not prevent this. Keeping the key in a separate container
+  from the agents is not implemented.
+- Agents can change anything in the volume, including the config and other agents' checkouts.
+- The network is not restricted: an agent can reach the internet, other machines on your network and,
+  on a cloud host, the instance metadata service. Restrict these outside the container.
+- `setup` publishes its redirect port while it runs, to the host's `127.0.0.1` only; no agent runs in
+  that container.
+- A container shares the host's kernel. It is not a virtual machine.
+
+So enable only repos whose contents and issue authors you trust, give the App only the access they
+need, and do not mount host directories, other credentials or the Docker socket into the container.
+If the volume may have been exposed, delete the App's private key on GitHub and create a new one.
 
 ## Who can make the fleet act
 

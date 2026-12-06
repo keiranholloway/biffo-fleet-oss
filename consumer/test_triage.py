@@ -9,13 +9,17 @@ from unittest.mock import MagicMock, patch
 from consumer.owner_comments import OwnerInput
 
 from consumer import dispatch, triage
+from consumer.test_no_verdict import Fake
+from consumer import no_verdict
 
 
 # A write to `ready` reads the labels first (a no-op write dispatches nothing), and the pre-claim
 # re-triage reads them and spends the budget: none of that reaches gh or the record in these tests.
 _LABEL_PATCHES = [patch("consumer.transition._labels_of", return_value=set()),
                   patch("consumer.poll.current_issue_labels", return_value={"ready"}),
-                  patch("consumer.budget.allow", return_value=True)]
+                  patch("consumer.budget.allow", return_value=True),
+                  # the triage reads the labels for the epic route; unreadable labels now defer, so say "none"
+                  patch("consumer.triage.epic_issue_labels", return_value=set())]
 
 
 def _start_label_patches():
@@ -217,6 +221,15 @@ class FormatEpicCommentTest(unittest.TestCase):
 @patch("consumer.triage.route_to_open_pr", new=lambda *a, **k: None)
 class CheckReadyForTriageTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.open_waits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
         patcher = patch("consumer.triage.owner_input", return_value=OwnerInput([], ""))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -279,9 +292,10 @@ class CheckReadyForTriageTest(unittest.TestCase):
     @patch("consumer.triage.run_triage_check")
     @patch("consumer.triage.checkout_pr")
     @patch("consumer.triage.cleanup")
-    def test_not_ready_without_an_ask_is_not_posted_or_labelled(
+    def test_not_ready_without_an_ask_is_counted_retried_once_then_waits(
         self, mock_cleanup, mock_checkout, mock_run, mock_comment, mock_label
     ):
+        fake = Fake(self)
         mock_checkout.return_value = Path("/tmp/fake-workdir")
         mock_run.return_value = ("NOT_READY", "vague reasons, no ask")
 
@@ -289,7 +303,143 @@ class CheckReadyForTriageTest(unittest.TestCase):
 
         mock_comment.assert_not_called()
         mock_label.assert_not_called()
-        self.assertTrue(outcome.startswith("NONE"))
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertTrue(no_verdict.waited(outcome), outcome)
+        self.assertEqual(fake.labels[("owner/repo", 42)], {"waiting"})
+        self.assertEqual([g["title"] for g in fake.gaps.values()], [no_verdict.GAP_TITLE])
+        self.assertEqual(fake.needs_human, [])
+
+    @patch("consumer.triage.decide")
+    @patch("consumer.triage.run_triage_check")
+    @patch("consumer.triage.checkout_pr", return_value=Path("fake-workdir"))
+    @patch("consumer.triage.cleanup")
+    def test_the_retry_after_a_not_ready_without_an_ask_is_acted_on(
+        self, mock_cleanup, mock_checkout, mock_run, mock_decide
+    ):
+        fake = Fake(self)
+        mock_run.side_effect = [("NOT_READY", "no ask"), ("NOT_READY", "x\n### Ask\nWhich?\n")]
+        mock_decide.return_value.describe.return_value = "asked"
+
+        with patch("consumer.waiting.unacted_answer", return_value=None):
+            outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
+
+        self.assertEqual(outcome, "NOT_READY: asked")
+        mock_decide.assert_called_once()
+        self.assertEqual(fake.gaps, {})
+
+    @patch("consumer.open_pr_dependency.depend_on_open_pr", return_value=True)
+    @patch("consumer.open_pr_dependency.find_prs_introducing_symbols", return_value=[9])
+    @patch("consumer.open_pr_dependency.list_open_prs", return_value=[])
+    @patch("consumer.triage.run_triage_check",
+           return_value=("NOT_READY", "no ask\n### Missing symbol: foo\n"))
+    @patch("consumer.triage.checkout_pr", return_value=Path("fake-workdir"))
+    @patch("consumer.triage.cleanup")
+    def test_not_ready_without_an_ask_but_a_missing_symbol_in_a_pr_is_routed_once(
+        self, mock_cleanup, mock_checkout, mock_run, mock_prs, mock_find, mock_depend
+    ):
+        fake = Fake(self)
+
+        outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
+
+        self.assertTrue(outcome.startswith("BLOCKED_ON open PR(s) #9"), outcome)
+        mock_run.assert_called_once()
+        mock_depend.assert_called_once()
+        self.assertEqual(fake.gaps, {})
+
+    @patch("consumer.triage.epic_issue_labels", return_value={"epic"})
+    @patch("consumer.triage.dispatch_planner", return_value="PLAN: posted")
+    @patch("consumer.triage.run_triage_check", return_value=("NOT_READY", "no ask"))
+    @patch("consumer.triage.checkout_pr", return_value=Path("fake-workdir"))
+    @patch("consumer.triage.cleanup")
+    def test_not_ready_without_an_ask_on_an_epic_goes_to_the_planner(
+        self, mock_cleanup, mock_checkout, mock_run, mock_planner, mock_labels
+    ):
+        fake = Fake(self)
+
+        outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
+
+        self.assertTrue(outcome.startswith("EPIC:"), outcome)
+        mock_run.assert_called_once()
+        mock_planner.assert_called_once()
+        self.assertEqual(fake.gaps, {})
+
+    @patch("consumer.transition._write_issue")
+    @patch("consumer.triage.post_issue_comment")
+    @patch("consumer.triage.run_triage_check", return_value=("BLOCKED_ON", "waiting on something"))
+    @patch("consumer.triage.checkout_pr", return_value=Path("fake-workdir"))
+    @patch("consumer.triage.cleanup")
+    def test_blocked_on_without_a_target_is_counted_retried_once_then_waits(
+        self, mock_cleanup, mock_checkout, mock_run, mock_comment, mock_label
+    ):
+        for keep_ready in (False, True):  # True: the pre-claim re-triage of a `ready` issue
+            with self.subTest(keep_ready=keep_ready):
+                fake = Fake(self)
+                mock_run.reset_mock()
+
+                outcome = triage.check_ready_for_triage(
+                    "owner/repo", 42, "title", "body", "main", keep_ready=keep_ready)
+
+                mock_comment.assert_not_called()
+                mock_label.assert_not_called()
+                self.assertEqual(mock_run.call_count, 2)
+                self.assertTrue(no_verdict.waited(outcome), outcome)
+                self.assertFalse(outcome.startswith("READY"), outcome)  # no claim
+                self.assertEqual(fake.labels[("owner/repo", 42)], {"waiting"})
+                self.assertEqual([g["title"] for g in fake.gaps.values()], [no_verdict.GAP_TITLE])
+                self.assertEqual(fake.needs_human, [])
+
+    @patch("consumer.triage._target_met", return_value=False)
+    @patch("consumer.triage.depend_on_target", return_value=True)
+    @patch("consumer.triage.run_triage_check")
+    @patch("consumer.triage.checkout_pr", return_value=Path("fake-workdir"))
+    @patch("consumer.triage.cleanup")
+    def test_the_retry_after_a_blocked_on_without_a_target_is_acted_on(
+        self, mock_cleanup, mock_checkout, mock_run, mock_depend, mock_met
+    ):
+        fake = Fake(self)
+        mock_run.side_effect = [("BLOCKED_ON", "no target"), ("BLOCKED_ON", "x\n### Blocked on: #7\n")]
+
+        outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
+
+        self.assertEqual(outcome, "BLOCKED_ON: #7 (wait recorded)")
+        mock_depend.assert_called_once()
+        self.assertEqual(fake.gaps, {})
+
+    @patch("consumer.open_pr_dependency.depend_on_open_pr", return_value=True)
+    @patch("consumer.open_pr_dependency.find_prs_introducing_symbols", return_value=[9])
+    @patch("consumer.open_pr_dependency.list_open_prs", return_value=[])
+    @patch("consumer.triage.run_triage_check",
+           return_value=("BLOCKED_ON", "no target\n### Missing symbol: foo\n"))
+    @patch("consumer.triage.checkout_pr", return_value=Path("fake-workdir"))
+    @patch("consumer.triage.cleanup")
+    def test_blocked_on_without_a_target_but_a_missing_symbol_in_a_pr_is_routed_once(
+        self, mock_cleanup, mock_checkout, mock_run, mock_prs, mock_find, mock_depend
+    ):
+        fake = Fake(self)
+
+        outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
+
+        self.assertTrue(outcome.startswith("BLOCKED_ON open PR(s) #9"), outcome)
+        mock_run.assert_called_once()
+        mock_depend.assert_called_once()
+        self.assertEqual(fake.gaps, {})
+
+    @patch("consumer.triage.epic_issue_labels", return_value={"epic"})
+    @patch("consumer.triage.dispatch_planner", return_value="PLAN: posted")
+    @patch("consumer.triage.run_triage_check", return_value=("BLOCKED_ON", "no target"))
+    @patch("consumer.triage.checkout_pr", return_value=Path("fake-workdir"))
+    @patch("consumer.triage.cleanup")
+    def test_blocked_on_without_a_target_on_an_epic_goes_to_the_planner(
+        self, mock_cleanup, mock_checkout, mock_run, mock_planner, mock_labels
+    ):
+        fake = Fake(self)
+
+        outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
+
+        self.assertTrue(outcome.startswith("EPIC:"), outcome)
+        mock_run.assert_called_once()
+        mock_planner.assert_called_once()
+        self.assertEqual(fake.gaps, {})
 
     @patch("consumer.triage.dispatch_planner")
     @patch("consumer.triage.mark_as_epic")
@@ -458,20 +608,21 @@ class CheckReadyForTriageTest(unittest.TestCase):
     @patch("consumer.triage.run_triage_check")
     @patch("consumer.triage.checkout_pr")
     @patch("consumer.triage.cleanup")
-    def test_no_verdict_leaves_issue_completely_untouched(
+    def test_no_verdict_is_retried_once_then_waits(
         self, mock_cleanup, mock_checkout, mock_run, mock_comment, mock_label
     ):
-        # The deliberate difference from the closer: a genuinely uncertain triage run
-        # must not be forced into either bucket -- left exactly as it was.
+        # A run without a verdict judged nothing: neither bucket, one retry, then a wait.
+        fake = Fake(self)
         mock_checkout.return_value = Path("/tmp/fake-workdir")
         mock_run.return_value = (None, "ran out of turns")
 
         outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
 
         mock_comment.assert_not_called()
-        mock_label.assert_not_called()
-        self.assertIn("NONE", outcome)
-        self.assertIn("left untouched", outcome)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertTrue(no_verdict.waited(outcome), outcome)
+        self.assertEqual(fake.labels[("owner/repo", 42)], {"waiting"})
+        self.assertEqual(fake.needs_human, [])
 
     @patch("consumer.transition._write_issue")
     @patch("consumer.triage.post_issue_comment")
@@ -554,6 +705,7 @@ class DefaultBranchCiTest(unittest.TestCase):
     def test_default_branch_ci_reaches_the_triage_brief(self, mock_cleanup, mock_checkout, mock_run):
         # triage asked the owner to override or ignore a low advisory "failing the
         # audit" while the default branch's CI run passed `JS (lint, types, test, audit)`; triage never saw it.
+        Fake(self)
         with patch("consumer.triage.owner_input", return_value=OwnerInput([], "")), \
                 patch("consumer.triage.default_branch_ci_evidence", return_value=self.CI) as ci:
             triage.check_ready_for_triage("o/r", 2451, "Audit still flags a low advisory", "body", "dev")
@@ -569,6 +721,14 @@ class DefaultBranchCiTest(unittest.TestCase):
 @patch("consumer.triage.cleanup")
 @patch("consumer.triage.checkout_pr", return_value=Path("/tmp/fake-workdir"))
 class VerifyLaneTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.open_waits", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.verify.verify_live_issue", return_value="VERIFY: verified, evidence posted; closer: CLOSE: closed")
     @patch("consumer.transition._write_issue")
     @patch("consumer.triage.run_triage_check")

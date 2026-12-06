@@ -167,11 +167,13 @@ class ContinuousDispatchTest(unittest.TestCase):
         self.assertEqual(done, [1])
         self.assertEqual(sqs.deleted, ["x"])
 
+    @mock.patch("consumer.budget.triaged_ready", new=lambda *a, **k: False)  # the triage record is read: not triaged
     def test_handoff_is_submitted_as_separate_pool_task(self):
         ran = []
         d = poll.Dispatcher(2)
         with mock.patch("consumer.pool._DISPATCHER", d), \
              mock.patch("consumer.triage.check_ready_for_triage", return_value="READY: labelled ready"), \
+             mock.patch("consumer.closure_gaps.fetch_raw_comments", return_value=[]), \
              mock.patch.object(poll, "claim_ready_issue", return_value=True), \
              mock.patch.object(poll, "implement_issue", return_value="PR opened"), \
              mock.patch.object(poll, "claim_next_ready", side_effect=lambda *a, **k: ran.append(threading.current_thread().name)):

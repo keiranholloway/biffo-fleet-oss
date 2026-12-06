@@ -45,6 +45,18 @@ class HoldTest(LeaseTestBase):
 
 
 class ClaimedWorkErrorTest(LeaseTestBase):
+    def setUp(self):
+        super().setUp()
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.update_record", return_value=True)  # ... whose record can be written
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_raise_is_needs_human_with_one_comment_and_frees_the_lease(self):
         comments = []
         with patch.object(poll, "claim_ready_issue", return_value=True), \

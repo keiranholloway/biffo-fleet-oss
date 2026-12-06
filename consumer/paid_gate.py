@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import re
 
+from consumer.reads import COULD_NOT_READ
 from consumer.transition import Item
 
 MARKER_RE = re.compile(r"<!-- biffo-verifier: paid-run delivered=([0-9a-f]*) failed=([01]) -->")
@@ -33,13 +34,22 @@ def is_paid(item_text: str) -> bool:
 
 def fingerprint(repo: str, issue_number: int) -> str:
     """What is delivered for the item now: the merged changes that close it, each with its delivery evidence (which
-    names the deployed commit and the plugin's reconcile). A new fix, deploy or reconcile changes it."""
+    names the deployed commit and the plugin's reconcile). A new fix, deploy or reconcile changes it. Raises when the
+    merged PRs, or a delivery's evidence ("error:"), could not be read: an unreadable delivery is neither an empty one
+    nor a new one, so no fingerprint is made of it (fingerprint_safe() defers, hold_reason() answers its unreadable
+    state)."""
     from consumer import checks, waiting
 
+    shas = waiting._merged_referencing_pr_commits(repo, issue_number)
+    if shas is waiting.COULD_NOT_READ:  # not "nothing delivered": callers take it as an unreadable state
+        raise RuntimeError(f"{repo}#{issue_number}: the merged PRs that deliver it could not be read")
     parts = []
-    for sha in sorted(waiting._merged_referencing_pr_commits(repo, issue_number)):
+    for sha in sorted(shas):
         res = checks.delivered(repo, sha)
-        parts.append(f"{sha}:{res.get('evidence', '')}")
+        evidence = str(res.get("evidence", ""))
+        if evidence.startswith("error:"):  # not a new delivery: hashing it would read as one
+            raise RuntimeError(f"{repo}#{issue_number}: the delivery of {sha[:10]} could not be read ({evidence})")
+        parts.append(f"{sha}:{evidence}")
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
 
@@ -48,11 +58,15 @@ def paid_marker(fp: str, failed: bool) -> str:
 
 
 def _last_paid_run(repo: str, issue_number: int):
-    """(fingerprint, failed, comment body) of the latest paid run marker on the issue, or None."""
+    """(fingerprint, failed, comment body) of the latest paid run marker on the issue, or None when there is none.
+    COULD_NOT_READ when the comments could not be read: never "no previous run"."""
     from consumer.owner_comments import fetch_raw_comments, trusted_comments
 
+    comments = fetch_raw_comments(repo, issue_number)
+    if comments is None:
+        return COULD_NOT_READ
     last = None
-    for c in trusted_comments(fetch_raw_comments(repo, issue_number)):
+    for c in trusted_comments(comments):
         body = c.get("body") or ""
         m = MARKER_RE.search(body)
         if m:
@@ -63,7 +77,10 @@ def _last_paid_run(repo: str, issue_number: int):
 def _open_blockers(item: Item, failure_body: str | None) -> list[str]:
     from consumer import waiting
 
-    out = list(waiting.open_waits(item))
+    waits = waiting.open_waits(item)
+    if waits is waiting.COULD_NOT_READ:  # hold_reason() takes it as an unreadable state, not "no blockers"
+        raise RuntimeError(f"{item.repo}#{item.number}: its record could not be read")
+    out = list(waits)
     if failure_body:
         for ref in _REF_RE.findall(failure_body):
             target = waiting.resolve_target(item.repo, ref)
@@ -79,11 +96,14 @@ UNREADABLE = "the delivery or blocker state could not be read"
 
 
 def hold_reason(repo: str, issue_number: int, fail_closed: bool = False) -> str | None:
-    """Why a paid live check may not start now, or None. Never raises. An unreadable state does not hold, unless
-    `fail_closed` (a dispatched dev workflow cannot be taken back once started)."""
+    """Why a paid live check may not start now, or None. Never raises. An unreadable state (the last run, the blockers,
+    the delivery) does not hold, unless `fail_closed`, which answers UNREADABLE: a paid run cannot be taken back once
+    started, so a caller that starts one passes it."""
     try:
         item = Item(repo, issue_number)
         last = _last_paid_run(repo, issue_number)
+        if last is COULD_NOT_READ:  # not "no previous run"
+            raise RuntimeError(f"{repo}#{issue_number}: its comments could not be read")
         failed = bool(last and last[1])
         blockers = _open_blockers(item, last[2] if failed else None)
         if blockers:
@@ -121,9 +141,13 @@ def gate(repo: str, issue_number: int, items: list[str]) -> tuple[list[str], str
     paid = [i for i in items if is_paid(i)]
     if not paid:
         return items, None, ""
-    why = hold_reason(repo, issue_number)
+    why = hold_reason(repo, issue_number, fail_closed=True)
     if why is None:
         return items, None, ""
+    if why == UNREADABLE:  # no paid item runs over a state it could not read: the step is left for redelivery
+        from consumer import pool
+
+        pool.defer(f"{repo}#{issue_number}: the paid-run gate's state could not be read", pool.RecordUnread)
     from consumer import waiting
 
     rest = [i for i in items if i not in paid]
@@ -139,15 +163,20 @@ def gate(repo: str, issue_number: int, items: list[str]) -> tuple[list[str], str
 
 
 def fingerprint_safe(repo: str, issue_number: int) -> str:
+    """fingerprint(), called before a paid run starts. When the delivery cannot be read the step is left for
+    redelivery (pool.RecordUnread) and the run does not start: a marker with an empty fingerprint would be written
+    otherwise, and the next run could not tell a new delivery from the one that failed."""
     try:
         return fingerprint(repo, issue_number)
-    except Exception:  # noqa: BLE001
-        return ""
+    except Exception as e:  # noqa: BLE001
+        from consumer import pool
+
+        pool.defer(f"{repo}#{issue_number}: the delivery fingerprint could not be read ({e})", pool.RecordUnread)
 
 
 def run_marker(fp: str | None, record_text: str) -> str:
     """The marker line to append to the evidence comment of a run that included paid items ("" otherwise)."""
-    if fp is None:
+    if not fp:  # None: no paid item ran; "": never a marker with no fingerprint (it would match nothing)
         return ""
     from consumer.live_done_when import FAIL, parse_record
 

@@ -1,5 +1,6 @@
 import pathlib
 import unittest
+from consumer._testing import no_decider
 from consumer.transition import Item
 from unittest.mock import MagicMock, patch
 from consumer.owner_comments import OwnerInput
@@ -36,7 +37,16 @@ class DecisionCommentTest(unittest.TestCase):
         self.assertIn("no `### Bounds change` section", be.format_decision_comment("VERDICT: BOUNDS_EXTENSION_NEEDED"))
 
 
+@no_decider
 class RoutingTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.epic.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_implement_routes_to_decision(self):
         from consumer import implement
         with patch.object(implement, "checkout_new_branch", return_value=(MagicMock(), "b")), \

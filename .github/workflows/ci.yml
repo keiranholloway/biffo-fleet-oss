@@ -42,6 +42,18 @@ jobs:
       - name: Every matrix job must have succeeded
         run: |
           test "${{ needs.unit-suite-matrix.result }}" = "success"
+      # In this job because it is a required check. A pull request is checked out as its merge into the
+      # base branch, so HEAD^1 is the base and the difference is the pull request's own.
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        with:
+          fetch-depth: 2
+      # The script needs Python 3.11+ (tomllib), which the runner's own python3 may not be.
+      - uses: astral-sh/setup-uv@v5
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+      - name: Only a release edits CHANGELOG.md
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: uv run --no-project --python 3.13 scripts/check_changelog_edit.py HEAD^1
 
   bounds-guard:
     name: bounds-guard
@@ -115,6 +127,35 @@ jobs:
       - name: Follow the installation guide's non-interactive steps in a fresh container, against fakes
         run: |
           docker run --rm -v "$PWD:/src:ro" python:3.13-slim sh /src/scripts/quickstart_ci.sh
+
+  container:
+    name: container
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: biffo-fleet:ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t "$IMAGE" .
+      - name: biffo-fleet --help
+        run: docker run --rm --network none "$IMAGE" --help
+      - name: The image and its process run as non-root
+        run: |
+          user="$(docker image inspect -f '{{.Config.User}}' "$IMAGE")"
+          case "$user" in ""|0|0:*|root|root:*) echo "image user is '$user'" >&2; exit 1;; esac
+          test "$(docker run --rm --network none --entrypoint id "$IMAGE" -u)" != 0
+      - name: Image checks (self-deploy off, pinned tools, no secret) and the hermetic quickstart test
+        run: |
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD:/src:ro" --entrypoint sh "$IMAGE" /src/scripts/container_ci.sh
+      - name: The foreground poller stops cleanly on SIGTERM
+        run: scripts/container_stop_ci.sh "$IMAGE"
+      - name: Follow the documented container install through setup, against fakes
+        run: python3 scripts/container_install_ci.py "$IMAGE"
+      - name: Remove the image
+        if: ${{ always() }}
+        run: docker image rm -f "$IMAGE" || true
 
   terraform:
     name: terraform

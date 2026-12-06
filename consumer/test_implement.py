@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from consumer._testing import no_decider
 from consumer import issue_state
 from consumer.transition import Item
 from unittest.mock import MagicMock, patch
@@ -15,7 +16,9 @@ from consumer import dispatch, implement
 # re-triage reads them and spends the budget: none of that reaches gh or the record in these tests.
 _LABEL_PATCHES = [patch("consumer.transition._labels_of", return_value=set()),
                   patch("consumer.poll.current_issue_labels", return_value={"ready"}),
-                  patch("consumer.budget.allow", return_value=True)]
+                  patch("consumer.budget.allow", return_value=True),
+                  # No owner approval trailer: the comments read (a gh read, which fails here) are not the subject.
+                  patch("consumer.implement.collect_trailers", return_value=[])]
 
 
 def _start_label_patches():
@@ -58,6 +61,45 @@ class PostMergeBodyTest(unittest.TestCase):
         create = [c.args[0] for c in mock_run.call_args_list if c.args[0][:3] == ["gh", "pr", "create"]][0]
         pr_body = create[create.index("--body") + 1]
         self.assertIn("### Verified after merge\n\n- release", pr_body)
+
+
+class InstancesBodyTest(unittest.TestCase):
+    """biffo-fleet#1144: the instances of the issue's cause the implementer lists reach the PR body."""
+
+    MESSAGE = ("fixed.\n\n### Instances of this cause\n- a.py: fixed\n#997 b.py: not fixed\n\n"
+               "### Verification\nran tests\n\nVERDICT: DONE")
+
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_extract_section_or_nothing(self):
+        self.assertEqual(implement.extract_instances(self.MESSAGE), "- a.py: fixed\n#997 b.py: not fixed")
+        self.assertEqual(implement.extract_instances("only prose\nVERDICT: DONE"), "")
+
+    @patch("consumer.implement.owner_input", return_value=OwnerInput([], ""))
+    @patch("consumer.waiting.wait_for_merge", return_value=True)
+    @patch("consumer.implement.env_for", return_value=FAKE_ENV)
+    @patch("consumer.transition._write_issue")
+    @patch("consumer.implement.run_implement")
+    @patch("consumer.implement.checkout_new_branch", return_value=(Path("fake-workdir"), "fleet/issue-5"))
+    @patch("consumer.implement.cleanup")
+    @patch("consumer.implement.route_to_open_pr", return_value=None)
+    @patch("consumer.implement.commit_push_and_open_pr", return_value=("https://github.com/owner/repo/pull/99", "opened"))
+    def test_a_done_run_hands_its_instances_to_the_pr(self, mock_pr, _route, _cleanup, _checkout, mock_impl, *_):
+        mock_impl.return_value = ("DONE", self.MESSAGE)
+        implement.implement_issue("owner/repo", 5, "title", "body", "main")
+        self.assertEqual(mock_pr.call_args.kwargs["instances"], "- a.py: fixed\n#997 b.py: not fixed")
+
+    @patch("consumer.implement.env_for", return_value=FAKE_ENV)
+    @patch("consumer.implement._run")
+    def test_pr_body_lists_the_instances(self, mock_run, _env):
+        mock_run.return_value = completed(0, stdout=" M f\n")
+        implement.commit_push_and_open_pr(Path("fake-workdir"), "b", "owner/repo", 5, "t", "main", "body",
+                                          instances="- a.py: fixed")
+        create = next(c.args[0] for c in mock_run.call_args_list if c.args[0][:3] == ["gh", "pr", "create"])
+        self.assertIn("### Instances of this cause\n\n- a.py: fixed", create[create.index("--body") + 1])
 
 
 class RunImplementTest(unittest.TestCase):
@@ -291,6 +333,9 @@ class CommitPushAndOpenPrTest(unittest.TestCase):
 @patch("consumer.implement.route_to_open_pr", new=lambda *a, **k: None)
 class ImplementIssueTranscriptTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         patcher = patch("consumer.implement.owner_input", return_value=OwnerInput([], ""))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -343,7 +388,19 @@ class ImplementIssueTranscriptTest(unittest.TestCase):
 
 
 @patch("consumer.implement.route_to_open_pr", new=lambda *a, **k: None)
+@no_decider
 class DefaultBranchCiTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.update_record", return_value=True)  # ... whose record can be written
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.implement.env_for")
     @patch("consumer.implement.post_comment_on_issue")
     @patch("consumer.transition._write_issue")
@@ -365,6 +422,9 @@ class DefaultBranchCiTest(unittest.TestCase):
 @patch("consumer.implement.route_to_open_pr", new=lambda *a, **k: None)
 class ImplementIssueTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         patcher = patch("consumer.implement.owner_input", return_value=OwnerInput([], ""))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -684,8 +744,12 @@ class GapSectionTest(unittest.TestCase):
 
 
 @patch("consumer.implement.route_to_open_pr", new=lambda *a, **k: None)
+@no_decider
 class PrePushHookRetryTest(unittest.TestCase):
     def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         p = patch("consumer.implement.owner_input", return_value=OwnerInput([], ""))
         p.start()
         self.addCleanup(p.stop)

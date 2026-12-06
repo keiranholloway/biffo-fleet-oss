@@ -122,6 +122,9 @@ class StallTest(unittest.TestCase):
             self.assertEqual(stall.assess(node_)[0], "impossible")
 
     def test_ready_root_is_dispatched(self):
+        p = patch("consumer.waiting._gh_json", return_value={"state": "OPEN", "labels": []})  # the gap is open, unparked
+        p.start()
+        self.addCleanup(p.stop)
         w = World()
         w.nodes[ROOT]["rec"].pop("checks")
         w.nodes[ROOT]["rec"]["targets"] = [("o/gap", 7)]
@@ -231,6 +234,7 @@ class ReleaseEscalatedTest(unittest.TestCase):
                 patch("consumer.waiting._stall_is_current", lambda i: current), \
                 patch("consumer.epic_state.current_issue_labels", lambda r, n: labels), \
                 patch("consumer.epic.run_epic_closure", lambda r, n: calls.append(("epic_closer", n)) or "closed"), \
+                patch("consumer.epic.closer_inputs", lambda *a: "inputs"), \
                 patch("consumer.waiting.update_record", lambda i, **ch: calls.append(("update", ch)) or True), \
                 patch("consumer.waiting.current_issue_view", lambda r, n: (False, {"needs-human"})):
             out = waiting.recheck(item)

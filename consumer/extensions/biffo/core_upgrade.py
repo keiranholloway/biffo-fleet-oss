@@ -8,10 +8,11 @@ import re
 import subprocess
 from pathlib import Path
 
-from consumer import rebase
+from consumer import no_verdict, reads, rebase
 from consumer.credentials import env_for
-from consumer.dispatch import cleanup, commit_failure_detail, install_dependencies, run_bounded
+from consumer.dispatch import GIT_STEP_FAILED, cleanup, commit_failure_detail, install_dependencies, run_bounded
 from consumer.open_pr_dependency import depend_on_open_pr, list_open_prs
+from consumer.reads import COULD_NOT_READ
 from consumer.owner_comments import trusted_issues
 from consumer.extensions.biffo.template_routing import TEMPLATE_REPO
 from consumer.tmp_hygiene import agent_tmp_env, is_npx_rename_fault, make_fleet_dir
@@ -21,11 +22,32 @@ def is_staleness_issue(repo: str, title: str) -> bool:
     return title == f"core staleness: {repo.split('/')[-1]} is behind biffo-template"
 
 
-def open_staleness_issue(repo: str) -> int | None:
-    r = run_bounded(["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "100", "--search",
-                     "core staleness in:title", "--json", "number,title,author"], env=env_for(repo))
+def open_staleness_issue(repo: str):
+    """The number of the repo's open core-staleness issue, None when it has none; COULD_NOT_READ when the lookup
+    failed (gh failing, no token for the owner, output that is not a list): never "none", which files a second
+    staleness issue, or "no upgrade open", beside the one that may exist. Callers file and escalate nothing on it."""
+    def run():
+        try:
+            env = env_for(repo)
+        except RuntimeError:  # no token for the owner
+            return None
+        return run_bounded(["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "100", "--search",
+                            "core staleness in:title", "--json", "number,title,author"], env=env)
+
+    def answer(r: subprocess.CompletedProcess):
+        if r.returncode != 0:
+            return COULD_NOT_READ
+        try:
+            listed = json.loads(r.stdout or "[]")
+        except json.JSONDecodeError:
+            return COULD_NOT_READ
+        return listed if isinstance(listed, list) else COULD_NOT_READ
+
+    listed = reads.read("core_upgrade.open_staleness_issue", repo, run, answer, lambda: "no credentials for the owner")
+    if listed is COULD_NOT_READ:
+        return COULD_NOT_READ
     # The template's staleness workflow files as the fleet's App; a stranger's issue with the title never counts.
-    rows = trusted_issues(json.loads(r.stdout or "[]"), owners=True)  # empty when gh failed
+    rows = trusted_issues(listed, owners=True)
     return min((int(i["number"]) for i in rows if is_staleness_issue(repo, i.get("title") or "")), default=None)
 
 
@@ -73,7 +95,7 @@ def _not_on_track(repo: str, pr: dict) -> str | None:
         return "it is `needs-human`"
     if STATE_WAITING in labels:
         _, rec = waiting.find_record(Item(repo, number, "pr"))
-        if any(core_wait._is_template(t[0]) for t in (rec or {}).get("targets", [])):
+        if any(core_wait._is_template(t[0]) for t in (waiting.as_unknown(rec) or {}).get("targets", [])):
             return "it waits on a template change"
     return None
 
@@ -84,7 +106,11 @@ def supersede_stuck_upgrade(repo: str, only: set[int] | None = None) -> int | No
     next staleness-issue run) opens the upgrade to the latest release; the repo's staleness issue is made sure of
     here. `only` restricts it to those PR numbers. Never raises."""
     try:
-        prs = [p for p in list_open_prs(repo) if is_upgrade_branch(p.get("headRefName"))
+        listing = list_open_prs(repo)
+        if listing is COULD_NOT_READ:  # not "none open": nothing is superseded or opened over a listing not read
+            print(f"core_upgrade: could not read the open PRs of {repo}: no upgrade PR superseded", flush=True)
+            return None
+        prs = [p for p in listing if is_upgrade_branch(p.get("headRefName"))
                and (only is None or int(p["number"]) in only)]
         if not prs:
             return None
@@ -119,7 +145,10 @@ def _ensure_staleness_issue(repo: str) -> None:
     from consumer.transition import Item
 
     stale = open_staleness_issue(repo)
-    if stale is None:
+    if stale is COULD_NOT_READ:  # not "there is none": no second one is filed over one that may exist
+        print(f"core_upgrade: could not read the open staleness issues of {repo}: none filed after superseding its "
+              "upgrade PR (the next staleness run files it)", flush=True)
+    elif stale is None:
         stale = core_wait._file_staleness_issue(repo)
         print(f"core_upgrade: {repo} opened core-staleness issue #{stale} after superseding its upgrade PR", flush=True)
     else:
@@ -127,7 +156,16 @@ def _ensure_staleness_issue(repo: str) -> None:
 
 
 def wait_on_open_upgrade_pr(repo: str, number: int) -> str | None:
-    pr = next((p["number"] for p in list_open_prs(repo) if is_upgrade_branch(p.get("headRefName"))), None)
+    """An outcome string when the repo's open upgrade PR is waited on, else None (the run opens the upgrade). When the
+    open PRs could not be read no upgrade is opened over one that may exist: the step is left for redelivery
+    (pool.RecordUnread; implement_issue puts the claim back)."""
+    listing = list_open_prs(repo)
+    if listing is COULD_NOT_READ:
+        print(f"core_upgrade: could not read the open PRs of {repo}: no upgrade PR opened", flush=True)
+        from consumer import pool
+
+        pool.defer(f"{repo}#{number}: its open PRs could not be read, so no upgrade PR is opened", pool.RecordUnread)
+    pr = next((p["number"] for p in listing if is_upgrade_branch(p.get("headRefName"))), None)
     if pr is not None and supersede_stuck_upgrade(repo, {int(pr)}) == int(pr):
         return None  # closed as superseded: this run upgrades to the latest release and opens the new PR
     if pr is not None and depend_on_open_pr(repo, number, pr, "an upgrade PR is already open", references_issue=True):
@@ -137,17 +175,20 @@ def wait_on_open_upgrade_pr(repo: str, number: int) -> str | None:
 
 def wait_staleness_on_template_fix(repo: str, template_issue: int) -> int | None:
     """The repo's staleness issue (opened if there is none) waits for a core release containing the fix routed as
-    biffo-template#template_issue. Returns its number, None when it could not be made to wait."""
+    biffo-template#template_issue. Returns its number, None when it could not be made to wait, COULD_NOT_READ when
+    the repo's open staleness issues could not be read (none is filed; the caller defers)."""
     from consumer import waiting
     from consumer.extensions.biffo import core_wait
     from consumer.transition import Item
 
     stale = open_staleness_issue(repo)
+    if stale is COULD_NOT_READ:
+        return COULD_NOT_READ
     if stale is None:
         stale = core_wait._file_staleness_issue(repo)
     if stale is None:
         return None
-    ok = waiting.wait_on(Item(repo, stale), [f"{TEMPLATE_REPO}#{template_issue}"], CORE_FIX_REASON)
+    ok = waiting.wait_or_keep(Item(repo, stale), [f"{TEMPLATE_REPO}#{template_issue}"], CORE_FIX_REASON)
     return stale if ok else None
 
 
@@ -170,7 +211,8 @@ def wait_on_cli_publish(repo: str, number: int, version: str) -> bool:
     from consumer import waiting
     from consumer.transition import Item
 
-    return waiting.wait_on(Item(repo, number), [], NPM_WAIT_REASON, checks=[("npm_published", (_CLI_PACKAGE, version))])
+    return waiting.wait_or_keep(Item(repo, number), [], NPM_WAIT_REASON,
+                                checks=[("npm_published", (_CLI_PACKAGE, version))])
 
 
 def wait_if_unpublished(repo: str, number: int, output: str) -> str | None:
@@ -185,8 +227,23 @@ def wait_if_unpublished(repo: str, number: int, output: str) -> str | None:
 _CONFLICT_LINE = re.compile(r"^\s*conflict\s+(\S+)\s*$", re.MULTILINE)
 
 
-def run_upgrade(workdir: Path, repo: str, default_branch: str, to: str = "latest", owner_text: str = "") -> tuple[str | None, str, str]:
-    """(token, text, branch): DONE + the mechanical commit message, ALREADY_DONE, or None + the final output."""
+def _discard_upgrade(git, default_branch: str) -> None:
+    """Drops what a cut-off upgrade left in the checkout, so the retry never takes its half-made branch for its own."""
+    git("reset", "--hard")
+    git("clean", "-fd")
+    git("checkout", "--detach", f"origin/{default_branch}")
+    for branch in git("for-each-ref", "--format=%(refname:short)", f"refs/heads/{UPGRADE_BRANCH_PREFIX}*").stdout.split():
+        git("branch", "-D", branch)
+
+
+def run_upgrade(workdir: Path, repo: str, default_branch: str, to: str = "latest", owner_text: str = "",
+                result: dict | None = None, timeout: int | None = None) -> tuple[str | None, str, str]:
+    """(token, text, branch): DONE + the mechanical commit message, ALREADY_DONE, or None + the final output. A run
+    killed before its end, or whose rebaser gave no verdict, names why in result["cause"] (one of no_verdict.CAUSES)
+    and leaves the checkout ready to be upgraded again: the caller routes it (no_verdict.settle()). `timeout` is the
+    rebaser's wall-clock cap (None: the repo's own)."""
+    result = {} if result is None else result
+
     def git(*args: str) -> subprocess.CompletedProcess:
         return run_bounded(["git", *args], cwd=workdir, env=env_for(repo))
 
@@ -204,10 +261,16 @@ def run_upgrade(workdir: Path, repo: str, default_branch: str, to: str = "latest
                     # ENOTEMPTY/EEXIST renaming inside _npx is an infrastructure fault: retried once, never a decision.
                     if cli.returncode == 0 or attempt == 2 or not is_npx_rename_fault(f"{cli.stdout}\n{cli.stderr}"):
                         break
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
+            result["cause"] = no_verdict.cause_of_kill(e)
+            _discard_upgrade(git, default_branch)
             return None, "`biffo core upgrade` timed out after 900s", ""
         # The CLI switches HEAD back to the caller's branch when the tree is clean: find the branch by ref.
-        found = git("for-each-ref", "--format=%(refname:short)", "refs/heads/biffo/core-upgrade-*").stdout.split()
+        refs = git("for-each-ref", "--format=%(refname:short)", "refs/heads/biffo/core-upgrade-*")
+        if refs.returncode != 0:  # not "no upgrade branch" (ALREADY_DONE): the checkout could not be read
+            return None, f"{GIT_STEP_FAILED} reading the upgrade branch failed (git for-each-ref exited {refs.returncode}): " \
+                         f"{(refs.stderr or '').strip()}", ""
+        found = refs.stdout.split()
         branch = found[0] if found else ""
         reported = _CONFLICT_LINE.findall(cli.stdout) if cli.returncode != 0 else []
         if cli.returncode != 0 and not (reported and branch):
@@ -215,13 +278,26 @@ def run_upgrade(workdir: Path, repo: str, default_branch: str, to: str = "latest
         if not branch:
             return "ALREADY_DONE", cli.stdout, ""
         if git("checkout", branch).returncode != 0:
-            return None, f"checking out {branch} failed", branch
+            return None, f"{GIT_STEP_FAILED} checking out {branch} failed", branch
         message = git("log", "-1", "--format=%B").stdout.strip()
-        files = reported or git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").stdout.splitlines()
+        if reported:
+            files = reported
+        else:
+            tree = git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")
+            if tree.returncode != 0:  # not "no files to check for conflict markers"
+                return None, f"{GIT_STEP_FAILED} reading the upgrade commit's files failed (git diff-tree exited {tree.returncode}): " \
+                             f"{(tree.stderr or '').strip()}", branch
+            files = tree.stdout.splitlines()
         if marked := rebase.find_remaining_conflict_markers(workdir, files):
             install_status = install_dependencies(workdir, env_for(repo), repo_full_name=repo)
+            rebased: dict = {}
             token, text = rebase.run_rebase(
-                workdir, rebase.build_rebase_brief("Core upgrade", marked, workdir, install_status, owner_comments_text=owner_text), repo)
+                workdir, rebase.build_rebase_brief("Core upgrade", marked, workdir, install_status, owner_comments_text=owner_text),
+                repo, timeout=timeout, result=rebased)
+            if token is None:
+                result["cause"] = rebased.get("cause") or no_verdict.NO_VERDICT_LINE
+                _discard_upgrade(git, default_branch)
+                return None, f"the rebaser ended without a verdict:\n{text}", ""
             if still := rebase.find_remaining_conflict_markers(workdir, marked):
                 return None, f"conflict markers remain in {', '.join(still)} (rebaser: {token}):\n{text}", branch
             # COULD_NOT_RESOLVE with no marker left: the textual conflict is resolved but the tree is broken (a failing

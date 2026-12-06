@@ -38,6 +38,7 @@ class Base(unittest.TestCase):
         git(self.wd, "update-ref", "refs/remotes/origin/feat", "HEAD")
         for p in (patch("consumer.extensions.biffo.template_routing.env_for", return_value=FAKE_ENV),
                   patch("consumer.extensions.biffo.template_routing.find_existing_issue", return_value=None),
+                  patch("consumer.extensions.biffo.template_routing.find_issue_naming_paths", return_value=None),
                   patch("consumer.waiting.is_met", return_value=False),
                   patch("consumer.extensions.biffo.template_routing._run", wraps=tr._run)):
             p.start()

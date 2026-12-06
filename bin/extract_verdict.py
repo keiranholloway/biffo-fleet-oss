@@ -7,9 +7,10 @@
 rebase or triage.
 
 Prints the token to stdout and exits 0 if found; exits 1 (nothing printed to stdout)
-otherwise -- the caller must treat that identically to "the agent never ran at all",
-never as a default verdict. Field name (`result`) confirmed empirically against a real
-`claude -p ... --output-format json` run, not assumed from memory.
+otherwise -- the run then has no verdict, never a default one, and the caller routes it by
+consumer/no_verdict.py: it is counted and retried once, and a second run without a verdict
+on the same input waits on a fleet-gap issue. Field name (`result`) confirmed empirically
+against a real `claude -p ... --output-format json` run, not assumed from memory.
 """
 from __future__ import annotations
 

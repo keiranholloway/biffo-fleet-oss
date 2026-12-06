@@ -13,6 +13,14 @@ def completed(returncode=0, stdout="", stderr=""):
 
 
 class DetectionTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.triage.epic_issue_labels", return_value=set())
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_body_keywords(self):
         for kw in ("Refs", "Fixes", "closes", "Resolves"):
             self.assertTrue(opd.pr_references_issue({"body": f"{kw} #554"}, 554))
@@ -85,6 +93,14 @@ class DetectionTest(unittest.TestCase):
         self.assertEqual(opd.parse_missing_symbols("### Missing symbol: `handle_push_message`\n### Missing symbol: x.py"),
                          ["handle_push_message", "x.py"])
 
+    def test_empty_missing_symbol_heading_is_absent(self):
+        for gap in ("\n", "\n\n", "  \t\n\n", "\r\n\r\n", " `\n", " ``\n"):
+            text = f"### Missing symbol:{gap}VERDICT: BLOCKED_ON"
+            self.assertEqual(opd.parse_missing_symbols(text), [], repr(text))
+        self.assertEqual(opd.parse_missing_symbols("### Missing symbol: `foo\nVERDICT: BLOCKED_ON`"), ["foo"])
+        self.assertEqual(opd.parse_missing_symbols(
+            "### Missing symbol:\n### Missing symbol:\t`bar`\r\nVERDICT: BLOCKED_ON"), ["bar"])
+
     @patch("consumer.open_pr_dependency.depend_on_open_pr", return_value=True)
     @patch("consumer.open_pr_dependency.list_open_prs",
            return_value=[{"number": 104, "headRefName": "fleet/issue-83", "labels": []}])
@@ -95,7 +111,8 @@ class DetectionTest(unittest.TestCase):
             return completed(0, "abc add handle_push_message\n")
         with patch("consumer.open_pr_dependency._run", side_effect=fake), \
              patch("consumer.open_pr_dependency.env_for", return_value={}):
-            out = opd.route_missing_symbols("o/r", 108, "/w", "main", ["handle_push_message"])
+            out = opd.route_missing_symbols("o/r", 108, "/w", "main", ["handle_push_message"],
+                                            on_failed=self.fail)
         self.assertIn("#104", out)
         self.assertEqual(dep.call_args.args[:3], ("o/r", 108, 104))
 
@@ -122,18 +139,39 @@ class DetectionTest(unittest.TestCase):
 
     @patch("consumer.open_pr_dependency.env_for", return_value={})
     @patch("consumer.open_pr_dependency._run", return_value=completed(1))
-    def test_read_failure_is_no_match(self, _run, _env):
-        self.assertEqual(opd.find_open_prs_for_issue("o/r", 1), [])
+    def test_read_failure_is_could_not_read_not_no_match(self, _run, _env):
+        # Not "no open PR": the implementer would open a second PR for work already in one (#1165).
+        from consumer.reads import COULD_NOT_READ
+
+        self.assertIs(opd.find_open_prs_for_issue("o/r", 1), COULD_NOT_READ)
 
     def test_parse_blocked_on(self):
         self.assertEqual(opd.parse_blocked_on("x\n### Blocked on: #198\n### Blocked on: #198\n"), [198])
         self.assertEqual(opd.parse_blocked_on("nothing"), [])
+
+    def test_empty_blocked_on_heading_is_absent(self):
+        for gap in ("\n", "\n\n", "  \t\n\n", "\r\n\r\n"):
+            for ref in ("#123", "`o/r#123`"):
+                text = f"### Blocked on:{gap}{ref}\nVERDICT: BLOCKED_ON"
+                self.assertEqual(opd.parse_blocked_on(text), [], repr(text))
+                self.assertEqual(opd.parse_blocked_targets(text, "o/r"), [], repr(text))
+        text = "### Blocked on:\n### Blocked on:\t#7\r\nVERDICT: BLOCKED_ON"
+        self.assertEqual(opd.parse_blocked_on(text), [7])
+        self.assertEqual(opd.parse_blocked_targets(text, "o/r"), ["#7"])
 
     def test_blocked_on_token_extracts(self):
         self.assertEqual(extract("reasoning\nVERDICT: BLOCKED_ON"), "BLOCKED_ON")
 
 
 class RoutingTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.triage.epic_issue_labels", return_value=set())
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.open_pr_dependency._pr_held_live", return_value=False)
     @patch("consumer.open_pr_dependency.env_for", return_value={})
     @patch("consumer.open_pr_dependency._run", return_value=completed(0))
@@ -198,6 +236,14 @@ class RoutingTest(unittest.TestCase):
 
 
 class TriageAndTemplateRoutingTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.triage.epic_issue_labels", return_value=set())
+        p.start()
+        self.addCleanup(p.stop)
+
     def _edits(self, is_run):
         return [c.args[0] for c in is_run.call_args_list if c.args[0][:3] == ["gh", "issue", "edit"]]
 
@@ -215,7 +261,8 @@ class TriageAndTemplateRoutingTest(unittest.TestCase):
     @patch("consumer.triage.load_enabled_repos", return_value=[])
     def test_triage_blocked_on_records_a_wait(self, *mocks):
         wait = mocks[9]
-        outcome = triage.check_ready_for_triage("o/r", 554, "t", "b", "main")
+        with patch("consumer.open_pr_dependency.list_open_prs", return_value=[]):  # its read: no open PR links it
+            outcome = triage.check_ready_for_triage("o/r", 554, "t", "b", "main")
         self.assertIn("wait recorded", outcome)
         self.assertEqual(wait.call_args.args[:2], (Item("o/r", 554), ["#555"]))
 
@@ -237,9 +284,28 @@ class TriageAndTemplateRoutingTest(unittest.TestCase):
 
 
 class BlockedOnIssuesAndReleasesTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.triage.epic_issue_labels", return_value=set())
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_parse_targets(self):
         t = "### Blocked on: #2177\n### Blocked on: `o/r#5`\n### Blocked on: other/x#9\n### Blocked on: #2177"
         self.assertEqual(opd.parse_blocked_targets(t, "O/R"), ["#2177", "#5", "other/x#9"])
+
+    def test_empty_unresolved_heading_is_absent(self):
+        for gap in ("\n", "\n\n", "  \t\n\n", "\r\n\r\n"):
+            text = f"### Unresolved prerequisite:{gap}VERDICT: BLOCKED_ON"
+            self.assertEqual(opd.parse_unresolved_prerequisites(text), [], repr(text))
+        self.assertEqual(opd.parse_unresolved_prerequisites(
+            "### Unresolved prerequisite:\n### Unresolved prerequisite:\tsdk-v9.9.9\r\nVERDICT: BLOCKED_ON"),
+            ["sdk-v9.9.9"])
 
     @patch("consumer.transition._write_issue")
     @patch("consumer.triage.post_issue_comment")
@@ -331,6 +397,17 @@ if __name__ == "__main__":
 class BlockedOnWaitNeverStatelessTest(unittest.TestCase):
     """A BLOCKED_ON whose wait cannot be recorded must leave the issue with a state."""
 
+    def setUp(self):
+        p = patch("consumer.discard_pr.resolved_discards", return_value=[])  # its read: no resolved decision
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.triage.epic_issue_labels", return_value=set())
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.open_pr_dependency.env_for", return_value={})
     @patch("consumer.open_pr_dependency._run", return_value=completed(0))
     @patch("consumer.open_pr_dependency._pr_held_live", return_value=True)
@@ -406,3 +483,5 @@ class BlockedOnWaitNeverStatelessTest(unittest.TestCase):
         helper = inspect.getsource(triage._blocked_outcome)
         outside = src.replace(helper, "")
         self.assertNotIn("wait FAILED", outside)
+        # The open-PR and missing-symbol routes build no failure outcome of their own: the caller routes it.
+        self.assertNotIn("wait FAILED", inspect.getsource(opd))

@@ -14,8 +14,11 @@ behaviour it must touch. Triage reads the issue as written. Items that are ambig
   a `Depends-on:` line makes it wait for an earlier milestone.
 - **Owner-only items**: an issue only you can carry out says, in one paragraph, that there is no code
   to build and `do not dispatch an implementer` (for example `This is an owner action with no code
-  to build, so do not dispatch an implementer.`). The fleet never builds it: it goes to `needs-human`.
-  Record the result in a comment and the closer checks it and closes the issue, or close it yourself.
+  to build, so do not dispatch an implementer.`). The fleet never builds it. While an item it depends on is open
+  (a `Depends-on: #N` line, or a plan's dependency) it is `waiting`. Once they have all closed it goes to
+  `needs-human` with a checklist worked out from what merged: the first line says what you need to do, then numbered
+  steps and the check. Record the result in a comment and the closer checks it and closes the issue, or close it
+  yourself.
 - An issue that points at another with `Part of #N` or a referenced spec is built against that
   spec's text.
 
@@ -46,8 +49,10 @@ you choose. Comments from anyone who is not an owner login are ignored.
 
 An item gets three automatic attempts before the fleet stops and asks you. A pull request is merged
 automatically when the prosecutor's verdict is `SURVIVES` (or `UNVERIFIED` with high confidence and
-a linked issue). It is never merged automatically when it touches the bounds manifest, `CODEOWNERS`
-or the bounds guard; those go to you as a decision. After merge the closer checks the need was met
+a linked issue). One that touches the bounds manifest, `CODEOWNERS` or the bounds guard goes to you
+as a decision, and is merged only after you approve it: submit an approving review on its current
+head. The fleet picks the approval up within 15 minutes; an approval of an earlier head, or by anyone
+who is not an owner login, does not count. After merge the closer checks the need was met
 and the verifier checks the live done-when items. See [Concepts](../concepts/index.md) for the full
 rules, and for concurrency and cost.
 

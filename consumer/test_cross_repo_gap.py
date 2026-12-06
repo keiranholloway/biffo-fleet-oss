@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from consumer._testing import no_decider
 from consumer import closure, cross_repo, issue_state, waiting
 from consumer.owner_comments import OwnerInput
 from consumer.transition import Item
@@ -18,7 +19,10 @@ BLOCK = ("### Out-of-scope blocker\nRead omits some fields\nRepo: o/service\n"
 # As in test_closure: a write to `ready` reads the labels and the re-triage spends the budget; neither reaches gh here.
 _PATCHES = [patch("consumer.transition._labels_of", return_value=set()),
             patch("consumer.poll.current_issue_labels", return_value={"ready"}),
-            patch("consumer.budget.allow", return_value=True)]
+            patch("consumer.budget.allow", return_value=True),
+            # the closer reads the owner's comments and the item's labels; unreadable now defers, so say "none"
+            patch("consumer.closure.owner_blocks_close", return_value=None),
+            patch("consumer.epic_state.current_issue_labels", return_value=set())]
 
 
 def setUpModule():
@@ -53,7 +57,16 @@ class ParseElsewhereBlocksTest(unittest.TestCase):
         self.assertEqual(cross_repo.parse_elsewhere_blocks(BLOCK.replace("Repo: o/service", "Repo: this")), [])
 
 
+@no_decider
 class RouteElsewhereTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.update_record", return_value=True)  # ... whose record can be written
+        p.start()
+        self.addCleanup(p.stop)
+
     def _run(self, text, comments=(), enabled=("o/r", "o/service"), state="OPEN", epic=False):
         created: list = []
         with patch("consumer.closure.env_for"), patch("consumer.closure.install_dependencies"), \
@@ -61,6 +74,7 @@ class RouteElsewhereTest(unittest.TestCase):
              patch("consumer.closure.owner_input", return_value=OwnerInput([], "")), \
              patch("consumer.closure.write_dispatch_status"), \
              patch("consumer.closure._is_epic", return_value=epic), \
+             patch("consumer.closure._is_epic_or_defer", return_value=epic), \
              patch("consumer.owner_comments.fetch_raw_comments", return_value=list(comments)), \
              patch("consumer.closure.run_closure_check", return_value=("NOT_CLOSE", text)), \
              patch("consumer.repos.load_enabled_repos", return_value=set(enabled)), \

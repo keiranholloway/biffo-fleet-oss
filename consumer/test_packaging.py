@@ -48,6 +48,17 @@ class ManifestTest(unittest.TestCase):
             self.assertIn(source, included)
             self.assertTrue((REPO / source).exists(), source)
 
+    def test_the_wheel_carries_the_whole_terraform_module(self):
+        included = self.meta["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+        module = REPO / "deploy" / "terraform"
+        sources = [f"deploy/terraform/{p.name}" for p in [*module.glob("*.tf"), module / ".terraform.lock.hcl"]]
+        for source in sources:
+            self.assertEqual(included.get(source), f"consumer/_data/{source}", source)
+        # Single files only: a directory would sweep a local .terraform/ or state file into the wheel.
+        self.assertTrue(all((REPO / s).is_file() for s in included if s.startswith("deploy")))
+        # Force-including a package's file moves it out of the package, breaking `import webhook.rules`.
+        self.assertFalse([s for s in included if s.startswith(("consumer", "verdict", "webhook"))])
+
     def test_the_ingress_code_is_an_importable_package(self):
         # consumer imports webhook.rules, so it must ship as a top-level package, not as data.
         self.assertIn("webhook", self.meta["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"])

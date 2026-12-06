@@ -99,6 +99,12 @@ class ExampleConfigTest(unittest.TestCase):
         self.assertEqual(cfg.edge_log_group_name, "/aws/lambda/my-fleet-webhook-forwarder")
         self.assertEqual(cfg.installations, {})  # discovered, not configured
 
+    def test_the_dashboard_bucket_is_optional(self):
+        self.assertEqual(config.load(EXAMPLE).dashboard_bucket, "")  # documented there, commented out
+        self.assertEqual(config.from_dict({"aws": {"dashboard_bucket": "b"}}).dashboard_bucket, "b")
+        with self.assertRaises(config.ConfigError):
+            config.from_dict({"aws": {"dashboard_bucket": 1}})
+
     def test_template_repo_alone_enables_the_biffo_extension(self):
         cfg = config.from_dict({"repos": {"template": "example-owner/biffo-template"}})
         self.assertEqual(cfg.extensions, ("biffo",))
@@ -222,7 +228,7 @@ class DiscoveryTest(unittest.TestCase):
     def test_permission_check_covers_every_discovered_installation(self):
         with patch.object(gh_app, "_api", side_effect=lambda path, *a, **k: (
                 [{"id": 11, "account": {"login": "disc-a"}}] if path.startswith("/app/installations?")
-                else {"permissions": {"workflows": "write", "checks": "read", "administration": "read",
+                else {"permissions": {"workflows": "write", "checks": "read", "administration": "read", "security_events": "read",
                                       "actions": "write"}})) as api:
             gh_app.reset_cache()
             gh_app.check_installation_permissions()

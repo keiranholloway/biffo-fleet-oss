@@ -11,6 +11,8 @@ from __future__ import annotations
 import threading
 import time
 
+from consumer import pool
+
 MAX_DISPATCHES = 10  # dispatches of one item at one head within WINDOW_SECONDS
 WINDOW_SECONDS = 3600.0
 
@@ -58,13 +60,17 @@ def uncount(repo: str, number: int, kind: str) -> None:
                 del _state[_key(repo, number, kind)]
 
 
-def _progress_since(repo: str, number: int, kind: str, since: float) -> bool:
-    try:
-        from consumer import budget
+def _progress_since(repo: str, number: int, kind: str, since: float):
+    """Owner progress since `since`; COULD_NOT_READ when it could not be read (never "no progress")."""
+    from consumer import budget
+    from consumer.reads import COULD_NOT_READ
 
+    try:
         at = budget.latest_progress(repo, number, kind)
-    except Exception:  # noqa: BLE001 -- unreadable counts as no progress
-        return False
+    except Exception:  # noqa: BLE001
+        return COULD_NOT_READ
+    if at is COULD_NOT_READ:
+        return COULD_NOT_READ
     return at is not None and at.timestamp() > since
 
 
@@ -77,7 +83,13 @@ def tripped(repo: str, number: int, kind: str, head: str, now: float | None = No
     k = _key(repo, number, kind)
     with _lock:
         first = min(_state[k]["times"])
-    if _progress_since(repo, number, kind, first):
+    progress = _progress_since(repo, number, kind, first)
+    if progress is not True and progress is not False:  # unreadable: the dispatch is left for redelivery, count kept
+        from consumer import pool
+
+        pool.defer(f"{repo}#{number}: its progress could not be read, so whether it loops is unknown",
+                   pool.RecordUnread)
+    if progress:
         with _lock:
             _state[k] = {"head": (head or "").lower(), "times": [first if now is None else now]}
         return None
@@ -85,7 +97,8 @@ def tripped(repo: str, number: int, kind: str, head: str, now: float | None = No
 
 
 def escalate(repo: str, number: int, kind: str, head: str, n: int) -> bool:
-    """Sends the item to needs-human through the existing failure path. Never raises."""
+    """Sends the item to needs-human through the existing failure path. Never raises, except pool.AgentDeferred
+    (pool.UsageLimited included) from that path: the item is not parked, and the caller leaves it to be redelivered."""
     try:
         from consumer.escalate import fail
         from consumer.transition import Item
@@ -97,6 +110,8 @@ def escalate(repo: str, number: int, kind: str, head: str, n: int) -> bool:
         if last:
             detail += f"\n\nLast decision: {last}"
         return fail(Item(repo, number, kind), "loop-breaker", "LOOP", cause, detail)
+    except pool.AgentDeferred:
+        raise
     except Exception as e:  # noqa: BLE001
         print(f"loop-breaker: could not park {repo}#{number}: {e!r}", flush=True)
         return False

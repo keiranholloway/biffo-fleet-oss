@@ -43,8 +43,10 @@ class NoDeadEndTest(unittest.TestCase):
         with patch("consumer.poll.fetch_pr", side_effect=reads), \
                 patch("consumer.poll.pool.deferred_on_this_thread", return_value=False), \
                 patch("consumer.poll._dispatch_pr", side_effect=rerun) as again, \
-                patch("consumer.decide.needs_human") as hold:
+                patch("consumer.decide.needs_human") as person, \
+                patch("consumer.retry.fault", return_value=True) as hold:  # the fleet's fault gap, never a person
             poll._no_dead_end(R, N, SHA, "test", ARGS)
+        person.assert_not_called()
         return hold, again
 
     STATELESS = {"state": "OPEN", "headRefOid": SHA, "labels": []}
@@ -53,7 +55,8 @@ class NoDeadEndTest(unittest.TestCase):
         hold, again = self.guard([self.STATELESS, self.STATELESS])
         again.assert_called_once_with(*ARGS)
         hold.assert_called_once()
-        self.assertIn("no state", hold.call_args.kwargs["detail"])
+        self.assertEqual(hold.call_args.args[0], poll.Item(R, N, "pr"))
+        self.assertIn("no state", hold.call_args.args[1])
 
     def test_one_more_run_that_moves_it_holds_nothing(self):
         # e.g. a merge-order wait met at once

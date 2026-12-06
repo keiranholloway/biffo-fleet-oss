@@ -28,3 +28,12 @@ packages = ["consumer", "verdict", "webhook"]
 ".claude/settings" = "consumer/_data/.claude/settings"
 "bin/agent-gh" = "consumer/_data/bin/agent-gh"
 "bin/tmp_guard.py" = "consumer/_data/bin/tmp_guard.py"
+# The AWS ingress module, so the SQS route needs no clone (docs/operating/install.md, which copies it
+# out beside the `webhook` package: main.tf reads the forwarder from ../../webhook). Do not force-include
+# webhook/ files here, that would move them out of the package. Files are named one by one: a local
+# .terraform/ or state file must never ship.
+"deploy/terraform/.terraform.lock.hcl" = "consumer/_data/deploy/terraform/.terraform.lock.hcl"
+"deploy/terraform/main.tf" = "consumer/_data/deploy/terraform/main.tf"
+"deploy/terraform/outputs.tf" = "consumer/_data/deploy/terraform/outputs.tf"
+"deploy/terraform/variables.tf" = "consumer/_data/deploy/terraform/variables.tf"
+"deploy/terraform/versions.tf" = "consumer/_data/deploy/terraform/versions.tf"

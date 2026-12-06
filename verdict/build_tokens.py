@@ -1,5 +1,7 @@
 """Builder-verdict vocabulary: did the builder produce a real, self-verified fix for the
-prosecutor's own findings, or not. Two tokens, same no-partial-credit discipline as
+prosecutor's own findings, or not. Three tokens: FIXED, COULD_NOT_FIX, and
+BOUNDS_EXTENSION_NEEDED (the fix needs something outside fleet-bounds.yml, see
+consumer/bounds_extension.py). Same no-partial-credit discipline as
 verdict/closure_tokens.py -- and the builder never commits or pushes itself even on
 FIXED, see consumer/build.py's commit_and_push().
 """

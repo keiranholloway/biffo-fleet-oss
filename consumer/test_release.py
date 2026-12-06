@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 from consumer import config
 
 REPO = Path(__file__).resolve().parent.parent
@@ -43,6 +45,16 @@ class ReleaseCheckTest(unittest.TestCase):
         self.assertIn("uv build", wf)
         self.assertIn("gh release create", wf)
         self.assertIn("dist/*", wf)
+
+    def test_workflow_checks_the_tag_with_an_interpreter_that_has_tomllib(self):
+        workflow = yaml.safe_load((REPO / ".github" / "workflows" / "release.yml").read_text())
+        steps = workflow["jobs"]["build"]["steps"]
+        runs = [s.get("run", "") for s in steps]
+        checks = [r for r in runs if "check_release.py" in r]
+        # The runner's own python3 may predate tomllib, so the job brings its interpreter.
+        self.assertEqual(checks, ['uv run --no-project --python 3.13 scripts/check_release.py "${GITHUB_REF_NAME}"'])
+        before = steps[: runs.index(checks[0])]
+        self.assertTrue(any("setup-uv" in s.get("uses", "") for s in before))
 
 
 class CiDenylistTest(unittest.TestCase):
@@ -276,6 +288,129 @@ class WheelBuildTest(unittest.TestCase):
             out = subprocess.run([str(tmp / "venv" / "bin" / "python"), "-I", "-c", "import consumer.poll"],
                                  cwd=tmp, check=False, capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
+            # The documented copy of the AWS ingress module, run as written, from the installed wheel alone.
+            docs = (REPO / "docs" / "operating" / "install.md").read_text()
+            block = next(b for b in re.findall(r"```sh\n(.*?)```", docs, re.DOTALL) if "~/biffo-fleet-ingress" in b)
+            copy = "".join(line + "\n" for line in block.splitlines() if not line.startswith("terraform "))
+            home = tmp / "home"
+            home.mkdir()
+            subprocess.run(["sh", "-ec", copy], cwd=tmp, check=True, capture_output=True,
+                           env={**os.environ, "HOME": str(home), "PATH": f"{tmp / 'venv' / 'bin'}:{os.environ['PATH']}"})
+            module = home / "biffo-fleet-ingress" / "deploy" / "terraform"
+            for path in (REPO / "deploy" / "terraform").glob("*.tf"):
+                self.assertEqual((module / path.name).read_bytes(), path.read_bytes(), path.name)
+            self.assertTrue((module / ".terraform.lock.hcl").is_file())
+            read = re.findall(r'file\("\$\{path\.module\}/([^"]+)"\)', (module / "main.tf").read_text())
+            self.assertTrue(read)
+            for rel in read:
+                self.assertEqual((module / rel).read_bytes(), (REPO / "deploy" / "terraform" / rel).read_bytes(), rel)
+
+
+class PublishWorkflowTest(unittest.TestCase):
+    """release.yml publishes only when the repository variable enables it, with pinned actions and
+    per-job permissions."""
+
+    GATE = "PUBLISH_RELEASES"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (REPO / ".github" / "workflows" / "release.yml").read_text()
+        cls.wf = yaml.safe_load(cls.text)
+        cls.jobs = cls.wf["jobs"]
+
+    def runs(self, job, ref, variables):
+        """Evaluate a job's `if` as GitHub would. Only the terms this workflow may use are understood."""
+        condition = self.jobs[job].get("if")
+        if condition is None:
+            return True
+        results = []
+        for term in condition.strip().removeprefix("${{").removesuffix("}}").split("&&"):
+            term = term.strip()
+            if term == "startsWith(github.ref, 'refs/tags/')":
+                results.append(ref.startswith("refs/tags/"))
+            elif term == f"vars.{self.GATE} == 'true'":
+                results.append(variables.get(self.GATE, "") == "true")  # an unset variable is empty
+            else:
+                self.fail(f"job {job}: unrecognised condition {term!r}")
+        return all(results)
+
+    def publishing_jobs(self):
+        """The jobs able to publish: those holding a registry or an OIDC permission."""
+        return {name for name, job in self.jobs.items()
+                if {"packages", "id-token"} & set(job.get("permissions", {}))}
+
+    def test_publishing_is_skipped_when_the_variable_is_unset(self):
+        self.assertEqual(self.publishing_jobs(), {"image", "pypi"})
+        for job in self.publishing_jobs():
+            for variables in ({}, {self.GATE: ""}, {self.GATE: "false"}):
+                with self.subTest(job=job, variables=variables):
+                    self.assertFalse(self.runs(job, "refs/tags/v1.0.0", variables))
+            with self.subTest(job=job, variables="enabled"):
+                self.assertTrue(self.runs(job, "refs/tags/v1.0.0", {self.GATE: "true"}))
+                self.assertFalse(self.runs(job, "refs/heads/main", {self.GATE: "true"}))
+
+    def test_nothing_outside_the_gated_jobs_can_publish(self):
+        for name, job in self.jobs.items():
+            if name in self.publishing_jobs():
+                continue
+            with self.subTest(name):
+                steps = yaml.safe_dump(job["steps"])
+                for marker in ("docker login", "docker push", "publish_image", "pypi-publish", "twine", "uv publish"):
+                    self.assertNotIn(marker, steps)
+
+    def test_each_job_has_only_the_permissions_it_needs_and_no_stored_token(self):
+        self.assertEqual(self.wf["permissions"], {})
+        self.assertEqual({name: job["permissions"] for name, job in self.jobs.items()}, {
+            "build": {"contents": "read"},
+            "release": {"contents": "write"},
+            "image": {"contents": "read", "packages": "write"},
+            "pypi": {"id-token": "write"},
+        })
+        self.assertEqual(self.jobs["pypi"]["environment"], "pypi")
+        self.assertNotIn("secrets.", self.text)
+
+    def test_every_action_is_pinned_to_a_commit_sha(self):
+        used = re.findall(r"^\s*(?:- )?uses:\s*(\S+)", self.text, re.MULTILINE)
+        self.assertTrue(used)
+        for action in used:
+            self.assertRegex(action, r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
+
+
+class PublishImageTest(unittest.TestCase):
+    """scripts/publish_image.sh against a stub `docker` that only records its arguments."""
+
+    def publish(self, tag, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "docker.log"
+            stub = Path(tmp) / "docker"
+            stub.write_text('#!/bin/sh\necho "$*" >> "$DOCKER_LOG"\n[ "$1" != "${FAIL_ON:-}" ]\n')
+            stub.chmod(0o755)
+            proc = subprocess.run(
+                [str(REPO / "scripts" / "publish_image.sh"), "ghcr.io/Acme/Fleet", tag], cwd=REPO,
+                check=False, capture_output=True, text=True,
+                env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "DOCKER_LOG": str(log), **env})
+            return proc.returncode, log.read_text().splitlines()
+
+    def pushed(self, calls):
+        return [c.removeprefix("push ") for c in calls if c.startswith("push ")]
+
+    def test_a_release_is_tagged_with_the_version_and_latest(self):
+        code, calls = self.publish("v1.2.3")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.pushed(calls), ["ghcr.io/acme/fleet:1.2.3", "ghcr.io/acme/fleet:latest"])
+
+    def test_a_prerelease_does_not_move_latest(self):
+        code, calls = self.publish("v1.2.3-rc.1")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.pushed(calls), ["ghcr.io/acme/fleet:1.2.3-rc.1"])
+        self.assertFalse([c for c in calls if "latest" in c])
+
+    def test_nothing_is_pushed_when_the_image_does_not_build_or_run(self):
+        for step in ("build", "run"):
+            with self.subTest(step):
+                code, calls = self.publish("v1.2.3", FAIL_ON=step)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(self.pushed(calls), [])
 
 
 if __name__ == "__main__":

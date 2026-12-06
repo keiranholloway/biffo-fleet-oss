@@ -36,6 +36,9 @@ the suite can never act on a real account. Lint and format with `ruff check` and
 - **Reference docs.** `python3 scripts/gen_reference.py --check` must pass; a new config key or
   environment variable needs a description in that script.
 - **Tests.** Behaviour changes come with a test. Keep the suite hermetic.
+- **Changelog.** Do not edit `CHANGELOG.md`. Add your entry as a new file,
+  `changelog.d/<issue>.<added|changed|fixed>.md`; see [changelog.d/README.md](changelog.d/README.md).
+  CI fails a pull request that edits `CHANGELOG.md` unless it is a release.
 
 ## Pull requests
 

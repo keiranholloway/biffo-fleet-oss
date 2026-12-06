@@ -617,7 +617,7 @@ the owner's sign-off.
 |---|---|
 | Manifest (`fleet-bounds.yml`) | Lists every allowed member of every vocabulary, plus the numeric caps (chain depth, re-check attempts). Starts as a snapshot of today and only shrinks during migration. |
 | Guard (required CI check) | Scans the code and fails on anything not in the manifest, and on manifest entries no longer in the code. It enumerates the allowed; it never lists the forbidden. |
-| Ratchet | CODEOWNERS covers the manifest and the guard. `decide()` never auto-merges a bounds change; it raises a `DECISION` carrying a "Bounds change" justification. Agents report "bounds extension needed" instead of building it. |
+| Ratchet | CODEOWNERS covers the manifest and the guard. `decide()` never merges a bounds change without the owner's approval on its current head; it raises a `DECISION` carrying a "Bounds change" justification, and merges once that approval is given. Agents report "bounds extension needed" instead of building it. |
 | Runtime refusal | `transition()` and the label writers refuse anything not in the manifest, and file one capability issue. |
 | CI gate (`ci.yml`) | Runs the unit suite and the guard on every PR, on hosted runners. |
 

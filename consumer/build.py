@@ -29,6 +29,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from consumer import no_verdict, pool, refused_work, self_deploy
+from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import harden_agent_env, env_for
 from consumer.tmp_hygiene import make_fleet_dir, agent_tmp_env, is_npx_rename_fault
@@ -37,7 +39,8 @@ from consumer.dispatch import pr_owner_input_section
 from consumer.out_of_scope import OOS_BRIEF
 from consumer.precondition import BRIEF as PRECONDITION_BRIEF
 from consumer.routes import ROUTES, apply_route
-from consumer.dispatch import untrack_dispatch_status, AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, cleanup, install_dependencies, post_comment, commit_failure_detail, process_failure_detail, push_failure_detail, read_result_text, write_dispatch_status
+from consumer.transition import Item
+from consumer.dispatch import untrack_dispatch_status, AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, cleanup, install_dependencies, post_comment, commit_failure_detail, process_failure_detail, push_failure_detail, read_result_text, write_dispatch_status, step_failed, PUSH_SETUP_FAILED
 
 # One real attempt plus one self-correction retry -- never more. Same bounded pattern
 # implement.py's own MAX_ATTEMPTS already proved: a human is the expensive resource, not
@@ -143,13 +146,16 @@ def build_retry_brief(pr_title: str, findings: str, workdir: Path, failure_detai
     )
 
 
-def run_fix(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None, str]:
+def run_fix(workdir: Path, brief: str, repo_full_name: str, timeout: int | None = None,
+            result: dict | None = None) -> tuple[str | None, str]:
     """Runs consumer/runner/ (builder) and bin/extract_verdict.py build from ORCHESTRATOR_HOME,
     exactly as run_prosecution()/run_closure_check() do for their own agents -- with the
-    correct GH_TOKEN for repo_full_name's owner in its environment.
+    correct GH_TOKEN for repo_full_name's owner in its environment. `timeout` overrides the repo's wall-clock cap;
+    with no token, result["cause"] names why (one of no_verdict.CAUSES).
     """
+    result = {} if result is None else result
     output_path = agent_output_path("builder")
-    agent_timeout = agent_timeout_for(repo_full_name)
+    agent_timeout = timeout or agent_timeout_for(repo_full_name)
     try:
         try:
             run = _run(
@@ -159,9 +165,11 @@ def run_fix(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None,
                 timeout=agent_timeout,
             )
         except subprocess.TimeoutExpired as e:
-            log(f"build: builder {kill_reason(e, agent_timeout)}; not retrying")
+            log(f"build: builder {kill_reason(e, agent_timeout)}")
+            result["cause"] = no_verdict.cause_of_kill(e)
             return None, killed("builder", e)
         if run.returncode != 0 or not output_path.exists():
+            result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the builder produced no output at all)"
 
         full_text = read_result_text(output_path)
@@ -171,6 +179,7 @@ def run_fix(workdir: Path, brief: str, repo_full_name: str) -> tuple[str | None,
             cwd=ORCHESTRATOR_HOME,
         )
         if extract.returncode != 0:
+            result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
         return extract.stdout.strip(), full_text
     finally:
@@ -186,8 +195,8 @@ def commit_and_push(workdir: Path, head_ref: str, repo_full_name: str) -> tuple[
 
 def _commit_and_push(workdir: Path, head_ref: str, repo_full_name: str, env: dict) -> tuple[bool, str]:
     """The deterministic act the builder itself never performs. Refuses to commit an
-    empty diff -- a FIXED verdict with nothing actually changed on disk is not a real fix,
-    whatever the agent claimed. Returns (success, reason) -- same shape as
+    empty diff -- a FIXED verdict with nothing changed on disk and no commit still to push
+    is not a real fix, whatever the agent claimed. Returns (success, reason) -- same shape as
     rebase.finish_merge_and_push -- so a caller can state WHY a push failed (e.g. a
     pre-push hook's real stderr) rather than a bare, undiagnosable False. Found the need
     for this live: a push blocked by a repo's own pre-push verify hook produced a
@@ -197,19 +206,32 @@ def _commit_and_push(workdir: Path, head_ref: str, repo_full_name: str, env: dic
     if add.returncode != 0:
         return False, f"git add failed: {process_failure_detail(add)}"
     status = _run(["git", "status", "--porcelain", "--", ".", ":(exclude,glob)**/.fleet-dispatch.json"], cwd=workdir, env=env)
+    if status.returncode != 0:  # a failed read is not "nothing changed"
+        return False, f"git status failed: {process_failure_detail(status)}"
     if not status.stdout.strip():
-        return False, "no real diff to commit"
-    untrack_dispatch_status(_run, workdir, env)
-    commit_args = ["git", "commit", "-m", "fix: address prosecutor findings\n\nCo-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>"]
-    commit = _run(commit_args, cwd=workdir, env=env)
-    if commit.returncode != 0 and is_npx_rename_fault(commit_failure_detail(commit)):
-        commit = _run(commit_args, cwd=workdir, env=env)  # an npx rename race in the hook: once more, never a decision
-    if commit.returncode != 0:
-        return False, f"git commit failed: {commit_failure_detail(commit)}"
+        # A retry after a refused push may change nothing: the earlier local commit is still real work, so it is
+        # pushed (and a refusal is reported again). Only a branch with nothing ahead of its remote is an empty diff.
+        ahead, read = _commits_ahead(workdir, head_ref, env)
+        if ahead is None:  # not "nothing ahead"
+            return False, f"git rev-list failed: {process_failure_detail(read)}"
+        if ahead == 0:
+            return False, NO_DIFF
+    else:
+        untrack_dispatch_status(_run, workdir, env)
+        commit_args = ["git", "commit", "-m", "fix: address prosecutor findings\n\nCo-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>"]
+        commit = _run(commit_args, cwd=workdir, env=env)
+        if commit.returncode != 0 and is_npx_rename_fault(commit_failure_detail(commit)):
+            commit = _run(commit_args, cwd=workdir, env=env)  # an npx rename race in the hook: once more, never a decision
+        if commit.returncode < 0 and self_deploy.restart_requested():  # killed by the restart's drain: not the work's failure
+            pool.defer(f"{repo_full_name}: the builder's git commit was interrupted by a signal ({-commit.returncode})")
+        if commit.returncode != 0:
+            return False, f"git commit failed: {commit_failure_detail(commit)}"
     push_environment, pg_failure = push_env(workdir, env)
     if pg_failure:
-        return False, f"git push failed: {pg_failure}"
+        return False, f"{PUSH_SETUP_FAILED} {pg_failure}"
     push = _run(["git", "push", "origin", f"HEAD:{head_ref}"], cwd=workdir, env=push_environment)
+    if push.returncode < 0 and self_deploy.restart_requested():  # killed by the restart's drain: not the work's failure
+        pool.defer(f"{repo_full_name}: the builder's git push was interrupted by a signal ({-push.returncode})")
     if push.returncode != 0:
         return False, f"git push failed: {push_failure_detail(push)}"
     return True, "pushed"
@@ -222,16 +244,36 @@ def _could_not_fix(repo_full_name: str, pr_number: int, detail: str) -> None:
                 cause=(detail.strip().splitlines() or ["builder could not fix"])[0], detail=detail)
 
 
+def _could_not_push(repo_full_name: str, pr_number: int, reason: str) -> None:
+    """The fleet's own git step could not deliver the builder's fix: not the PR's scope or approach, so
+    `needs-human` with no options and no decider (escalate.step_fault())."""
+    from consumer.escalate import step_fault
+
+    what = "The builder's fix could not be pushed"
+    apply_route("builder", "COULD_NOT_FIX", repo_full_name, pr_number, fault=step_fault(what, f"{what}: {reason}"))
+
+
 UPDATE_TRIES = 15
 NO_DIFF = "no real diff to commit"
 
 
-def _workdir_has_no_diff(workdir: Path, repo_full_name: str) -> bool:
-    """True only when the checkout is readable and holds no change but the fleet's own status files."""
+def _commits_ahead(workdir: Path, head_ref: str, env: dict) -> tuple[int | None, subprocess.CompletedProcess]:
+    """How many local commits `origin/<head_ref>` does not have (None when that could not be read), and the read."""
+    read = _run(["git", "rev-list", "--count", f"origin/{head_ref}..HEAD"], cwd=workdir, env=env)
+    count = (read.stdout or "").strip()
+    return (int(count) if read.returncode == 0 and count.isdigit() else None), read
+
+
+def _workdir_has_no_diff(workdir: Path, head_ref: str, repo_full_name: str) -> bool:
+    """True only when the checkout is readable and holds no change but the fleet's own status files, and no commit
+    still to push."""
     try:
+        env = env_for(repo_full_name)
         status = _run(["git", "status", "--porcelain", "--", ".", ":(exclude,glob)**/.fleet-dispatch.json"],
-                      cwd=workdir, env=env_for(repo_full_name))
-        return status.returncode == 0 and not (status.stdout or "").strip()
+                      cwd=workdir, env=env)
+        if status.returncode != 0 or (status.stdout or "").strip():
+            return False
+        return _commits_ahead(workdir, head_ref, env)[0] == 0
     except Exception:  # noqa: BLE001 -- unreadable: not known to be a no-diff
         return False
 
@@ -240,19 +282,27 @@ def recover_no_diff(repo_full_name: str, pr_number: int) -> str | None:
     """The builder found nothing to change: a flaky or environment failure, or one already fixed on the base. Neither
     needs a person. A PR behind its base is updated from it; otherwise a failed check still on its first run at this
     head is re-run, and the PR waits on the result. Returns what was done, or None when neither applies (the same
-    head's check already failed again, or nothing could be started): the PR then goes to `needs-human`. Never raises."""
+    head's check already failed again, or nothing could be started): the PR then goes to `needs-human`. Never raises,
+    except the deferral (pool.AgentDeferred) of a read that failed (the base distance or the failed checks): that is
+    not "neither applies", so the PR is not parked, and the message is left for redelivery."""
     from consumer import decide  # lazy: decide imports this module
 
     try:
         head = decide.current_head_sha(repo_full_name, pr_number) or ""
-        if decide.behind_base(repo_full_name, pr_number):
+        behind = decide.behind_base(repo_full_name, pr_number)
+        if behind is COULD_NOT_READ:
+            pool.defer(f"{repo_full_name}#{pr_number}: its distance from its base could not be read", pool.RecordUnread)
+        if behind:
             if decide.update_branch(repo_full_name, pr_number):
                 new = decide.head_after_update(repo_full_name, pr_number, head, tries=UPDATE_TRIES) or head
                 decide.wait_for_checks(repo_full_name, pr_number, new,
                                        "builder made no change: updated the branch from its base")
                 return f"no diff: updated from base ({head[:8]} -> {str(new)[:8]}), awaiting its checks"
             log(f"build: {repo_full_name}#{pr_number} is behind its base and could not be updated")
-        details = [d for d in decide.failed_check_details(repo_full_name, pr_number) if d.get("runner_lost") is None]
+        every = decide.failed_check_details(repo_full_name, pr_number)
+        if every is COULD_NOT_READ or any(d.get("unknown") for d in every):  # not "nothing to re-run"
+            pool.defer(f"{repo_full_name}#{pr_number}: its failed checks could not be read", pool.RecordUnread)
+        details = [d for d in every if d.get("runner_lost") is None]
         fresh = decide.first_run_failures(details, [d["name"] for d in details])
         jobs = list(dict.fromkeys((d.get("run_id"), d["job_id"]) for d in details
                                   if d["name"] in fresh and d.get("job_id")))
@@ -260,6 +310,8 @@ def recover_no_diff(repo_full_name: str, pr_number: int) -> str | None:
             decide.wait_for_checks(repo_full_name, pr_number, head,
                                    f"builder made no change: re-ran {len(jobs)} failed job(s)")
             return f"no diff: re-ran {', '.join(fresh)}, awaiting its checks"
+    except pool.AgentDeferred:
+        raise
     except Exception as e:  # noqa: BLE001 -- falls through to needs-human
         log(f"build: could not recover {repo_full_name}#{pr_number} from a no-diff builder run: {e!r}")
     return None
@@ -270,11 +322,15 @@ def update_from_base(repo_full_name: str, pr_number: int) -> None:
     from it (GitHub's update-branch, as the merge order does) before the builder's checkout. Otherwise CI can fail on two
     alembic heads from a base migration the builder's checkout did not have, so its fix
     failed the pre-push gate and its retry reverted it. A failed update (a conflict) leaves the branch as it is.
-    Never raises."""
+    Never raises, except the deferral (pool.AgentDeferred) of a distance that could not be read: the builder is not
+    sent at a branch that may only need updating."""
     from consumer import decide  # lazy: decide imports this module
 
     try:
-        if not decide.behind_base(repo_full_name, pr_number):
+        behind = decide.behind_base(repo_full_name, pr_number)
+        if behind is COULD_NOT_READ:
+            pool.defer(f"{repo_full_name}#{pr_number}: its distance from its base could not be read", pool.RecordUnread)
+        if not behind:
             return
         old = decide.current_head_sha(repo_full_name, pr_number) or ""
         if not decide.update_branch(repo_full_name, pr_number):
@@ -283,8 +339,28 @@ def update_from_base(repo_full_name: str, pr_number: int) -> None:
         new = decide.head_after_update(repo_full_name, pr_number, old, tries=UPDATE_TRIES)
         log(f"build: {repo_full_name}#{pr_number} was behind its base, updated from it ({old[:8]} -> {str(new)[:8]}) "
             "before the builder's checkout")
+    except pool.AgentDeferred:
+        raise
     except Exception as e:  # noqa: BLE001 -- the builder still runs on the branch as it is
         log(f"build: could not update {repo_full_name}#{pr_number} from its base: {e!r}")
+
+
+def _head_of(repo_full_name: str, pr_number: int) -> str | None:
+    from consumer import decide  # lazy: decide imports this module
+
+    try:
+        return decide.current_head_sha(repo_full_name, pr_number)
+    except Exception:  # noqa: BLE001 -- an unreadable head only coarsens the run's input key
+        return None
+
+
+def _run_keeping_work(workdir: Path, brief: str, repo_full_name: str, pr_number: int, head_ref: str,
+                      timeout: int, result: dict) -> tuple[str | None, str]:
+    """run_fix(), told of any unfinished work in the checkout, and keeping its own when it reaches no verdict."""
+    value = run_fix(workdir, brief + refused_work.unfinished_note(workdir, timeout), repo_full_name,
+                    timeout=timeout, result=result)
+    refused_work.after_run(workdir, repo_full_name, pr_number, head_ref, env_for(repo_full_name), result.get("cause"))
+    return value
 
 
 def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: str, findings: str, result: dict | None = None) -> str:
@@ -304,12 +380,22 @@ def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: 
     workdir = checkout_pr_branch(repo_full_name, head_ref)
     write_dispatch_status(workdir, repo_full_name, pr_number, "building")
     try:
+        # Work an earlier builder run left unfinished on this same head.
+        refused_work.restore(workdir, repo_full_name, pr_number, head_ref, env_for(repo_full_name), only_onto_head=True)
         install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
         owner_comments_text = pr_owner_input_section(repo_full_name, pr_number)
         brief = build_fix_brief(pr_title, findings, workdir, install_status, owner_comments_text)
 
+        head = _head_of(repo_full_name, pr_number) or head_ref
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            token, full_text = run_fix(workdir, brief, repo_full_name)
+            settled = no_verdict.settle(
+                Item(repo_full_name, pr_number, "pr"), "builder", head,
+                lambda timeout, run: _run_keeping_work(workdir, brief, repo_full_name, pr_number, head_ref, timeout, run))
+            token, full_text = settled.value
+            if settled.waiting:
+                if result is not None:
+                    result["waiting"] = settled.waiting
+                return settled.waiting
 
             route = ROUTES.get(("builder", token))
 
@@ -321,6 +407,7 @@ def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: 
             if route and route.success:
                 pushed, reason = commit_and_push(workdir, head_ref, repo_full_name)
                 if pushed:
+                    refused_work.delete(repo_full_name, pr_number)
                     apply_route("builder", token, repo_full_name, pr_number)
                     if result is not None:
                         result["fixed"] = True
@@ -337,11 +424,16 @@ def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: 
                 # npm ETARGET/notarget for @biffo/cli@X in a commit hook or push: a wait on the publish.
                 if waited := wait_if_unpublished(repo_full_name, pr_number, reason):
                     return f"FIXED: {waited}"
+                if step_failed(reason) and not reason.startswith("git push failed:"):
+                    # Nothing a builder can change, so the builder does not run again over it. A push failure is
+                    # retried like any other, then _could_not_fix.
+                    _could_not_push(repo_full_name, pr_number, reason)
+                    return f"FIXED: {reason.splitlines()[0]}: not pushed, needs-human"
                 failure_detail = f"builder reported FIXED but committing/pushing the change failed: {reason}"
                 no_diff = reason == NO_DIFF
             else:
                 failure_detail = f"builder verdict: {token if token is not None else 'NONE'}\n\n{full_text}"
-                no_diff = token == "COULD_NOT_FIX" and _workdir_has_no_diff(workdir, repo_full_name)
+                no_diff = token == "COULD_NOT_FIX" and _workdir_has_no_diff(workdir, head_ref, repo_full_name)
 
             if no_diff:
                 recovered = recover_no_diff(repo_full_name, pr_number)

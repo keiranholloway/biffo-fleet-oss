@@ -3,7 +3,8 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
-from consumer import poll, waiting
+from consumer import poll, retry, waiting
+from consumer.reads import COULD_NOT_READ
 from consumer._testing import row_comments
 from consumer.test_poll import SECRET, attrs, sign
 from consumer.transition import CLOSED, Item, transition
@@ -161,25 +162,25 @@ class WaitOnTest(unittest.TestCase):
         self.assertEqual(gh.issues[("o/r", 1)]["targets"], [("o/r", 2)])  # the wait stays for _post_merge() to read
         bg.assert_called_once_with(waiting._recheck_one, Item(REPO, 1), "its already-met wait")
 
-    def test_missing_target_is_refused(self):
-        with FakeGitHub({("o/r", 1): {}}) as gh:
-            self.assertFalse(waiting.wait_on(Item(REPO, 1), [99], "why"))
-        self.assertEqual(gh.transitions, [("o/r", 1, "needs-human")])
-        self.assertIn("does not exist", gh.comments[-1][gh.comments[-1].index("--body") + 1])
+    def _refused(self, issues, target, problem, **patches):
+        """A refused wait is the fleet's fault: the item waits on the fault gap (retry.fault()), never `needs-human`,
+        and nothing is posted to the owner."""
+        with FakeGitHub(issues) as gh, patch("consumer.retry.fault", return_value=True) as fault:
+            self.assertFalse(waiting.wait_on(Item(REPO, 1), [target], "why"))
+        self.assertEqual((gh.transitions, gh.comments), ([], []))
+        fault.assert_called_once()
+        self.assertIn(problem, fault.call_args.args[1])
+        return gh
 
-    def test_refused_wait_with_pending_owner_answer_is_still_needs_human(self):
-        with FakeGitHub({("o/r", 1): {"labels": ["waiting"]}}) as gh:
-            with patch("consumer.waiting.unacted_answer", return_value={"at": "2031-10-06T13:52:56Z"}):
-                self.assertFalse(waiting.wait_on(Item(REPO, 1), [99], "why"))
-        self.assertEqual(gh.transitions, [("o/r", 1, "needs-human")])
-        body = gh.comments[-1][gh.comments[-1].index("--body") + 1]
-        self.assertIn("does not exist", body)
+    def test_missing_target_is_refused(self):
+        self._refused({("o/r", 1): {}}, 99, "does not exist")
+
+    def test_refused_wait_with_pending_owner_answer_is_not_needs_human_either(self):
+        with patch("consumer.waiting.unacted_answer", return_value={"at": "2031-10-06T13:52:56Z"}):
+            self._refused({("o/r", 1): {"labels": ["waiting"]}}, 99, "does not exist")
 
     def test_cycle_is_refused(self):
-        with FakeGitHub({("o/r", 1): {}, ("o/r", 2): {"targets": [("o/r", 1)], "labels": ["waiting"]}}) as gh:
-            self.assertFalse(waiting.wait_on(Item(REPO, 1), [2], "why"))
-        self.assertEqual(gh.transitions, [("o/r", 1, "needs-human")])
-        self.assertIn("cycle", gh.comments[-1][gh.comments[-1].index("--body") + 1])
+        gh = self._refused({("o/r", 1): {}, ("o/r", 2): {"targets": [("o/r", 1)], "labels": ["waiting"]}}, 2, "cycle")
         self.assertEqual(gh.issues[("o/r", 1)]["targets"], [])
 
     def test_cycle_through_a_closer_wait_drops_that_edge_and_records_the_wait(self):
@@ -227,10 +228,7 @@ class WaitOnTest(unittest.TestCase):
     def test_a_wait_that_closes_a_cycle_is_still_refused(self):
         issues = self._chain(6)
         issues[("o/r", 15)]["targets"] = [("o/r", 1)]  # the last link waits back on the item
-        with FakeGitHub(issues) as gh:
-            self.assertFalse(waiting.wait_on(Item(REPO, 1), [10], "why"))
-        self.assertEqual(gh.transitions, [("o/r", 1, "needs-human")])
-        self.assertIn("cycle", gh.comments[-1][gh.comments[-1].index("--body") + 1])
+        self._refused(issues, 10, "cycle")
 
     def test_a_closer_pending_wait_on_a_long_chain_is_recorded(self):
         with FakeGitHub(self._chain(12)) as gh:
@@ -472,17 +470,17 @@ class RunningIncludesTest(unittest.TestCase):
 
         with patch.object(self_deploy, "RUNNING_SHA", None), \
                 patch("consumer.self_deploy.current_sha", return_value="unknown"):
-            self.assertFalse(self_deploy.running_includes("abc"))
+            self.assertIs(self_deploy.running_includes("abc"), COULD_NOT_READ)
 
 
 class UnreadableTargetRetryTest(unittest.TestCase):
-    """A closed target whose read failed in a re-check is retried by check_pass, then goes to needs-human."""
+    """A closed target whose read failed in a re-check is retried by check_pass, then waits on a fleet gap."""
 
     def setUp(self):
         waiting._unreadable_targets.clear()
-        waiting._read_retries.clear()
+        retry.reset()
         self.addCleanup(waiting._unreadable_targets.clear)
-        self.addCleanup(waiting._read_retries.clear)
+        self.addCleanup(retry.reset)
 
     def test_a_closed_target_that_failed_to_read_once_releases_at_the_next_check_pass(self):
         reads = iter([None, {"state": "closed", "labels": [], "is_pr": False}])
@@ -492,30 +490,33 @@ class UnreadableTargetRetryTest(unittest.TestCase):
                 patch("consumer.waiting.enter_stateless"), patch("consumer.waiting._clear"):
             first = waiting.recheck(Item(REPO, 1))
             self.assertIn("still waiting", first)
-            self.assertIn(("o/r", 1, "issue"), waiting._read_retries)
+            self.assertIsNotNone(retry.get(Item(REPO, 1)))
             outcomes = waiting.check_pass()
         self.assertEqual(gh.transitions, [("o/r", 1, "ready")])
         self.assertTrue(any("released to ready" in o for o in outcomes))
-        self.assertNotIn(("o/r", 1, "issue"), waiting._read_retries)
+        self.assertIsNone(retry.get(Item(REPO, 1)))
 
-    def test_reads_that_keep_failing_go_to_needs_human(self):
+    def test_reads_that_keep_failing_wait_on_a_fleet_gap(self):
         gh = FakeGitHub({("o/r", 1): {"labels": ["waiting"], "targets": [("o/r", 2)]}})
-        with gh, patch("consumer.waiting.read_target", return_value=None), \
+        with gh, patch("consumer.waiting.read_target", return_value=waiting.COULD_NOT_READ), \
                 patch("consumer.waiting.enter_stateless"):
-            outcomes = [waiting.recheck(Item(REPO, 1)) for _ in range(waiting.MAX_UNREADABLE_RECHECKS)]
+            with patch.object(waiting, "record_gap_wait", return_value=True) as gap_wait, \
+                    patch("consumer.capability_gap.file_capability_gap", return_value=900):
+                outcomes = [waiting.recheck(Item(REPO, 1)) for _ in range(retry.cap() + 1)]
         self.assertTrue(all("still waiting" in o for o in outcomes[:-1]))
-        self.assertIn("needs-human", outcomes[-1])
-        self.assertEqual(gh.transitions, [("o/r", 1, "needs-human")])
+        self.assertIn("fleet gap", outcomes[-1])
+        gap_wait.assert_called_once()
+        self.assertEqual(gh.transitions, [])
 
 
 class UnreadableEpicMilestoneTest(unittest.TestCase):
-    """An epic whose milestone cannot be read is retried by check_pass, then goes to needs-human."""
+    """An epic whose milestone cannot be read is retried by check_pass, then waits on a fleet gap."""
 
     def setUp(self):
         waiting._unreadable_targets.clear()
-        waiting._read_retries.clear()
+        retry.reset()
         self.addCleanup(waiting._unreadable_targets.clear)
-        self.addCleanup(waiting._read_retries.clear)
+        self.addCleanup(retry.reset)
 
     def _gh(self):
         return FakeGitHub({("o/r", 1): {"labels": ["waiting", "epic"], "targets": [("o/r", 2)]}})
@@ -528,21 +529,24 @@ class UnreadableEpicMilestoneTest(unittest.TestCase):
                 patch("consumer.waiting.enter_stateless"), \
                 patch("consumer.epic.check_epic_completion", return_value="all 1 milestone(s) closed: ok") as done:
             first = waiting.recheck(Item(REPO, 1))
-            self.assertIn(("o/r", 1, "issue"), waiting._read_retries)
+            self.assertIsNotNone(retry.get(Item(REPO, 1)))
             outcomes = waiting.check_pass()
         self.assertIn("closed", first)  # handed to the completion check on the first pass (unreadable = open)
         self.assertEqual(done.call_count, 2)
         self.assertTrue(any("milestone(s) closed" in o for o in outcomes))
-        self.assertNotIn(("o/r", 1, "issue"), waiting._read_retries)
+        self.assertIsNone(retry.get(Item(REPO, 1)))
 
-    def test_milestone_reads_that_keep_failing_go_to_needs_human(self):
+    def test_milestone_reads_that_keep_failing_wait_on_a_fleet_gap(self):
         gh = self._gh()
-        with gh, patch("consumer.waiting.read_target", return_value=None), \
+        with gh, patch("consumer.waiting.read_target", return_value=waiting.COULD_NOT_READ), \
                 patch("consumer.waiting.enter_stateless"), \
+                patch.object(waiting, "record_gap_wait", return_value=True) as gap_wait, \
+                patch("consumer.capability_gap.file_capability_gap", return_value=900), \
                 patch("consumer.epic.check_epic_completion", return_value="1 milestone(s) still open"):
-            outcomes = [waiting.recheck(Item(REPO, 1)) for _ in range(waiting.MAX_UNREADABLE_RECHECKS)]
-        self.assertIn("needs-human", outcomes[-1])
-        self.assertEqual(gh.transitions, [("o/r", 1, "needs-human")])
+            outcomes = [waiting.recheck(Item(REPO, 1)) for _ in range(retry.cap() + 1)]
+        self.assertIn("fleet gap", outcomes[-1])
+        gap_wait.assert_called_once()
+        self.assertEqual(gh.transitions, [])
 
 
 class StatelessTriageTrustTest(unittest.TestCase):

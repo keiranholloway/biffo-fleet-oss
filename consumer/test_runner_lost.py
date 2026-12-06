@@ -47,6 +47,10 @@ def setUpModule():
         patcher = patch(target, return_value={})
         patcher.start()
         unittest.addModuleCleanup(patcher.stop)
+    # No owner approval trailer: its comments (a gh read, which fails here) are not the subject.
+    patcher = patch("consumer.decide.collect_trailers", return_value=[])
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class ClassifierTest(unittest.TestCase):
@@ -164,7 +168,7 @@ class DecideRerunTest(unittest.TestCase):
     def _decide_all(self, lost):
         with patch("consumer.decide.pr_diff", return_value=""), \
                 patch("consumer.decide.current_head_sha", return_value=SHA), \
-                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=None), \
+                patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
                 patch("consumer.decide.merge", return_value=False), \
                 patch("consumer.decide.merge_block_reason", return_value=(D.ACTION_RERUN, "lost")), \
                 patch("consumer.decide.post_comment"), \

@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from consumer import waiting
+from consumer import retry, waiting
 from consumer._testing import row_comments
 from consumer.transition import Item
 
@@ -18,7 +18,7 @@ class WaitOnCheckTest(unittest.TestCase):
                 patch("consumer.waiting._write_record", side_effect=lambda *a, **kw: written.append(kw) or True), \
                 patch("consumer.waiting._ensure_waiting_label"), \
                 patch("consumer.waiting.transition", return_value=True) as tr, \
-                patch("consumer.escalate.fail") as decide:
+                patch("consumer.retry.fault") as decide:  # a refusal waits on the fault gap
             ok = waiting.wait_on(ITEM, [], "release", checks=checks)
         return ok, written, tr, decide
 
@@ -70,7 +70,7 @@ class NonEnabledTargetTest(unittest.TestCase):
                 patch("consumer.waiting._write_record", side_effect=lambda *a, **kw: written.append((a, kw)) or True), \
                 patch("consumer.waiting._ensure_waiting_label"), \
                 patch("consumer.waiting.transition", return_value=True) as tr, \
-                patch("consumer.escalate.fail") as decide:
+                patch("consumer.retry.fault") as decide:  # a refusal waits on the fault gap
             ok = waiting.wait_on(ITEM, [self.REF], "why")
         return ok, written, tr, decide
 
@@ -163,6 +163,7 @@ class ItemOnlyWaitSweepTest(unittest.TestCase):
 
     def _pass(self, recheck_effects):
         body = waiting.format_record([("o/r", 9)], "why")
+        retry.reset()  # entries other test files left behind would hold the item back
         rows = [{"number": 7, "comments": [{"body": body, "author": {"login": "biffo-fleet[bot]", "type": "Bot"}}]}]
         with row_comments(rows), patch("consumer.waiting.load_enabled_repos", return_value=["o/r"]), \
                 patch("consumer.waiting._gh_json", side_effect=lambda r, a: rows if a[0] == "issue" else []), \

@@ -110,6 +110,7 @@ class SpentBudgetTest(unittest.TestCase):
                 patch("consumer.waiting.find_record", return_value=(1, rec)), \
                 patch("consumer.waiting._write_record", return_value=True) as write, \
                 patch("consumer.waiting._next_step", side_effect=lambda i, r, step: step()), \
+                patch("consumer.waiting.current_issue_labels", return_value={"waiting"}), \
                 patch("consumer.closure.recheck_closure", return_value="CLOSE") as closer:
             out = waiting.wake_spent_waits(R, exclude=6)
         closer.assert_called_once_with(R, 5)

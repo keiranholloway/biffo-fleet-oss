@@ -22,6 +22,7 @@ beyond the PR's own repo).
 from __future__ import annotations
 from consumer.branding import PRODUCT_NAME
 
+import json
 import re
 import subprocess
 
@@ -34,6 +35,11 @@ ANY_BLOCK_HEADER = re.compile(
     r"^### (?:Remaining scope|Unrelated defect found|Confidence)\s*$", re.MULTILINE
 )
 FILED_MARKER = "<!-- prosecutor-defects:filed -->"
+# A finding whose cause an open issue already covers is appended there instead of filed (biffo-fleet#1144).
+SAME_CAUSE_LINE = re.compile(r"^Same cause as #(\d+)\s*$", re.MULTILINE)
+# At most this many new issues per prosecution; further findings go into that issue's body.
+MAX_FILED_PER_REVIEW = 1
+MAX_ISSUE_BODY = 60000  # GitHub refuses a body over 65,536 characters
 
 
 def _run(args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
@@ -73,9 +79,47 @@ def already_filed(repo_full_name: str, pr_number: int) -> bool:
     limitation, not silently assumed away: a genuinely NEW unrelated defect found on a
     later prosecution of the same PR won't get filed once the marker exists -- acceptable
     for this scope, the same trade-off closure.py's own once-per-issue markers make.
+    Comments that cannot be read count as filed: a failed read is not "nothing filed yet", and
+    refiling is worse than not filing (the findings stay in the PR's verdict comment).
     """
     comments = fetch_raw_comments(repo_full_name, pr_number)
+    if comments is None:
+        print(f"prosecutor_defects: comments of {repo_full_name}#{pr_number} could not be read, filing nothing",
+              flush=True)
+        return True
     return any(FILED_MARKER in body for body in fleet_bodies(comments))
+
+
+def same_cause(body: str) -> tuple[int | None, str]:
+    """The open issue a block names with a `Same cause as #N` line, and the body without that line."""
+    match = SAME_CAUSE_LINE.search(body)
+    if not match:
+        return None, body
+    return int(match.group(1)), (body[:match.start()] + body[match.end():]).strip()
+
+
+def append_to_issue(repo_full_name: str, issue_number: int, pr_number: int, title: str, body: str) -> bool:
+    """Appends a finding to an OPEN issue's body (the implementer and closer read the body, not the fleet's
+    comments). False, writing nothing, when the issue cannot be read, is closed, is a PR, or would grow past
+    MAX_ISSUE_BODY: the caller then files the finding as before."""
+    env = env_for(repo_full_name)
+    read = _run(["gh", "api", f"repos/{repo_full_name}/issues/{issue_number}",
+                 "--jq", "{state, body, pr: (.pull_request != null)}"], env=env)
+    if read.returncode != 0:
+        return False
+    try:
+        issue = json.loads(read.stdout)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(issue, dict) or issue.get("state") != "open" or issue.get("pr"):
+        return False
+    new_body = (f"{(issue.get('body') or '').rstrip()}\n\n"
+                f"### Also found (same cause), while reviewing PR #{pr_number}\n**{title}**\n\n{body}\n")
+    if len(new_body) > MAX_ISSUE_BODY:
+        return False
+    wrote = _run(["gh", "api", "-X", "PATCH", f"repos/{repo_full_name}/issues/{issue_number}",
+                  "-f", f"body={new_body}"], env=env)
+    return wrote.returncode == 0
 
 
 def file_defect_issue(repo_full_name: str, pr_number: int, title: str, body: str) -> int | None:
@@ -95,12 +139,14 @@ def file_defect_issue(repo_full_name: str, pr_number: int, title: str, body: str
     return int(match.group(1)) if match else None
 
 
-def post_filed_comment(repo_full_name: str, pr_number: int, filed: list[tuple[str, int]]) -> bool:
-    links = "\n".join(f"- #{number}: {title}" for title, number in filed)
+def post_filed_comment(repo_full_name: str, pr_number: int, filed: list[tuple[str, int]],
+                       appended: list[tuple[str, int]] | None = None) -> bool:
+    lines = [f"- #{number}: {title}" for title, number in filed]
+    lines += [f"- added to #{number} (same cause): {title}" for title, number in appended or []]
     body = (
         f"{FILED_MARKER}\n\n"
-        f"The prosecutor found {len(filed)} unrelated defect(s) while reviewing this PR -- "
-        f"filed separately, not blocking this PR's own verdict:\n\n{links}\n\n"
+        f"The prosecutor found {len(lines)} unrelated defect(s) while reviewing this PR -- "
+        f"recorded separately, not blocking this PR's own verdict:\n\n" + "\n".join(lines) + "\n\n"
         f"(via {PRODUCT_NAME}'s webhook-triggered pipeline)"
     )
     result = _run(
@@ -111,8 +157,10 @@ def post_filed_comment(repo_full_name: str, pr_number: int, filed: list[tuple[st
 
 
 def dispatch_prosecutor_defects(repo_full_name: str, pr_number: int, full_text: str) -> str:
-    """The whole pipeline: parse the prosecutor's own 'Unrelated defect found' blocks,
-    file each as a real issue, comment once with links if at least one filing succeeded.
+    """The whole pipeline: parse the prosecutor's own 'Unrelated defect found' blocks and record
+    each one, then comment once on the PR. Bounded (biffo-fleet#1144): a block naming an open issue
+    with the same cause (`Same cause as #N`) is appended to that issue, and at most
+    MAX_FILED_PER_REVIEW new issues are filed; further new-cause blocks go into the first one's body.
     Deliberately runs regardless of the PR's own verdict/merge decision -- a real
     unrelated defect is worth recording whether the claim itself was SURVIVES, BROKEN, or
     anything else; this module never reads or acts on the verdict token at all.
@@ -122,16 +170,30 @@ def dispatch_prosecutor_defects(repo_full_name: str, pr_number: int, full_text: 
         return "no parseable 'Unrelated defect found' blocks: nothing to file"
 
     if already_filed(repo_full_name, pr_number):
-        return "already filed on an earlier prosecution of this PR: skipped"
+        return "already filed on an earlier prosecution of this PR (or its comments could not be read): skipped"
+
+    appended: list[tuple[str, int]] = []
+    new: list[tuple[str, str]] = []
+    for title, body in blocks:
+        target, rest = same_cause(body)
+        if target is not None and append_to_issue(repo_full_name, target, pr_number, title, rest):
+            appended.append((title, target))
+        else:
+            new.append((title, rest))
 
     filed: list[tuple[str, int]] = []
-    for title, body in blocks:
-        issue_number = file_defect_issue(repo_full_name, pr_number, title, body)
-        if issue_number is not None:
-            filed.append((title, issue_number))
+    if new:
+        kept, extra = new[:MAX_FILED_PER_REVIEW], new[MAX_FILED_PER_REVIEW:]
+        for index, (title, body) in enumerate(kept):
+            if index == len(kept) - 1 and extra:
+                body += "".join(f"\n\n### Also found while reviewing PR #{pr_number}\n**{t}**\n\n{b}" for t, b in extra)
+            issue_number = file_defect_issue(repo_full_name, pr_number, title, body)
+            if issue_number is not None:
+                filed.append((title, issue_number))
 
-    if not filed:
+    if not filed and not appended:
         return "filing failed for every defect: left unrecorded"
 
-    commented = post_filed_comment(repo_full_name, pr_number, filed)
-    return f"filed {len(filed)} defect(s) {filed}, {'commented' if commented else 'comment FAILED'}"
+    commented = post_filed_comment(repo_full_name, pr_number, filed, appended)
+    return (f"filed {len(filed)} defect(s) {filed}, added {len(appended)} to open issues {appended}, "
+            f"{'commented' if commented else 'comment FAILED'}")

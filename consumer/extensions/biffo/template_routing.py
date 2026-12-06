@@ -24,10 +24,11 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from consumer import config
+from consumer import config, pool, reads
 from consumer.credentials import env_for
 from consumer.cross_repo import file_cross_repo_issue
 from consumer.owner_comments import trusted_issues
+from consumer.reads import COULD_NOT_READ
 
 TEMPLATE_REPO = config.get().template_repo  # [repos] template
 MANIFEST_NAME = "core-manifest.json"
@@ -103,12 +104,18 @@ def split_paths(paths: list[str], manifest: dict) -> tuple[list[str], list[str]]
 
 
 def format_template_issue_body(source_repo: str, source_issue_number: int, paths: list[str], patch: str,
-                               pr: bool = False, context: str = "") -> str:
+                               pr: bool = False, context: str = "", unchecked: bool = False) -> str:
+    """`unchecked`: the change could not be checked against the template's tree (the fetch failed), and the filed
+    text says so."""
     patch = patch if len(patch) <= MAX_PATCH_CHARS else patch[:MAX_PATCH_CHARS] + "\n... (patch truncated)\n"
     files = "\n".join(f"- `{p}`" for p in paths)
     extra = ""
     if context.strip():
         extra = f"\n\nWhy it was needed (the failing check's output / the refusal):\n\n```\n{context.strip()[:MAX_PATCH_CHARS]}\n```"
+    if unchecked:
+        extra += (f"\n\nNote: this change could not be checked against {TEMPLATE_REPO}'s current `{TEMPLATE_BRANCH}` "
+                  "tree (it could not be fetched), so it may not apply cleanly or may name a file the template does "
+                  "not ship.")
     return (
         f"{marker(source_repo, source_issue_number, pr)}\n"
         f"The live instance {source_repo}#{source_issue_number} needs a change to template-owned "
@@ -125,18 +132,36 @@ def marker(source_repo: str, source_issue_number: int, pr: bool = False) -> str:
     return f"<!-- {name}: {source_repo}#{source_issue_number} -->"
 
 
-def find_existing_issue(source_repo: str, source_issue_number: int, pr: bool = False) -> int | None:
-    result = _run(
-        ["gh", "issue", "list", "--repo", TEMPLATE_REPO, "--state", "all", "--limit", "100", "--search",
-         f'"{source_repo}#{source_issue_number}" in:body', "--json", "number,body,state,author"],
-        env=env_for(TEMPLATE_REPO),
-    )
-    if result.returncode != 0:
-        return None
-    try:
-        items = json.loads(result.stdout or "[]")
-    except ValueError:
-        return None
+def _list_template_issues(reader: str, item: str, search: str, fields: str):
+    """The biffo-template issues (open or closed) matching `search`, read with reads.read()'s tries; COULD_NOT_READ
+    when they could not be (gh failing, no token, output that is not a list)."""
+    def run():
+        try:
+            env = env_for(TEMPLATE_REPO)
+        except RuntimeError:  # no token for the owner
+            return None
+        return _run(["gh", "issue", "list", "--repo", TEMPLATE_REPO, "--state", "all", "--limit", "100", "--search",
+                     search, "--json", fields], env=env)
+
+    def answer(result: subprocess.CompletedProcess):
+        if result.returncode != 0:
+            return COULD_NOT_READ
+        try:
+            listed = json.loads(result.stdout or "[]")
+        except ValueError:
+            return COULD_NOT_READ
+        return listed if isinstance(listed, list) else COULD_NOT_READ
+
+    return reads.read(f"template_routing.{reader}", item, run, answer, lambda: "no credentials for the owner")
+
+
+def find_existing_issue(source_repo: str, source_issue_number: int, pr: bool = False):
+    """The biffo-template issue routed from the source, None when there is none; COULD_NOT_READ when the lookup could
+    not be read: never "none", which files a duplicate of one that exists. Callers file nothing on it."""
+    items = _list_template_issues("find_existing_issue", f"{source_repo}#{source_issue_number}",
+                                  f'"{source_repo}#{source_issue_number}" in:body', "number,body,state,author")
+    if items is COULD_NOT_READ:
+        return COULD_NOT_READ
     mark = marker(source_repo, source_issue_number, pr)
     # Prefer an open issue; otherwise reuse the newest matching closed one (the change already shipped
     # or is being adopted) rather than filing a duplicate every sweep.
@@ -149,25 +174,19 @@ def find_existing_issue(source_repo: str, source_issue_number: int, pr: bool = F
 REUSE_CLOSED_DAYS = 7
 
 
-def find_issue_naming_paths(paths: list[str]) -> int | None:
+def find_issue_naming_paths(paths: list[str]):
     """An existing biffo-template issue, filed by the fleet or an owner, that names every one of `paths`: an open
     one, else the newest closed in the last REUSE_CLOSED_DAYS days whose fix is in a published core release. None
-    when there is none (or on any read failure: the caller files as before)."""
+    when there is none; COULD_NOT_READ when the lookup could not be read (never "none": the caller would file a
+    duplicate of the change already asked for)."""
     from datetime import datetime, timedelta, timezone
 
     if not paths:
         return None
-    result = _run(
-        ["gh", "issue", "list", "--repo", TEMPLATE_REPO, "--state", "all", "--limit", "100", "--search",
-         f'"{paths[0]}" in:body', "--json", "number,body,state,closedAt,author"],
-        env=env_for(TEMPLATE_REPO),
-    )
-    if result.returncode != 0:
-        return None
-    try:
-        items = json.loads(result.stdout or "[]")
-    except ValueError:
-        return None
+    items = _list_template_issues("find_issue_naming_paths", paths[0], f'"{paths[0]}" in:body',
+                                  "number,body,state,closedAt,author")
+    if items is COULD_NOT_READ:
+        return COULD_NOT_READ
     named = [i for i in trusted_issues(items, owners=True) if all(p in (i.get("body") or "") for p in paths)]
     open_ones = [int(i["number"]) for i in named if str(i.get("state", "")).upper() == "OPEN"]
     if open_ones:
@@ -192,18 +211,22 @@ def find_issue_naming_paths(paths: list[str]) -> int | None:
     return None
 
 
-def _owner_choice(target: tuple[str, int]) -> tuple[str, str] | None:
-    """(option, decision) when the owner's choice is recorded on the template issue, else None. Never raises."""
+def _owner_choice(target: tuple[str, int]):
+    """(option, decision) when the owner's choice is recorded on the template issue, None when none is; COULD_NOT_READ
+    when the record could not be read (never "no choice": the closed issue would be waited on or escalated over a
+    decision that may be recorded). Never raises."""
     try:
         from consumer import waiting
         from consumer.transition import Item
 
         _, rec = waiting.find_record(Item(target[0], target[1], "issue"))
-        choice = (rec or {}).get("choice")
+        if rec is COULD_NOT_READ:
+            return COULD_NOT_READ
+        choice = (waiting.as_unknown(rec) or {}).get("choice")
         if isinstance(choice, dict) and choice.get("option"):
             return str(choice["option"]), str(choice.get("decision") or "")
     except Exception:  # noqa: BLE001
-        return None
+        return COULD_NOT_READ
     return None
 
 
@@ -237,11 +260,16 @@ def link_dependency(source_repo: str, source_issue_number: int, template_issue: 
     env, item, targets = env_for(source_repo), Item(source_repo, source_issue_number, kind), [f"{TEMPLATE_REPO}#{template_issue}"]
     if waiting.is_met((TEMPLATE_REPO, template_issue)):
         decided = _owner_choice((TEMPLATE_REPO, template_issue))
+        if decided is COULD_NOT_READ:  # not "no choice": nothing is waited on, escalated or released over it
+            pool.defer(f"{source_repo}#{source_issue_number}: the owner's choice on {TEMPLATE_REPO}#{template_issue} "
+                       "could not be read", pool.RecordUnread)
         if decided is not None:
             # Closed after an owner decision, not a merged change: the decision is the instance item's scope.
             # Carry it out in the instance; never wait on or re-route to the template.
             option, decision = decided
-            waiting.clear_waits(item)
+            if not waiting.clear_waits(item):  # carried out beside the old wait, the item would still wait on it
+                pool.defer(f"{source_repo}#{source_issue_number}: its template wait could not be cleared",
+                           pool.RecordUnread)
             waiting.record_choice(item, option, decision)
             _run(["gh", "issue", "comment", str(source_issue_number), "--repo", source_repo, "--body",
                   f"{TEMPLATE_REPO}#{template_issue} was closed after an owner decision, not a template change: "
@@ -251,6 +279,9 @@ def link_dependency(source_repo: str, source_issue_number: int, template_issue: 
             _dispatch_decided(item, source_repo, source_issue_number)
             return True
         stale = core_upgrade.open_staleness_issue(source_repo)
+        if stale is COULD_NOT_READ:  # not "none": the item would go to needs-human over a current instance it may not be
+            pool.defer(f"{source_repo}#{source_issue_number}: its open core-staleness issues could not be read",
+                       pool.RecordUnread)
         if stale is None:
             # Current instance: the closed change did not deliver; waiting would re-route every sweep.
             # bounce() relies on this branch. The fleet's routing failed: needs-human.
@@ -262,7 +293,7 @@ def link_dependency(source_repo: str, source_issue_number: int, template_issue: 
                         "closed and this repo is current with the template, so the change did not deliver and is "
                         "not re-routed.")
         targets.append(f"#{stale}")
-    if not waiting.wait_on(item, targets, "Waiting on an upstream template change"):
+    if not waiting.wait_or_keep(item, targets, "Waiting on an upstream template change"):
         return False
     _run(["gh", "issue", "comment", str(source_issue_number), "--repo", source_repo, "--body",
           f"Part of this fix touches template-owned paths, which an instance must not edit. Routed upstream as "
@@ -279,6 +310,7 @@ class RoutingResult:
     template_paths: list[str] = field(default_factory=list)
     user_paths: list[str] = field(default_factory=list)
     error: str = ""  # non-empty: routing was needed but failed; do not commit
+    step_failed: bool = False  # `error` is a git or filing step of the fleet's own, not a problem with the change
     target_repo: str = TEMPLATE_REPO  # where the template-owned hunks were filed
 
 
@@ -320,7 +352,8 @@ def _fetch_template_head(workdir: Path, env: dict | None) -> bool:
 
 
 def _template_problems(workdir: Path, template_paths: list[str], env: dict | None) -> list[str] | None:
-    """None when the template could not be fetched (route as before); else one message per problem."""
+    """None when the template could not be fetched or read (the change is then unchecked: the caller routes it and
+    says so in the filed text); else one message per problem."""
     if not _fetch_template_head(workdir, env):
         return None
     problems: list[str] = []
@@ -375,6 +408,7 @@ def route_template_owned(workdir: Path, source_repo: str, source_issue_number: i
     paths = _changed_paths(workdir, env)
     if paths is None:
         result.error = "could not list changed paths to check template ownership"
+        result.step_failed = True
         return result
     template_paths, user_paths = split_paths(paths, manifest)
     warn = warn_only_prefixes(workdir)
@@ -387,20 +421,25 @@ def route_template_owned(workdir: Path, source_repo: str, source_issue_number: i
     if not template_paths:
         return result
     problems = _template_problems(workdir, template_paths, env)
+    unchecked = problems is None  # not "no problems": the filed text says it could not be checked
     if problems:
         result.error = "; ".join(problems)
         return result
 
     patch = _run(["git", "diff", "--cached", "--no-renames", "HEAD", "--", *template_paths], cwd=workdir, env=env).stdout
     number = find_existing_issue(source_repo, source_issue_number)
+    if number is COULD_NOT_READ:  # not "none": nothing is filed, a duplicate may be (the step is left for redelivery)
+        pool.defer(f"{source_repo}#{source_issue_number}: the template issues it routed to could not be read",
+                   pool.RecordUnread)
     if number is None:
         number = file_cross_repo_issue(
             source_repo, source_issue_number, TEMPLATE_REPO,
             f"{issue_title} (template-owned change needed by {source_repo}#{source_issue_number})",
-            format_template_issue_body(source_repo, source_issue_number, template_paths, patch),
+            format_template_issue_body(source_repo, source_issue_number, template_paths, patch, unchecked=unchecked),
         )
     if number is None:
         result.error = f"template-owned paths changed ({', '.join(template_paths)}) but filing in {TEMPLATE_REPO} failed"
+        result.step_failed = True
         return result
     link_dependency(source_repo, source_issue_number, number)
     _revert_paths(workdir, template_paths, env)
@@ -422,7 +461,8 @@ def route_refused_pr(workdir: Path, source_repo: str, pr_number: int, pr_title: 
 
     Returns a one-line outcome when routed, None when this is not a template-ownership refusal (the caller escalates as
     before) or when routing itself failed (filing or recording the wait failed: the caller escalates to needs-human).
-    Never raises."""
+    A read it rests on that failed (the template's issues, the owner's choice, the staleness issues) defers the step
+    (pool.RecordUnread), neither routed nor escalated. Never raises, except pool.AgentDeferred."""
     try:
         if source_repo == TEMPLATE_REPO or REFUSAL_WORD not in (refusal or "").lower():
             return None
@@ -449,6 +489,9 @@ def route_refused_pr(workdir: Path, source_repo: str, pr_number: int, pr_title: 
         number = find_existing_issue(source_repo, pr_number, pr=True)
         if number is None:
             number = find_issue_naming_paths(template_paths)  # the same change is already asked for: link, never duplicate
+        if number is COULD_NOT_READ:  # not "none": nothing is filed, and the caller does not escalate over it
+            pool.defer(f"{source_repo}#{pr_number}: the template issues it routed to could not be read",
+                       pool.RecordUnread)
         if number is None:
             number = file_cross_repo_issue(
                 source_repo, pr_number, TEMPLATE_REPO,
@@ -464,6 +507,9 @@ def route_refused_pr(workdir: Path, source_repo: str, pr_number: int, pr_title: 
             # A stuck upgrade is superseded, never repaired: the staleness issue waits for a core release containing
             # the fix, and the PR waits on nothing (a wait on the staleness issue would close a wait cycle).
             stale = core_upgrade.wait_staleness_on_template_fix(source_repo, number)
+            if stale is COULD_NOT_READ:
+                pool.defer(f"{source_repo}#{pr_number}: its open core-staleness issues could not be read",
+                           pool.RecordUnread)
             if stale is None:
                 return None
             from consumer.escalate import fail
@@ -480,6 +526,8 @@ def route_refused_pr(workdir: Path, source_repo: str, pr_number: int, pr_title: 
             return None
         return (f"template-owned paths ({', '.join(template_paths)}) routed to {TEMPLATE_REPO}#{number}; "
                 f"the PR waits on it, then the {step} runs again")
+    except pool.AgentDeferred:  # a read that failed: the step is redelivered, not escalated
+        raise
     except Exception:  # noqa: BLE001 -- routing failing means the caller's own escalation
         return None
 
@@ -508,7 +556,10 @@ def bounce(template_issue: int, body: str, ask: str, reasoning: str) -> str:
     source_repo, source_number = src
     notes = []
     view = current_issue_view(source_repo, source_number)
-    if view is not None and not view[0]:
+    if view is None:  # not "closed, not released": the template issue is closed over a source it never saw
+        pool.defer(f"{source_repo}#{source_number}: the source of the routed issue {TEMPLATE_REPO}#{template_issue} "
+                   "could not be read", pool.RecordUnread)
+    if not view[0]:
         item = Item(source_repo, source_number)
         waiting._clear(item)
         released = transition(item, STATE_READY)
@@ -519,7 +570,7 @@ def bounce(template_issue: int, body: str, ask: str, reasoning: str) -> str:
               "Change this issue's implementation so it applies within this repo (a new file belongs under a "
               f"`userOwned` prefix).\n\n(via {PRODUCT_NAME})"], env=env_for(source_repo))
     else:
-        notes.append(f"{source_repo}#{source_number} closed or unreadable, not released")
+        notes.append(f"{source_repo}#{source_number} closed, not released")
     reason = (f"Closed by the fleet: triage cannot use this routed issue, and the source "
               f"{source_repo}#{source_number} was sent back to the instance.\n\n{reasoning}\n\n(via {PRODUCT_NAME})")
     return "; ".join(notes + [_close_template_issue(template_issue, reason)])

@@ -1,0 +1,7 @@
+#!/bin/sh
+# A fake GitHub CLI for the poller in scripts/container_install_ci.py, mounted over the image's `gh`: the
+# enabled repo has no issues, pull requests or anything else to act on.
+case "$1" in
+    --version) echo "gh version 0.0.0 (fake)" ;;
+    *) echo "[]" ;;
+esac

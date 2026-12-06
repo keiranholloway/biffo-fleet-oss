@@ -33,11 +33,11 @@ class ValidateChecksTest(unittest.TestCase):
                     patch("consumer.waiting.find_record", return_value=(None, None)), \
                     patch("consumer.waiting._write_record") as write, \
                     patch("consumer.waiting.transition") as tr, \
-                    patch("consumer.escalate.fail") as decide:
+                    patch("consumer.retry.fault") as decide:
                 self.assertFalse(waiting.wait_on(ITEM, [], "why", checks=[waiting._parse_check(text)]))
             write.assert_not_called()
             tr.assert_not_called()  # never `waiting`
-            decide.assert_called_once()  # the refusal is needs-human with the reason (escalate.fail)
+            decide.assert_called_once()  # the refusal waits on the fleet's fault gap (retry.fault), never needs-human
 
     def test_well_formed_arguments_pass(self):
         with patch("consumer.waiting._gh", return_value=None), patch("consumer.checks.workflow_lookup", return_value=("ok", "d.yml")):
@@ -58,17 +58,18 @@ class UnknownTooLongTest(unittest.TestCase):
         with patch("consumer.waiting.find_record", return_value=(1, waiting.parse_record(body))), \
                 patch("consumer.waiting.current_issue_view", return_value=(False, {"waiting"})), \
                 patch("consumer.waiting.transition", return_value=True) as tr, \
-                patch("consumer.waiting._clear"), patch("consumer.waiting._run") as run, \
-                patch("consumer.waiting.env_for", return_value={}), \
+                patch("consumer.waiting._clear"), patch("consumer.escalate.transition", tr), \
+                patch("consumer.escalate._post", return_value=True) as post, \
                 patch("consumer.waiting.update_record", return_value=True) as upd, \
                 patch("consumer.checks.issue_closed", return_value={"ok": False, "evidence": "error: ValueError: bad ref"}):
-            return waiting.recheck(ITEM), tr, run, upd
+            return waiting.recheck(ITEM), tr, post, upd
 
     def test_unknown_for_over_two_hours_goes_to_needs_human_naming_check_and_error(self):
-        out, tr, run, _ = self._recheck({"since": time.time() - 3 * 3600, "error": "x"})
+        out, tr, post, _ = self._recheck({"since": time.time() - 3 * 3600, "error": "x"})
         tr.assert_called_once_with(ITEM, "needs-human")
-        self.assertIn("check(issue_closed, o/r#9)", run.call_args.args[0][-1])
-        self.assertIn("bad ref", run.call_args.args[0][-1])
+        self.assertIn("check(issue_closed, o/r#9)", post.call_args.args[1])
+        self.assertIn("bad ref", post.call_args.args[1])
+        self.assertNotIn("### Option:", post.call_args.args[1])
         self.assertEqual(out, "needs-human: a check could not be evaluated")
 
     def test_the_first_unknown_pass_starts_the_clock_and_keeps_waiting(self):
@@ -163,8 +164,8 @@ class WaitingPrTest(unittest.TestCase):
         with patch("consumer.decide.current_labels", return_value={"waiting"}), \
                 patch("consumer.waiting.find_record", return_value=(1, waiting.parse_record(body))), \
                 patch("consumer.waiting.transition", return_value=True) as tr, \
-                patch("consumer.waiting._clear"), patch("consumer.waiting._run"), \
-                patch("consumer.waiting.env_for", return_value={}), \
+                patch("consumer.waiting._clear"), patch("consumer.escalate.transition", tr), \
+                patch("consumer.escalate._post", return_value=True), \
                 patch("consumer.waiting.update_record", return_value=True), \
                 patch("consumer.checks.issue_closed", return_value={"ok": False, "evidence": "error: bad ref"}):
             return waiting.recheck_pr(self.PR), tr

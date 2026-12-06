@@ -4,8 +4,10 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from consumer._testing import no_decider
 from consumer.transition import Item
 from unittest.mock import MagicMock, patch
+from consumer.owner_comments import OwnerInput
 
 from consumer import dispatch, epic
 from consumer.transition import Item
@@ -226,6 +228,11 @@ class ResolveTargetReposTest(unittest.TestCase):
 
 
 class PlannerBriefTargetReposTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.epic.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_brief_lists_target_repos(self):
         brief = epic.build_planner_brief("t", "b", Path("/w"), "", ["owner/other"], "owner/repo")
         self.assertIn("- owner/other", brief)
@@ -355,6 +362,7 @@ class CheckEpicCompletionTest(unittest.TestCase):
         with patch("consumer.epic.current_issue_labels", return_value=labels), \
                 patch("consumer.waiting.find_record", return_value=(1, {"targets": targets, "reason": ""}) if targets else (None, None)), \
                 patch("consumer.waiting.is_met", side_effect=lambda t: t in met), \
+                patch("consumer.epic.closer_inputs", return_value="inputs"), \
                 patch("consumer.epic.post_issue_comment", return_value=True) as comment, \
                 patch("consumer.closure.recheck_closure", return_value=closer) as closure, \
                 patch("consumer.epic.transition", return_value=True) as tr:
@@ -480,6 +488,17 @@ class RunPlannerCheckTest(unittest.TestCase):
 
 
 class DispatchPlannerTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.decision.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.epic.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.epic.find_latest_plan_comment")
     @patch("consumer.epic.env_for")
     @patch("consumer.epic.transition")
@@ -561,7 +580,13 @@ class DispatchPlannerTest(unittest.TestCase):
         mock_cleanup.assert_called_once_with(Path("/tmp/fake-workdir"))
 
 
+@no_decider
 class EpicTransitionRoutingTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.epic.owner_input", return_value=OwnerInput([], ""))
+        p.start()
+        self.addCleanup(p.stop)
+
     @patch("consumer.epic.post_issue_comment", return_value=True)
     @patch("consumer.transition.transition", return_value=True)
     @patch("consumer.epic.checkout_pr", return_value=Path("/tmp/fake-workdir"))

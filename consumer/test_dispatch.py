@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from consumer import dispatch
+from consumer.test_no_verdict import Fake
+from consumer import no_verdict
 
 
 def completed(returncode=0, stdout="", stderr=""):
@@ -176,6 +178,9 @@ class EveryAgentLaunchWritesStatusTest(unittest.TestCase):
     REUSES_CALLERS_CHECKOUT = {
         ("dispatch.py", "verify_broken_verdict_independently"),  # the prosecutor's checkout
         ("core_upgrade.py", "run_upgrade"),  # the implementer's checkout
+        ("build.py", "_run_keeping_work"),  # fix_broken_pr()'s checkout
+        ("implement.py", "_run_keeping_work"),  # implement_issue()'s checkout
+        ("rebase.py", "_run_marking_work"),  # resolve_conflict()'s checkout
     }
 
     def test_every_caller_of_an_agent_runner_writes_the_status_first(self):
@@ -611,8 +616,8 @@ class ProsecutePrUsesScopedBriefTest(unittest.TestCase):
 
 
 class IssueTextClaimTest(unittest.TestCase):
-    @patch("consumer.dispatch.env_for", return_value=FAKE_ENV)
-    @patch("consumer.dispatch._run")
+    @patch("consumer.closure.env_for", return_value=FAKE_ENV)
+    @patch("consumer.closure._run")
     def test_referenced_issue_title_and_body_become_the_claim(self, mock_run, mock_env):
         mock_run.return_value = subprocess.CompletedProcess(
             [], 0, stdout=json.dumps({"title": "Issue title", "body": "Acceptance: it works"}), stderr=""
@@ -630,15 +635,24 @@ class IssueTextClaimTest(unittest.TestCase):
         self.assertEqual(dispatch.fetch_claim_text("owner/repo", "feat: pr title", None), "feat: pr title")
         mock_run.assert_not_called()
 
-    @patch("consumer.dispatch.env_for", return_value=FAKE_ENV)
-    @patch("consumer.dispatch._run")
-    def test_failed_or_garbled_fetch_falls_back_to_pr_title(self, mock_run, mock_env):
-        mock_run.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
-        self.assertEqual(dispatch.fetch_claim_text("owner/repo", "t", "Refs #12"), "t")
-        mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="not json", stderr="")
-        self.assertEqual(dispatch.fetch_claim_text("owner/repo", "t", "Refs #12"), "t")
+    @patch("consumer.reads.sleep")
+    @patch("consumer.closure.env_for", return_value=FAKE_ENV)
+    @patch("consumer.closure._run")
+    def test_failed_or_garbled_fetch_is_left_for_redelivery_not_the_pr_title(self, mock_run, mock_env, _sleep):
+        # The PR title is a weaker claim than the issue's Done-when: a fetch that failed must not substitute it,
+        # or a SURVIVES merges a PR short of the issue (#1165). A real "not an issue" still falls back.
+        from consumer import pool
 
-    @patch("consumer.dispatch.fetch_issue", return_value={"title": "Issue title", "body": "Do X"})
+        for result in (subprocess.CompletedProcess([], 1, stdout="", stderr="boom"),
+                       subprocess.CompletedProcess([], 0, stdout="not json", stderr="")):
+            mock_run.return_value = result
+            with self.assertRaises(pool.RecordUnread):
+                dispatch.fetch_claim_text("owner/repo", "t", "Refs #12")
+            pool.clear_deferred()
+            self.assertTrue(mock_run.called)  # the issue read itself failed, not some other unmocked call
+            mock_run.reset_mock()
+
+    @patch("consumer.closure.fetch_issue", return_value={"title": "Issue title", "body": "Do X"})
     @patch("consumer.dispatch.env_for", return_value=FAKE_ENV)
     @patch("consumer.dispatch.install_dependencies", return_value="")
     @patch("consumer.dispatch.post_comment")
@@ -858,6 +872,7 @@ class VerifyBrokenVerdictIndependentlyTest(unittest.TestCase):
 
         overridden, text = dispatch.verify_broken_verdict_independently(
             "owner/repo", "some claim", Path("/tmp/fake-workdir"),
+            pr_number=3, head_sha="abc",
         )
 
         self.assertTrue(overridden)
@@ -871,6 +886,7 @@ class VerifyBrokenVerdictIndependentlyTest(unittest.TestCase):
 
         overridden, _ = dispatch.verify_broken_verdict_independently(
             "owner/repo", "some claim", Path("/tmp/fake-workdir"),
+            pr_number=3, head_sha="abc",
         )
 
         self.assertFalse(overridden)
@@ -882,11 +898,17 @@ class VerifyBrokenVerdictIndependentlyTest(unittest.TestCase):
         mock_brief.return_value = "a brief"
         mock_run.return_value = (None, "ran out of turns")
 
+        fake, result = Fake(self), {}
+
         overridden, _ = dispatch.verify_broken_verdict_independently(
             "owner/repo", "some claim", Path("/tmp/fake-workdir"),
+            pr_number=3, head_sha="abc", result=result,
         )
 
         self.assertFalse(overridden)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertTrue(no_verdict.waited(result["waiting"]))
+        self.assertEqual(fake.needs_human, [])
 
     @patch("consumer.closure.run_closure_check")
     @patch("consumer.closure.build_closure_brief")
@@ -896,6 +918,7 @@ class VerifyBrokenVerdictIndependentlyTest(unittest.TestCase):
 
         dispatch.verify_broken_verdict_independently(
             "owner/repo", "some claim", Path("/tmp/fake-workdir"), "", "OWNER DECISION",
+            pr_number=3, head_sha="abc",
         )
 
         self.assertEqual(mock_brief.call_args.kwargs.get("owner_comments_text"), "OWNER DECISION")

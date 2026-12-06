@@ -36,6 +36,17 @@ def route(body, event="issue_comment"):
 @patch("consumer.poll.fleet_bot_login", return_value="fleet-bot")
 @patch("consumer.poll.check_ready_for_triage", return_value="READY")
 class OwnerCommentTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.poll.current_issue_view", return_value=(False, set()))  # open: its live read is not the subject
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.find_record", return_value=(None, None))
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.owner_comments.fetch_raw_comments", return_value=[])  # the reply's read: no choice
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_owner_comment_on_needs_human_dispatches_triage(self, triage, *_):
         route(comment_body())
         triage.assert_called_once()
@@ -113,6 +124,14 @@ if __name__ == "__main__":
 class ParkedEpicCommentTest(unittest.TestCase):
     """An owner comment on a `needs-human` epic whose milestones exist re-runs the closer on the epic (epics close by the closer checking their own criteria). It never re-plans or files milestones."""
 
+    def setUp(self):
+        p = patch("consumer.poll.current_issue_view", return_value=(False, set()))  # open: its live read is not the subject
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.unacted_answer", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def _run(self, text="Approved", labels=("epic", "needs-human"), milestones=True, met=True, rec=None,
              choice=None, **kw):
         rec = rec if rec is not None else {"targets": [("owner/repo", 7)]}
@@ -124,7 +143,7 @@ class ParkedEpicCommentTest(unittest.TestCase):
                 patch("consumer.poll.waiting.find_record", return_value=(1, rec)), \
                 patch("consumer.poll.waiting.is_met", return_value=met), \
                 patch("consumer.poll._resolved_choice", return_value=resolved), \
-                patch("consumer.poll.run_epic_closure", return_value="CLOSE: closed") as closure, \
+                patch("consumer.poll.run_counted_epic_closure", return_value="CLOSE: closed") as closure, \
                 patch("consumer.poll.process_plan_approval", return_value="ok") as approve, \
                 patch("consumer.poll.dispatch_planner", return_value="PLAN") as planner:
             route(comment_body(labels=labels, text=text, **kw))

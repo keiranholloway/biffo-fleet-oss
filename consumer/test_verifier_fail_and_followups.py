@@ -72,6 +72,7 @@ class SameRepoFollowupsTest(unittest.TestCase):
             }
             p("consumer.repos.load_enabled_repos", return_value={REPO, OTHER})
             p("consumer.closure._is_epic", return_value=False)
+            p("consumer.closure._is_epic_or_defer", return_value=False)
             p("consumer.transition._write_issue", return_value=True)
             outcome = implement.implement_issue(REPO, 1500, "Core data layer serves one tenant", "body", "dev")
         return outcome, m

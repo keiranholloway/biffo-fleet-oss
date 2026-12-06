@@ -3,6 +3,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from consumer import deploy_watch
+from consumer.test_no_verdict import Fake
+from consumer import no_verdict
 
 SAMPLE = (
     "Looked at the run.\n\n"
@@ -61,9 +63,15 @@ class DedupTest(unittest.TestCase):
         with patch("consumer.deploy_watch._run", return_value=completed(stdout="")):
             self.assertFalse(deploy_watch.already_has_open_deploy_failure_issue("o/r"))
 
-    def test_lookup_failure_skips(self, _env):
+    def test_lookup_failure_is_redelivered_not_skipped(self, _env):
+        # A failed lookup is neither "one is open" (the failure would be acked and lost) nor "none is open" (a
+        # duplicate would be filed): the event is left for redelivery (#1165).
+        from consumer import pool
+
         with patch("consumer.deploy_watch._run", return_value=completed(returncode=1)):
-            self.assertTrue(deploy_watch.already_has_open_deploy_failure_issue("o/r"))
+            with self.assertRaises(pool.RecordUnread):
+                deploy_watch.already_has_open_deploy_failure_issue("o/r")
+        pool.clear_deferred()
 
 
 class BriefTest(unittest.TestCase):
@@ -149,13 +157,19 @@ class WatchPipelineTest(unittest.TestCase):
 
     def test_no_output(self):
         self.m["diag"].return_value = None
-        self.assertIn("no output", self.call())
+        fake = Fake(self)
+        self.assertTrue(no_verdict.waited(self.call()))
+        self.assertEqual(self.m["diag"].call_count, 2)
+        self.assertEqual(len(fake.gaps), 1)
         self.m["file"].assert_not_called()
         self.m["cleanup"].assert_called_once()
 
     def test_unparseable(self):
         self.m["diag"].return_value = "no block"
-        self.assertIn("no parseable", self.call())
+        fake = Fake(self)
+        self.assertTrue(no_verdict.waited(self.call()))
+        self.assertEqual(self.m["diag"].call_count, 2)
+        self.assertEqual(len(fake.gaps), 1)
         self.m["file"].assert_not_called()
 
     def test_filing_failure(self):
@@ -193,6 +207,46 @@ class ClearOnSuccessTest(unittest.TestCase):
     def test_different_branch_left_alone(self):
         _, chk = self.call(branch="dev")
         chk.assert_not_called()
+
+
+class ClearOnSuccessUnreadTest(unittest.TestCase):
+    """The first issue whose closure check cannot read its record defers the delivery and ends the loop (#1202).
+    The delivery is redelivered, and every redelivery re-runs the closer on each issue it reached: one that skipped
+    the unreadable issue and went on would re-run (and re-comment on) all the healthy ones every time."""
+
+    def issues(self, workflow):
+        body = f"Workflow: {workflow}\nBranch: main\n\nx"
+        return [{"number": n, "title": "t", "body": body} for n in (3, 4, 5, 6)]
+
+    def run_deliveries(self, finder, clear, workflow, bad, deliveries=3):
+        from consumer import pool
+        calls = []
+
+        def closer(repo, number, *args, **kwargs):
+            calls.append(number)
+            if number == bad:
+                pool.defer(f"{repo}#{number}: its closer verdict could not be read", pool.RecordUnread)
+            return "closed"
+
+        with patch.object(deploy_watch, finder, return_value=self.issues(workflow)), \
+             patch("consumer.closure.check_issue_closure", side_effect=closer):
+            for _ in range(deliveries):
+                with self.assertRaises(pool.RecordUnread):
+                    clear("o/r", workflow, 5, "http://ok", "main", "main")
+                pool.clear_deferred()
+        return calls
+
+    def test_issues_after_the_unreadable_one_are_never_checked(self):
+        for finder, clear, workflow in (
+                ("open_deploy_failure_issues", deploy_watch.clear_deploy_failures_on_success, "Deploy"),
+                ("open_ci_failure_issues", deploy_watch.clear_ci_failures_on_success, "CI")):
+            self.assertEqual(self.run_deliveries(finder, clear, workflow, bad=3), [3, 3, 3], finder)
+
+    def test_a_redelivery_repeats_only_the_issues_ahead_of_the_unreadable_one(self):
+        for finder, clear, workflow in (
+                ("open_deploy_failure_issues", deploy_watch.clear_deploy_failures_on_success, "Deploy"),
+                ("open_ci_failure_issues", deploy_watch.clear_ci_failures_on_success, "CI")):
+            self.assertEqual(self.run_deliveries(finder, clear, workflow, bad=4), [3, 4, 3, 4, 3, 4], finder)
 
 
 class CiWatchTest(unittest.TestCase):
@@ -306,7 +360,7 @@ class DeployRerunStillNeedsEveryJobLostTest(unittest.TestCase):
     def test_mixed_failures_are_not_rerun(self):
         jobs = {"jobs": [{"id": 11, "conclusion": "failure"}, {"id": 12, "conclusion": "failure"}]}
         with patch("consumer.decide._api_json", return_value=jobs), \
-             patch("consumer.decide.job_failure_cause", side_effect=lambda r, j: ("runner", 1) if j == 11 else None), \
+             patch("consumer.decide.job_failure_cause", side_effect=lambda r, j, unread: ("runner", 1) if j == 11 else None), \
              patch("consumer.decide.rerun_jobs") as rerun:
             self.assertFalse(deploy_watch.rerun_lost_deploy_jobs("o/r", 5))
         rerun.assert_not_called()

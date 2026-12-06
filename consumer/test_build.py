@@ -110,11 +110,11 @@ class CommitAndPushTest(unittest.TestCase):
     @patch("consumer.build._run")
     def test_empty_diff_refuses_to_commit(self, mock_run, mock_env):
         mock_env.return_value = FAKE_ENV
-        mock_run.side_effect = [completed(0), completed(0, stdout="")]  # add, status (empty)
+        mock_run.side_effect = [completed(0), completed(0, stdout=""), completed(0, stdout="0\n")]  # add, status, ahead
         pushed, reason = build.commit_and_push(self.workdir, "some-branch", "owner/repo")
         self.assertFalse(pushed)
         self.assertIn("no real diff", reason)
-        self.assertEqual(mock_run.call_count, 2)  # never reaches commit/push
+        self.assertEqual(mock_run.call_count, 3)  # never reaches commit/push
 
     @patch("consumer.build.env_for")
     @patch("consumer.build._run")

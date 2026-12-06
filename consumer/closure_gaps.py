@@ -13,6 +13,7 @@ import hashlib
 import re
 
 from consumer.owner_comments import fetch_raw_comments, fleet_bot_login, trusted_comments
+from consumer.reads import COULD_NOT_READ
 
 MARKER_PREFIX = "<!-- fleet-closure-gaps"
 MARKER_END = "<!-- /fleet-closure-gaps -->"
@@ -123,8 +124,21 @@ def last_marker(comments: list[dict]) -> tuple[str, list[str]] | None:
     return None
 
 
-def fetch_last_marker(repo_full_name: str, issue_number: int) -> tuple[str, list[str]] | None:
-    comments = fetch_raw_comments(repo_full_name, issue_number)
+def _comments_or_unread(repo_full_name: str, issue_number: int):
+    """The issue's comments, or COULD_NOT_READ (a failed read, or no token for the owner)."""
+    try:
+        comments = fetch_raw_comments(repo_full_name, issue_number)
+    except Exception:  # noqa: BLE001
+        return COULD_NOT_READ
+    return COULD_NOT_READ if comments is None else comments
+
+
+def fetch_last_marker(repo_full_name: str, issue_number: int):
+    """last_marker() of the issue's comments: (signature, gaps), or None when there is none. COULD_NOT_READ when the
+    comments could not be read: never "no marker"."""
+    comments = _comments_or_unread(repo_full_name, issue_number)
+    if comments is COULD_NOT_READ:
+        return COULD_NOT_READ
     return last_marker(comments) if comments else None
 
 
@@ -142,13 +156,17 @@ def requeued_gaps(comments: list[dict], bot_login: str | None) -> list[str] | No
     return None
 
 
-def fetch_requeued_gaps(repo_full_name: str, issue_number: int) -> list[str] | None:
-    """requeued_gaps() of the issue's live comments; None when they cannot be read. Never raises."""
+def fetch_requeued_gaps(repo_full_name: str, issue_number: int):
+    """requeued_gaps() of the issue's live comments: the gap list, or None when the latest verdict re-queued none.
+    COULD_NOT_READ when the comments could not be read: never "no gaps" (a re-queued issue would be routed as
+    live-only or ordinary work, losing its gaps). Callers defer (pool.RecordUnread)."""
+    comments = _comments_or_unread(repo_full_name, issue_number)
+    if comments is COULD_NOT_READ:
+        return COULD_NOT_READ
     try:
-        comments = fetch_raw_comments(repo_full_name, issue_number)
         return requeued_gaps(comments, fleet_bot_login(repo_full_name)) if comments else None
     except Exception:  # noqa: BLE001
-        return None
+        return COULD_NOT_READ
 
 
 def format_gaps_section(gaps: list[str]) -> str:
@@ -161,9 +179,10 @@ def format_gaps_section(gaps: list[str]) -> str:
     )
 
 
-def fetch_gaps_section(repo_full_name: str, issue_number: int) -> str:
-    try:
-        marker = fetch_last_marker(repo_full_name, issue_number)
-    except Exception:
-        return ""
+def fetch_gaps_section(repo_full_name: str, issue_number: int):
+    """The brief's closure-gaps section ("" when there is none). COULD_NOT_READ when the marker could not be read:
+    never "no gaps" (the implementer would build without the closer's findings). Callers defer."""
+    marker = fetch_last_marker(repo_full_name, issue_number)
+    if marker is COULD_NOT_READ:
+        return COULD_NOT_READ
     return format_gaps_section(marker[1]) if marker else ""

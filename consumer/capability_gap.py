@@ -41,6 +41,16 @@ def is_fleet_capability_issue(repo_full_name: str, title: str, body: str) -> boo
     return repo_full_name == FLEET_REPO and ((title or "").startswith("CAPABILITY:") or first == CAPABILITY_MARKER)
 
 
+def held_for_owner(repo_full_name: str, number: int, title: str, body: str, context: str) -> str | None:
+    """A fleet gap issue needs the owner's decision, never the implementer or the planner: logs why and returns the
+    outcome to hand back, writing nothing (the items waiting on it, and the owner closing it, work as before)."""
+    if not is_fleet_capability_issue(repo_full_name, title, body):
+        return None
+    outcome = "SKIPPED: a fleet CAPABILITY gap issue is the owner's to decide, never triaged, planned or implemented"
+    _log(f"{context} -- {repo_full_name}#{number} -- {outcome}")
+    return outcome
+
+
 def _list_open(env: dict) -> list[dict] | None:
     result = _run(
         ["gh", "api", f"repos/{FLEET_REPO}/issues?state=open&per_page=100", "--paginate", "--jq",

@@ -78,6 +78,17 @@ def _implement_patches(test, real_wait=False, **over):
 
 
 class ImplementHookTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.waiting.update_record", return_value=True)  # ... whose record can be written
+        p.start()
+        self.addCleanup(p.stop)
+
     def run_core_upgrade(self, mocks):
         return implement.implement_issue(BP, 275, BP_ITEM["title"], BP_ITEM["body"], "dev")
 
@@ -234,7 +245,7 @@ class RunUpgradeTest(unittest.TestCase):
         self.assertEqual(core_upgrade.rebase.find_remaining_conflict_markers.__name__, "find_remaining_conflict_markers")
         resolved = "[project]\nname = 'x'\n\n[tool.uv]\nconstraint-dependencies = ['a>1']\n\n[tool.uv.sources]\nbiffo-plugin-host = { workspace = true }\n"
 
-        def resolve(workdir, brief, repo):
+        def resolve(workdir, brief, repo, **_):
             self.assertIn("pyproject.toml", brief)
             (workdir / "pyproject.toml").write_text(resolved)
             return "RESOLVED", "kept both tables"
@@ -251,7 +262,7 @@ class RunUpgradeTest(unittest.TestCase):
         resolved = "[project]\nname = 'x'\n\n[tool.uv]\nconstraint-dependencies = ['a>1']\n\n[tool.uv.sources]\nbiffo-plugin-host = { workspace = true }\n"
         briefs = []
 
-        def resolve(workdir, brief, repo):
+        def resolve(workdir, brief, repo, **_):
             briefs.append(brief)
             (workdir / "pyproject.toml").write_text(resolved)
             return "RESOLVED", "kept both tables"
@@ -263,6 +274,18 @@ class RunUpgradeTest(unittest.TestCase):
         self.assertIn("- pyproject.toml", briefs[0])
         self.assertIn("Option: Keep both sides by hand", briefs[0])
         self.assertEqual(self.head_count(), 3)
+
+    def test_a_rebaser_without_a_verdict_names_the_cause_and_leaves_the_checkout_to_upgrade_again(self):
+        make, result = self.conflicted_branch(), {}
+        _git(self.wd, "update-ref", "refs/remotes/origin/dev", "dev")
+
+        def resolve(workdir, brief, repo, result, timeout=None):
+            result["cause"] = "timeout"
+            return None, "killed"
+        with self.fake_bounded(make_branch=make), patch("consumer.extensions.biffo.core_upgrade.rebase.run_rebase", side_effect=resolve):
+            token, _, branch = core_upgrade.run_upgrade(self.wd, BP, "dev", result=result)
+        self.assertEqual((token, branch, result), (None, "", {"cause": "timeout"}))
+        self.assertEqual(_git(self.wd, "for-each-ref", "refs/heads/biffo").stdout, "")
 
     def test_exit_one_without_a_conflict_line_still_fails(self):
         with self.fake_bounded(cli_code=1, cli_out="take-theirs  a.py\nmerged  b.py\n"):
@@ -276,7 +299,7 @@ class RunUpgradeTest(unittest.TestCase):
         resolved = "[project]\nname = 'x'\n\n[tool.uv]\nconstraint-dependencies = ['a>1']\n"
         briefs = []
 
-        def resolve(workdir, brief, repo):
+        def resolve(workdir, brief, repo, **_):
             briefs.append(brief)
             (workdir / "pyproject.toml").write_text(resolved)
             return "COULD_NOT_RESOLVE", "test_x needs s.info = {}"
@@ -308,6 +331,11 @@ NPM_CHECK = ("npm_published", ("@biffo/cli", "0.409.0"))
 
 
 class UnpublishedCliTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_etarget_for_the_cli_is_a_wait_on_that_version_not_a_failure(self):
         m = _implement_patches(self)
         m["run_upgrade"].return_value = (None, ETARGET_OUT, "")
@@ -400,6 +428,7 @@ class LinkDependencyTest(unittest.TestCase):
                 patch("consumer.extensions.biffo.template_routing._run", return_value=completed(0)) as run, \
                 patch("consumer.waiting.is_met", return_value=template_met), \
                 patch("consumer.extensions.biffo.core_upgrade.open_staleness_issue", return_value=stale), \
+                patch("consumer.waiting.find_record", return_value=(None, None)), \
                 patch("consumer.transition.transition", return_value=True) as trans, \
                 patch("consumer.waiting.wait_on", return_value=True) as wait:
             ok = template_routing.link_dependency(BP, 266, 34)
@@ -450,6 +479,7 @@ class LinkDependencyTest(unittest.TestCase):
 
         rec = {"reason": "held", "choice": {"option": "Instance path", "decision": "move it"}}
         with patch("consumer.owner_comments.fetch_owner_comments", return_value=[]), \
+                patch("consumer.owner_comments.fetch_raw_comments", return_value=[]), \
                 patch("consumer.owner_comments._linked_prs", return_value=[]), \
                 patch("consumer.owner_comments.item_answers", return_value=[]), \
                 patch("consumer.owner_comments._filed_from", return_value=None), \
@@ -558,6 +588,11 @@ class NpxRenameFaultTest(unittest.TestCase):
 
 
 class CommitHookNotargetTest(unittest.TestCase):
+    def setUp(self):
+        p = patch("consumer.closure_gaps.fetch_raw_comments", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_commit_notarget_waits_on_npm_published_and_posts_no_decision(self):
         m = _implement_patches(self)
         m["run_implement"].return_value = ("DONE", "did it")

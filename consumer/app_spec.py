@@ -16,6 +16,7 @@ PERMISSIONS: dict[str, str] = {
     "checks": "read",
     "statuses": "read",
     "administration": "read",
+    "security_events": "read",  # "Code scanning alerts": the CodeQL merge gate (decide)
 }
 
 EVENTS: tuple[str, ...] = (

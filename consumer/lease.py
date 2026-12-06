@@ -24,6 +24,11 @@ def closure_lease(repo_full_name: str, issue_number: int) -> str:
     return f"closure-{repo_full_name.replace('/', '__')}#{issue_number}"
 
 
+def epic_completion_lease(repo_full_name: str, epic_number: int) -> str:
+    """Held across an epic's completion check, its closer's retry included (epic.check_epic_completion())."""
+    return f"epic-completion-{repo_full_name.replace('/', '__')}#{epic_number}"
+
+
 def pr_lease(repo_full_name: str, pr_number: int) -> str:
     return f"pr-{repo_full_name.replace('/', '__')}#{pr_number}"
 

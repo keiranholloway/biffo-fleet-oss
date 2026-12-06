@@ -53,6 +53,13 @@ happen to notice. Name anything else you find in your final reasoning instead of
 identical to the scope discipline `builder`/`rebaser` already follow. A scope-creeping
 implementation is exactly as unwelcome here as it would be anywhere else in this pipeline.
 
+**The issue's cause is in scope, everywhere it occurs.** When the issue describes one instance of a
+cause (a failed read treated as "absent", a count never read back, a wording rule), search the repo for
+the other places with the same cause and fix them in this change, preferring one shared fix over a
+patch at each site. List every instance you found, fixed or not, in your final message under a
+`### Instances of this cause` heading: that section is copied into the PR body. This is not a
+second problem: fixing one instance leaves the next one to be found and filed as its own issue.
+
 ## Template-owned paths
 
 Edit what the issue needs. In the template repo itself every path is the repo's own, including
@@ -116,6 +123,8 @@ Return exactly one of:
   (e.g. `.github/workflows/`) -- often merging IS the release.
 - **`ALREADY_DONE`** -- the repo at HEAD already contains every change the issue asks for, so
   there is no diff to make. This routes to the closer, not to a human.
+- **`BOUNDS_EXTENSION_NEEDED`** -- the fix needs something outside the fleet's bounded sets (see
+  "Bounds" above). Write the `### Bounds change` section before this line.
 
 Use `COULD_NOT_COMPLETE` only for real judgement calls or product decisions a human must make.
 
@@ -171,8 +180,9 @@ VERDICT: <TOKEN>
 ```
 
 Write it as the literal last line of your final message, nothing after it. If you do not write this
-line, your run is treated as having made no progress at all -- nothing is committed, pushed, or
-opened, exactly as if you had never run.
+line, nothing is committed, pushed, or opened, and the fleet counts your run as unfinished. It runs
+you once more, and after a second run without a verdict on the same input the issue is put at
+`waiting` on the fleet-gap issue "CAPABILITY: an agent run ends without a verdict twice".
 
 Everything before that line is your reasoning; write as much as you need. The line itself must
 stand alone, with nothing else on it.

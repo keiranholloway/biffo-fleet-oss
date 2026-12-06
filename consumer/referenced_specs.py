@@ -53,10 +53,14 @@ def truncate(text: str, limit: int = MAX_BODY_CHARS) -> str:
 
 
 def fetch_issue(repo: str, number: int) -> dict | None:
-    result = subprocess.run(
-        ["gh", "issue", "view", str(number), "--repo", repo, "--json", "title,body,state,stateReason"],
-        env=env_for(repo), capture_output=True, text=True,
-    )
+    """The referenced issue, or None when it could not be read (callers list it as unreadable, never omit it)."""
+    try:
+        result = subprocess.run(
+            ["gh", "issue", "view", str(number), "--repo", repo, "--json", "title,body,state,stateReason"],
+            env=env_for(repo), capture_output=True, text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
     if result.returncode != 0:
         return None
     try:
@@ -66,13 +70,17 @@ def fetch_issue(repo: str, number: int) -> dict | None:
 
 
 def format_referenced_specs_section(specs: list[dict]) -> str:
-    """specs: [{"repo", "number", "title", "body", "state", "stateReason"}]. Empty string when
+    """specs: [{"repo", "number", "title", "body", "state", "stateReason"}], or {"repo", "number", "unread": True}
+    for a spec that could not be read (listed as "(could not be read)"). Empty string when
     there are none, so an issue with no references reads exactly as before.
     """
     if not specs:
         return ""
     parts = []
     for s in specs:
+        if s.get("unread"):  # not omitted: the reader is told the spec exists and was not seen
+            parts.append(f"--- {s['repo']}#{s['number']}: (could not be read)")
+            continue
         state = (s.get("state") or "").upper()
         reason = s.get("stateReason") or ""
         status = f"{state} ({reason})" if state and reason else state
@@ -83,13 +91,12 @@ def format_referenced_specs_section(specs: list[dict]) -> str:
 
 
 def fetch_referenced_specs_section(repo_full_name: str, issue_number: int, issue_body: str | None) -> str:
-    """Never raises: unresolvable references are simply omitted."""
+    """Never raises. A reference that could not be read is listed as "(could not be read)", not omitted."""
     specs = []
     try:
         for repo, num in extract_references(issue_body, repo_full_name, issue_number):
             data = fetch_issue(repo, num)
-            if data:
-                specs.append({"repo": repo, "number": num, **data})
+            specs.append({"repo": repo, "number": num, **data} if data else {"repo": repo, "number": num, "unread": True})
     except Exception:
         return ""
     return format_referenced_specs_section(specs)
