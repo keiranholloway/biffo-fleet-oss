@@ -59,10 +59,10 @@ def raw(comments):
 
 
 def jq_lines(comments):
-    """`gh api .../comments --jq`: the author comes back only when the query asks for it."""
+    """`gh api .../comments`, whole REST objects; with `--jq`, the author comes back only when the query asks for it."""
 
     def gh(repo, args):
-        jq = args[args.index("--jq") + 1]
+        jq = args[args.index("--jq") + 1] if "--jq" in args else ".user.login .user.type .user.id"
         rows = []
         for c in comments:
             row = {"id": c["id"], "body": c["body"]}
@@ -132,7 +132,7 @@ def read_failure(cs):
 
 
 def read_failure_fetched(cs):
-    with patch("consumer.waiting._gh_json", return_value=cs):
+    with patch("consumer.owner_comments.fetch_raw_comments", return_value=cs):
         return read_failure(None)
 
 

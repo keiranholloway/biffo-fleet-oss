@@ -48,7 +48,8 @@ BRIEF = (
     "### Blocked by\n"
     "Condition: item(<owner/repo#N>) | event(check_suite, <sha>) | check(<primitive>, <args>) | gap: <title>\n\n"
     "`item` is another open issue or PR, `event` a check suite still running on a commit, `check` a bounded check "
-    "from the fleet's list, `gap: <title>` a capability the fleet lacks."
+    "from the fleet's list (`check(time_reached, <ISO-8601 UTC time>)` for a scheduled run not due yet), "
+    "`gap: <title>` a capability the fleet lacks."
 )
 
 _BLOCK = re.compile(r"^#{2,4}[ \t]*Blocked by[ \t]*$", re.MULTILINE | re.IGNORECASE)
@@ -76,9 +77,8 @@ def parse_condition_text(text: str) -> Condition | None:
     return None
 
 
-def parse(text: str | None) -> Condition | None:
-    """The condition an agent's message names, or None. The last `### Blocked by` block counts; failing that, the
-    first `### Out-of-scope blocker` block maps to `gap: <its title line>`."""
+def parse_blocked(text: str | None) -> Condition | None:
+    """The condition of the last `### Blocked by` block that names one, or None."""
     text = text or ""
     blocks = list(_BLOCK.finditer(text))
     for header in reversed(blocks):
@@ -91,6 +91,15 @@ def parse(text: str | None) -> Condition | None:
                 return cond
         if m := _BARE_ITEM.search(body):
             return Condition("item", (m.group(1), int(m.group(2))))
+    return None
+
+
+def parse(text: str | None) -> Condition | None:
+    """The condition an agent's message names, or None. The last `### Blocked by` block counts; failing that, the
+    first `### Out-of-scope blocker` block maps to `gap: <its title line>`."""
+    text = text or ""
+    if cond := parse_blocked(text):
+        return cond
     oos = _OOS_BLOCK.search(text)
     if oos:
         title = next((ln.strip() for ln in text[oos.end():].splitlines() if ln.strip()), "")
@@ -98,6 +107,33 @@ def parse(text: str | None) -> Condition | None:
         if title:
             return Condition("gap", title[:200])
     return None
+
+
+def format_condition(cond: Condition) -> str:
+    """`cond` as parse_condition_text() reads it."""
+    if cond.kind == "item":
+        return f"item({cond.value[0]}#{cond.value[1]})"
+    if cond.kind == "event":
+        return f"event({cond.value[0]}, {cond.value[1]})"
+    if cond.kind == "check":
+        return f"check({', '.join((cond.value[0], *cond.value[1]))})"
+    return f"gap: {cond.value}"
+
+
+# The line that marks a verifier's condition in the evidence the closer reads, apart from any other block there.
+_VERIFIER_LEAD = "The verifier's precondition:"
+
+
+def verifier_section(verifier_text: str | None) -> str:
+    """The verifier's `### Blocked by` condition, to carry beside its re-formatted record. "" when it named none."""
+    cond = parse_blocked(verifier_text)
+    return f"\n\n{_VERIFIER_LEAD}\n### Blocked by\nCondition: {format_condition(cond)}" if cond else ""
+
+
+def from_verifier_section(evidence: str | None) -> Condition | None:
+    """The condition of the last verifier_section() in `evidence`, or None."""
+    _, lead, rest = (evidence or "").rpartition(_VERIFIER_LEAD)
+    return parse_blocked("\n".join(rest.strip().splitlines()[:2])) if lead else None
 
 
 # ------------------------------------------------------------------ evidence
@@ -189,7 +225,7 @@ def gap_title(agent: str, outcome: str, detail: str) -> str:
     else:
         what = re.sub(r"\s+", " ", _DIGITS.sub("", _HASH.sub("", next(
             (ln.strip() for ln in (detail or "").splitlines() if ln.strip()), f"{agent} {outcome}"))))[:80].strip(" :-")
-    return f"CAPABILITY: {agent} {outcome} twice on the same evidence: {what}"[:200]
+    return f"FLEET FAULT (Standard): {agent} {outcome} twice on the same evidence: {what}"[:200]
 
 
 def _file_gap(item: Item, title: str, detail: str) -> int | None:
@@ -219,6 +255,41 @@ def _wait(item: Item, reason: str, **kw) -> bool:
     if refusals:
         log(f"precondition: {item.repo}#{item.number} wait refused: {refusals[0]}")
     return bool(ok) and not refusals
+
+
+def wait_for_closer(item: Item, cond: Condition, detail: str = "") -> str | None:
+    """An issue whose closure check could not verify it, and an agent of that check named `cond`: it waits on it, and
+    the closer (not the implementer, as after resolve()'s wait) runs again once it is met. Returns what it waits on;
+    None when there is nothing to wait for (a closed item, a met or refused check, an event, which only a PR waits on),
+    so the caller routes as without a condition. Never raises, except pool.AgentDeferred (an unread blocker)."""
+    try:
+        from consumer import waiting
+
+        reason = waiting.CLOSER_PENDING_REASON
+        if cond.kind == "item":
+            target = cond.value
+            if target == (item.repo, item.number):
+                return None
+            state = _read_blocker(item, target)
+            if isinstance(state, dict) and (state.get("state") == "open" or waiting.fleet_fix_pending(target) is not False) \
+                    and _wait(item, reason, targets=[target], until_closed=True):
+                return f"{target[0]}#{target[1]}"
+        elif cond.kind == "check":
+            if _wait(item, reason, checks=[cond.value]):
+                return format_condition(cond)
+        elif cond.kind == "gap":
+            from consumer.capability_gap import FAULT_TITLE_RE, FLEET_REPO
+
+            title = cond.value if FAULT_TITLE_RE.match(cond.value) else f"FLEET FAULT (Standard): {cond.value}"
+            gap = _file_gap(item, title, detail)
+            if gap is not None and (FLEET_REPO, gap) != (item.repo, item.number) \
+                    and _wait(item, reason, targets=[(FLEET_REPO, gap)], until_closed=True):
+                return f"{FLEET_REPO}#{gap}"
+    except pool.AgentDeferred:
+        raise
+    except Exception as e:  # noqa: BLE001 -- a failure path must not raise over its own bookkeeping
+        log(f"precondition: could not wait {item.repo}#{item.number} on {format_condition(cond)}: {e!r}")
+    return None
 
 
 def resolve(item: Item, agent: str, outcome: str, cause: str = "", detail: str = "", *,
@@ -362,7 +433,9 @@ def _resolve(item: Item, agent: str, outcome: str, cause: str, detail: str, repe
     if gap_title_ is None and (repeated or _repeats_recorded(item, agent, outcome, detail)):
         gap_title_ = gap_title(agent, outcome, detail)
     if gap_title_:
-        gap = _file_gap(item, gap_title_ if gap_title_.startswith("CAPABILITY:") else f"CAPABILITY: {gap_title_}",
+        from consumer.capability_gap import FAULT_TITLE_RE  # lazy, as the module's other capability_gap imports
+
+        gap = _file_gap(item, gap_title_ if FAULT_TITLE_RE.match(gap_title_) else f"FLEET FAULT (Standard): {gap_title_}",
                         detail)
         from consumer.capability_gap import FLEET_REPO
 
@@ -571,11 +644,10 @@ _NEEDS_PERSON_RE = re.compile(r"Needs a person:\s*\*\*(.+)\*\*[ \t\r]*$", re.MUL
 
 def _failure_from_comments(item: Item, comments=None) -> dict | None:
     """The failure (agent, outcome, cause, detail) rebuilt from the item's newest "Needs a person:" comment, or None."""
-    from consumer import escalate, waiting
+    from consumer import escalate, owner_comments, waiting
 
     if comments is None:
-        rows = waiting._gh_json(item.repo, ["api", "--paginate", f"repos/{item.repo}/issues/{item.number}/comments"])
-        comments = rows if isinstance(rows, list) else []
+        comments = owner_comments.fetch_raw_comments(item.repo, item.number) or []
     for c in reversed(trusted_comments(comments)):
         body = c.get("body") or ""
         m = _NEEDS_PERSON_RE.search(body)
@@ -948,7 +1020,10 @@ def reroute_needs_human(repos) -> dict[str, list[str]]:
     for repo in sorted(repos):
         for kind, sub in (("issue", "issue"), ("pr", "pr")):
             rows = waiting._gh_json(repo, [sub, "list", "--repo", repo, "--state", "open", "--label",
-                                           STATE_NEEDS_HUMAN, "--limit", "200", "--json", "number"])
+                                           STATE_NEEDS_HUMAN, "--limit", "200", "--json",
+                                           "number,labels,author" if kind == "pr" else "number,labels"])
+            if isinstance(rows, list):
+                rows = (waiting._intake_pr_rows if kind == "pr" else waiting._intake_rows)(repo, rows)
             for row in with_comments(repo, rows):
                 if row["comments"] is None:
                     continue  # unreadable: never re-routed on comments that were not seen

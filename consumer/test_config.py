@@ -322,5 +322,33 @@ class NoEstateLiteralsTest(unittest.TestCase):
         self.assertIsNone(ACCOUNT_ID.search(text))
 
 
+class IntakeLabelTest(unittest.TestCase):
+    def load(self, value):
+        return config.from_dict({"intake": {"label": value}}).intake_label
+
+    def test_default_and_accepted_values(self):
+        self.assertEqual(config.from_dict({}).intake_label, "")
+        for value, got in (("", ""), ("biffo-fleet", "biffo-fleet"), (" spaced ", "spaced"), ("x" * 50, "x" * 50)):
+            self.assertEqual(self.load(value), got)
+
+    def test_the_reserved_names_are_the_fleets_own_labels(self):
+        from consumer.issue_state import RECOGNISED_STATE_LABELS
+        from consumer.labels import CANONICAL_MARKER_LABELS
+
+        self.assertEqual(config.RESERVED_NAMES, RECOGNISED_STATE_LABELS | CANONICAL_MARKER_LABELS)
+
+    def test_refused_values(self):
+        own = ("ready", "Needs-Human", "EPIC", "closed-by-fleet", "deploy-failure", "waiting", "fleet-in-progress",
+               "Fleet-V2-In-Progress")
+        for value in (*own, "a,b", "x" * 51, 3):
+            with self.subTest(value=value), self.assertRaises(config.ConfigError):
+                self.load(value)
+
+    def test_a_name_gh_cannot_carry_in_its_csv_label_flag_is_refused(self):
+        for value in ('Team "A"', '"fleet"', 'fle"et', "a\nb", "a\rb", "a\r\nb"):
+            with self.subTest(value=value), self.assertRaisesRegex(config.ConfigError, "double quote or line break"):
+                self.load(value)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,8 @@
 import re
 from dataclasses import dataclass, field
 
+from consumer.plan_preamble import without_shared_preamble
+
 POST_MERGE_HEADING = "### Verified after merge"
 RECORD_MARKER = "<!-- biffo-verification-record v1 -->"
 
@@ -141,6 +143,7 @@ def live_lines(body, limit: int = 5) -> tuple:
     if not isinstance(body, str):
         return ()
     out, in_fence = [], False
+    body = without_shared_preamble(body)
     for line in body.replace("\r\n", "\n").replace("\r", "\n").splitlines():
         if line.strip().startswith(("```", "~~~")):
             in_fence = not in_fence
@@ -196,7 +199,7 @@ def needs_live_retriage(title, body) -> bool:
             if heading is not None and _DONE_WHEN_RE.search(heading):
                 if any(not c and is_live_item(t) for t, c in _items(lines)):
                     return True
-    return any(isinstance(x, str) and _E2E_RE.search(x) for x in (title, body))
+    return any(isinstance(x, str) and _E2E_RE.search(x) for x in (title, without_shared_preamble(body)))
 
 
 @dataclass(frozen=True)
@@ -240,6 +243,9 @@ def format_record(record: VerificationRecord) -> str:
 
 _RESULT_RE = re.compile(r"^- \[(pass|fail|unverifiable|unjudgeable)\] (.+)$")
 _EVIDENCE_RE = re.compile(r"^  - evidence: (.*)$")
+# A line that reads as a result or its evidence, however it is written (`- [FAIL] x`, `1. **[fail]** x`).
+_RESULT_LIKE_RE = re.compile(
+    r"^[\s>|#*_`+-]*(?:\d+[.)][\s*_`]*)?\[\s*(?:pass|fail|unverifiable|unjudgeable)|^\s*[-*+]\s+evidence\s*:", re.I)
 
 
 def parse_record(text):
@@ -269,19 +275,24 @@ def parse_record(text):
     return VerificationRecord(tuple(results))
 
 
-def record_in(text) -> VerificationRecord | None:
+def record_in(text, reject_cut: bool = False) -> VerificationRecord | None:
     """The last verification record inside a longer text (a closer's extra evidence), which may be preceded and
-    followed by other prose: its result lines are read up to the first line that is not part of it. None when the
-    text holds no record with a result."""
-    if not isinstance(text, str) or RECORD_MARKER not in text:
+    followed by other prose: its result lines are read up to the first line that is not part of it. The marker counts
+    only as a whole line. None when the text holds no record with a result, or, with `reject_cut`, when a result or
+    evidence line follows the line the reading stopped at: that record would be passed on without it."""
+    if not isinstance(text, str):
         return None
-    block = [RECORD_MARKER]
-    for line in text.replace("\r\n", "\n").rsplit(RECORD_MARKER, 1)[1].split("\n")[1:]:
-        if line.strip() and not (line.startswith("### Verification record") or _RESULT_RE.match(line)
-                                 or _EVIDENCE_RE.match(line)):
-            break
-        block.append(line)
-    record = parse_record("\n".join(block))
+    lines = text.replace("\r\n", "\n").split("\n")
+    starts = [i for i, line in enumerate(lines) if line.strip() == RECORD_MARKER]
+    if not starts:
+        return None
+    rest = lines[starts[-1] + 1:]
+    end = next((i for i, line in enumerate(rest)
+                if line.strip() and not (line.startswith("### Verification record") or _RESULT_RE.match(line)
+                                         or _EVIDENCE_RE.match(line))), len(rest))
+    if reject_cut and any(_RESULT_LIKE_RE.match(line) for line in rest[end:]):
+        return None
+    record = parse_record("\n".join([RECORD_MARKER, *rest[:end]]))
     return record if record is not None and record.results else None
 
 

@@ -79,7 +79,7 @@ class StatelessBlockerTest(unittest.TestCase):
 
     def test_a_stateless_capability_issue_triage_would_skip_is_shown_at_needs_human(self):
         waiting._to_triage.add(("example-owner/biffo-fleet", 553))
-        issue = {"title": "Template-ownership routing rejects", "body": "<!-- x -->\nBlocker class: CAPABILITY\n"}
+        issue = {"title": "Template-ownership routing rejects", "body": "<!-- x -->\nBlocker class: FLEET FAULT\n"}
         with patch("consumer.waiting._gh_json", side_effect=[issue, {"default_branch": "main"}]), \
              patch("consumer.poll.dispatch_issue_triage") as triage, \
              patch("consumer.escalate.fail", return_value=True) as fail:

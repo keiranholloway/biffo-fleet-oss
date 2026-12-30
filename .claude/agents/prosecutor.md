@@ -178,7 +178,7 @@ one block, so the fleet waits on it instead of parking the item for a person:
 Condition: item(<owner/repo#N>) | event(check_suite, <sha>) | check(<primitive>, <args>) | gap: <title>
 ```
 
-`gap: <title>` names a capability the fleet lacks.
+`gap: <title>` names a fleet fault: a step the fleet itself cannot take.
 
 ## How your verdict is recorded
 
@@ -195,7 +195,7 @@ final message, nothing after it. If you do not write this line, nothing is merge
 there is no partial credit for well-reasoned evidence that never states its own conclusion in this
 exact form -- and the fleet counts the run as unfinished. It dispatches the prosecutor once more at
 the same head, and after a second run there without a verdict the PR is put at `waiting` on the
-fleet-gap issue "CAPABILITY: an agent run ends without a verdict twice".
+fleet-gap issue "FLEET FAULT (High): an agent run ends without a verdict twice".
 
 Everything before that line is your reasoning and evidence; write as much as you need. The line
 itself must stand alone, with nothing else on it.

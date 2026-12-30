@@ -29,6 +29,12 @@ def epic_completion_lease(repo_full_name: str, epic_number: int) -> str:
     return f"epic-completion-{repo_full_name.replace('/', '__')}#{epic_number}"
 
 
+def epic_approval_lease(repo_full_name: str, epic_number: int) -> str:
+    """Held across an epic's plan approval, from reading its state to recording its milestones
+    (epic.process_plan_approval()), so two approvals handled at once never both file the milestones."""
+    return f"epic-approval-{repo_full_name.replace('/', '__')}#{epic_number}"
+
+
 def pr_lease(repo_full_name: str, pr_number: int) -> str:
     return f"pr-{repo_full_name.replace('/', '__')}#{pr_number}"
 

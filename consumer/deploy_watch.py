@@ -13,7 +13,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from consumer import no_verdict, pool, reads
+from consumer import intake, no_verdict, pool, reads
 from consumer import config
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import agent_env_for, env_for
@@ -67,15 +67,16 @@ def _unread(repo_full_name: str, what: str):
 def already_has_open_deploy_failure_issue(repo_full_name: str) -> bool:
     """Dedup guard, run BEFORE any checkout. Open `Workflow: CI` issues are ignored: they belong to the CI watch and
     must not suppress deploy-failure reporting. A failed lookup defers the delivery (pool.RecordUnread): it is neither
-    "one is open" (the failure skipped and the event acked, never reported) nor "none" (a duplicate-issue flood)."""
+    "one is open" (the failure skipped and the event acked, never reported) nor "none" (a duplicate-issue flood).
+    An issue without the intake label does not count; unreadable labels defer."""
     found = _list_open(
         "already_has_open_deploy_failure_issue", repo_full_name,
         ["--json", "number,body", "--jq",
          '.[] | select((.body // "") | test("(?m)^Workflow:[ \\t]*CI[ \\t]*\\r?$") | not) | .number'],
-        lambda result: bool(result.stdout.strip()))
+        lambda result: [int(n) for n in result.stdout.split()])
     if found is COULD_NOT_READ:
         _unread(repo_full_name, "its open deploy-failure issues")
-    return found
+    return any(intake.require(repo_full_name, n) for n in found)
 
 
 @with_safety_rule
@@ -161,8 +162,8 @@ def file_deploy_failure_issue(repo_full_name: str, title: str, body: str, run_ur
         full_body += f"Workflow: {workflow_name}\nBranch: {head_branch}\n\n"
     full_body += body
     result = _run(
-        ["gh", "issue", "create", "--repo", repo_full_name, "--title", title,
-         "--body", full_body, "--label", DEPLOY_FAILURE_LABEL],
+        intake.create_args(repo_full_name, ["gh", "issue", "create", "--repo", repo_full_name, "--title", title,
+                                            "--body", full_body, "--label", DEPLOY_FAILURE_LABEL]),
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
@@ -292,6 +293,8 @@ def clear_deploy_failures_on_success(repo_full_name: str, workflow_name: str, ru
         if (filed_workflow is not None and filed_workflow != workflow_name) or \
            (filed_branch is not None and filed_branch != head_branch):
             continue
+        if not intake.require(repo_full_name, issue["number"]):  # defers when its labels could not be read
+            continue
         evidence = (
             f"A later run of the same deploy workflow {workflow_name!r} on branch {head_branch!r} "
             f"SUCCEEDED: run {run_id} ({run_url}). If this issue's diagnosis names a cause that a "
@@ -384,7 +387,7 @@ def watch_ci_failure(repo_full_name: str, workflow_name: str, run_id: int | str,
     open_ci = open_ci_failure_issues(repo_full_name)
     if open_ci is COULD_NOT_READ:
         _unread(repo_full_name, "its open CI failure issues")
-    if open_ci:
+    if any(intake.require(repo_full_name, i["number"]) for i in open_ci):
         return "an open CI failure issue already exists: skipped"
 
     workdir = checkout_pr(repo_full_name, default_branch)
@@ -440,6 +443,8 @@ def clear_ci_failures_on_success(repo_full_name: str, workflow_name: str, run_id
     if open_ci is COULD_NOT_READ:  # not "no open CI failure issue": the success would clear none
         _unread(repo_full_name, "its open CI failure issues")
     for issue in open_ci:
+        if not intake.require(repo_full_name, issue["number"]):  # defers when its labels could not be read
+            continue
         evidence = (
             f"A later run of the CI workflow on the default branch {head_branch!r} SUCCEEDED: run {run_id} "
             f"({run_url}). If this issue's diagnosis names a cause that a later green CI run clears, the "

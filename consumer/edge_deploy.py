@@ -16,7 +16,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-from consumer import config
+from consumer import config, intake
 from consumer.credentials import env_for
 
 FUNCTION_NAME = config.get().edge_lambda_name  # [aws] edge_lambda_name
@@ -58,7 +58,7 @@ def _file_issue_once(error: str) -> None:
             env = env_for(FLEET_REPO)
             found = subprocess.run(
                 ["gh", "issue", "list", "--repo", FLEET_REPO, "--state", "open", "--limit", "200",
-                 "--json", "title,author"],
+                 "--json", "number,title,author,labels"],
                 capture_output=True, text=True, timeout=120, env=env,
             )
             if found.returncode != 0:
@@ -66,11 +66,13 @@ def _file_issue_once(error: str) -> None:
                 return
             # A stranger's issue with this title must not suppress ours; an owner's own report counts.
             ours = trusted_issues(json.loads(found.stdout or "[]"), owners=True)
-            if any(i.get("title") == ISSUE_TITLE for i in ours):
+            if any(i.get("title") == ISSUE_TITLE
+                   and intake.may_reuse(FLEET_REPO, i.get("number"), i.get("labels") or []) is True for i in ours):
                 return
             subprocess.run(
-                ["gh", "issue", "create", "--repo", FLEET_REPO, "--title", ISSUE_TITLE,
-                 "--body", f"`consumer/edge_deploy.py` could not deploy `{FUNCTION_NAME}` on poller startup:\n\n```\n{error}\n```"],
+                intake.create_args(FLEET_REPO, [
+                    "gh", "issue", "create", "--repo", FLEET_REPO, "--title", ISSUE_TITLE,
+                    "--body", f"`consumer/edge_deploy.py` could not deploy `{FUNCTION_NAME}` on poller startup:\n\n```\n{error}\n```"]),
                 capture_output=True, text=True, timeout=120, env=env,
             )
     except Exception as e:  # noqa: BLE001

@@ -11,7 +11,7 @@ anything not OK. It exits 1 when any check failed. The check names below are the
 | `tool:gh` | `not found on PATH` | Install the GitHub CLI and put `gh` on `PATH`. |
 | `tool:git` | `not found on PATH` | Install git with your package manager. |
 | `tool:openssl` | `not found on PATH` | Install openssl; it signs the App's JWT. |
-| `claude-login` | `not logged in` | Run `claude` once interactively and sign in, or set `ANTHROPIC_API_KEY`. |
+| `claude-login` | `the login is missing, expired or rejected` | Run `claude auth login` on the machine, or set a valid `ANTHROPIC_API_KEY`. |
 | `config` | `... does not exist` | Run `biffo-fleet init`. |
 | `config` | `[app] id is empty`, `[owners] logins is empty` | Set the value in `config.toml` or re-run `init`. |
 | `config` | `no enabled repos` | Run `biffo-fleet onboard owner/repo`. |

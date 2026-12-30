@@ -116,7 +116,7 @@ class RouteResolutionTest(Base):
                 patch("consumer.escalate.fail") as fail:
             apply_route("closer", "UNVERIFIED", R, 7, cause="x", detail="### Blocked by\nCondition: gap: cannot read the page")
         fail.assert_not_called()
-        self.assertEqual(filed.call_args.args[0], "CAPABILITY: cannot read the page")
+        self.assertEqual(filed.call_args.args[0], "FLEET FAULT (Standard): cannot read the page")
         self.assertEqual(self.waits[0][1], [(fleet_repo(), 900)])
 
 

@@ -20,7 +20,13 @@ For EVERY live item, record exactly one result: `pass` (you observed it hold, wi
 `fail` (you observed it not hold), or `unverifiable` (you genuinely could not check it, and say why).
 A step that cannot proceed because the system under test errors or fails (a failed run, a 5xx, a timeout,
 missing data the feature should produce) is `fail` with that evidence; `unverifiable` is only for when you
-lack access, credentials, a tool or a URL.
+lack access, credentials, a tool or a URL, or when what you must observe is not due yet.
+Something not due yet (the next scheduled run or publish) is not a failure. Your run ends with your final message and
+nothing wakes you, and it is killed at the deadline your instructions state, keeping nothing. Wait for it with a
+foreground command only if the wait ends at least 2 minutes before that deadline; a single command's own time limit
+is not the measure. Otherwise do not wait: record the item `unverifiable`, say what is due and when, and add a
+`### Blocked by` block (below), with `Condition: check(time_reached, <ISO-8601 UTC time>)` set a few minutes after it is
+due when nothing better fits. Always end with the record, never with a message that you are waiting.
 Never mark `pass` from reading code alone when the item is about live behaviour. When an item asks for a
 test or spec to pass against dev, run it against dev yourself (env vars from your live credentials) and record
 the command and result; a missing link to someone else's run is not a `fail`.
@@ -47,12 +53,15 @@ To sign in as a test persona or user, run `consumer/extensions/biffo/bin/live-si
 
 ## Blocked by a precondition
 
-If you cannot reach a verdict because something is not met yet, end your message (before the VERDICT line) with
-one block, so the fleet waits on it instead of parking the item for a person:
+If you cannot reach a verdict because something is not met yet, put one block just before the verification record
+(which is always the last thing in your message), so the fleet waits on it instead of parking the item for a person:
 
 ```
 ### Blocked by
 Condition: item(<owner/repo#N>) | event(check_suite, <sha>) | check(<primitive>, <args>) | gap: <title>
 ```
 
-`gap: <title>` names a capability the fleet lacks.
+`check(time_reached, 2026-01-31T16:05:00Z)` waits until that time (at most two days ahead) and then runs the
+verifier again: use it for a scheduled run, a cron job or a publish that has not happened yet.
+
+`gap: <title>` names a fleet fault: a step the fleet itself cannot take.

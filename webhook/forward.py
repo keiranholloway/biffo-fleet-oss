@@ -71,7 +71,8 @@ def handler(event, context):
         print(f"edge: dropped {reason}", flush=True)
         return {"statusCode": 202, "body": "dropped"}
     if isinstance(payload, dict) and event_type:
-        forward, reason = should_forward(event_type, payload, _bot_logins())
+        forward, reason = should_forward(event_type, payload, _bot_logins(),
+                                         os.environ.get("INTAKE_LABEL", "").strip())
         if not forward:
             print(f"edge: dropped {reason}", flush=True)
             return {"statusCode": 202, "body": "dropped"}

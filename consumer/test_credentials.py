@@ -212,7 +212,7 @@ class AgentEnvForTest(unittest.TestCase):
 
     def test_missing_readonly_issue_is_deduplicated(self):
         missing = self.tmpdir / "nope"
-        title = "CAPABILITY: read-only GitHub App token could not be minted"
+        title = "FLEET FAULT (Standard): read-only GitHub App token could not be minted"
         calls = []
 
         def fake_run(args, **kw):

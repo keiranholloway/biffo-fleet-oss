@@ -13,7 +13,7 @@
   A fault in the fleet's own bookkeeping (BOOKKEEPING_FAULTS) is not a failure for the owner: fail() hands it to
   retry.fault(), which makes the item wait on a reused fleet gap.
 
-Only a fleet-detected environment fault (a `Fault`) is a CAPABILITY. Its identity is the fault kind plus the
+Only a fleet-detected environment fault (a `Fault`) is a fleet fault (Critical, ADR-0021). Its identity is the fault kind plus the
 fault's own detail, normalised (never a verdict token or an agent's verdict text).
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ from consumer.decision_options import ACTION_LEAD
 from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_READY
 from consumer.transition import Item
 
-GAP_TITLE_PREFIX = "CAPABILITY: "
+GAP_TITLE_PREFIX = "FLEET FAULT (Critical): "
 # ADR-0020 Amendment 1, A1.3: the only options a failure with nothing to wait on may offer.
 REDESIGN_OPTION = "Redesign"
 CLOSE_OPTION = "Close"
@@ -369,7 +369,7 @@ def decide(item: Item, *, context: str | None = None, reserved: str, fallback_co
     return DecideResult(transition(item, STATE_NEEDS_HUMAN))
 
 
-# ------------------------------------------------------------------ CAPABILITY
+# ------------------------------------------------------------------ FLEET FAULT
 
 def fail_on_fault(item: Item, agent: str, outcome: str, fault: Fault) -> bool:
     """A fault the fleet detected on `item`: fail() with the fault as its cause (fault_cause()), repeats compared by

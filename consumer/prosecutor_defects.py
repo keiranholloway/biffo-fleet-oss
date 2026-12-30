@@ -26,6 +26,7 @@ import json
 import re
 import subprocess
 
+from consumer import intake, pool
 from consumer.credentials import env_for
 from consumer.filing_failure import preserve_failed_filing
 from consumer.owner_comments import fetch_raw_comments, fleet_bodies
@@ -98,27 +99,42 @@ def same_cause(body: str) -> tuple[int | None, str]:
     return int(match.group(1)), (body[:match.start()] + body[match.end():]).strip()
 
 
+def _open_target(repo_full_name: str, issue_number: int) -> dict | None:
+    """The open issue a finding may be added to; None when it is closed, gone, a PR, lacks the intake label or (with
+    no label set) cannot be read. With a label set, one that cannot be read defers the delivery: never "labelled",
+    and never "not labelled"."""
+    read = _run(["gh", "api", f"repos/{repo_full_name}/issues/{issue_number}",
+                 "--jq", "{state, body, pr: (.pull_request != null), labels: [.labels[].name]}"],
+                env=env_for(repo_full_name))
+    issue = None
+    if read.returncode == 0:
+        try:
+            issue = json.loads(read.stdout)
+        except (json.JSONDecodeError, TypeError):
+            pass
+    if not isinstance(issue, dict):
+        if intake.label() and not re.search(r"\bHTTP (404|410)\b", read.stderr or ""):
+            pool.defer(f"{repo_full_name}#{issue_number}: its labels could not be read, so a finding cannot be added "
+                       "to it or filed", pool.RecordUnread)
+        return None
+    if issue.get("state") != "open" or issue.get("pr"):
+        return None
+    return issue if intake.may_work_issue(repo_full_name, issue_number, issue.get("labels") or []) is True else None
+
+
 def append_to_issue(repo_full_name: str, issue_number: int, pr_number: int, title: str, body: str) -> bool:
     """Appends a finding to an OPEN issue's body (the implementer and closer read the body, not the fleet's
-    comments). False, writing nothing, when the issue cannot be read, is closed, is a PR, or would grow past
+    comments). False, writing nothing, when _open_target() refuses the issue or it would grow past
     MAX_ISSUE_BODY: the caller then files the finding as before."""
-    env = env_for(repo_full_name)
-    read = _run(["gh", "api", f"repos/{repo_full_name}/issues/{issue_number}",
-                 "--jq", "{state, body, pr: (.pull_request != null)}"], env=env)
-    if read.returncode != 0:
-        return False
-    try:
-        issue = json.loads(read.stdout)
-    except (json.JSONDecodeError, TypeError):
-        return False
-    if not isinstance(issue, dict) or issue.get("state") != "open" or issue.get("pr"):
+    issue = _open_target(repo_full_name, issue_number)
+    if issue is None:
         return False
     new_body = (f"{(issue.get('body') or '').rstrip()}\n\n"
                 f"### Also found (same cause), while reviewing PR #{pr_number}\n**{title}**\n\n{body}\n")
     if len(new_body) > MAX_ISSUE_BODY:
         return False
     wrote = _run(["gh", "api", "-X", "PATCH", f"repos/{repo_full_name}/issues/{issue_number}",
-                  "-f", f"body={new_body}"], env=env)
+                  "-f", f"body={new_body}"], env=env_for(repo_full_name))
     return wrote.returncode == 0
 
 
@@ -129,7 +145,8 @@ def file_defect_issue(repo_full_name: str, pr_number: int, title: str, body: str
     """
     full_body = f"Found by the prosecutor while reviewing PR #{pr_number}, unrelated to that PR's own claim.\n\n{body}"
     result = _run(
-        ["gh", "issue", "create", "--repo", repo_full_name, "--title", title, "--body", full_body],
+        intake.create_args(repo_full_name, ["gh", "issue", "create", "--repo", repo_full_name, "--title", title,
+                                            "--body", full_body]),
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
@@ -171,6 +188,10 @@ def dispatch_prosecutor_defects(repo_full_name: str, pr_number: int, full_text: 
 
     if already_filed(repo_full_name, pr_number):
         return "already filed on an earlier prosecution of this PR (or its comments could not be read): skipped"
+
+    if intake.label():  # every target is read before any write: a deferral partway would append twice on redelivery
+        for target in {same_cause(body)[0] for _, body in blocks} - {None}:
+            _open_target(repo_full_name, target)
 
     appended: list[tuple[str, int]] = []
     new: list[tuple[str, str]] = []

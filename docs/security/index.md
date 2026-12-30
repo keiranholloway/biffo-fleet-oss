@@ -68,6 +68,20 @@ If the volume may have been exposed, delete the App's private key on GitHub and 
   login.
 - Bot-authored comments are ignored, so the fleet does not respond to itself.
 
+## The intake label
+
+`[intake] label` ([Label-only intake](../working/index.md#label-only-intake)) narrows what the fleet
+picks up. It is an intake filter, **not a security boundary**: anyone who can add it can start work.
+
+- GitHub lets the triage role and above add labels. Adding the intake label to an issue triggers triage
+  only for a person with write access, but someone who can label can also add `ready` beside it. On a pull
+  request the label alone is enough: the fleet then reviews it, may push to it and may merge it.
+- It does not make issue or pull request text trusted, and it does not limit what an agent can do once it
+  runs. A labelled stranger's issue is as untrusted as any other: read it before you label it.
+- Removing the label does not stop an agent that is already running.
+
+Everything else on this page applies with or without a label.
+
 ## What the fleet can do on GitHub
 
 It acts as your GitHub App with an installation token minted per owner. It can only do what the

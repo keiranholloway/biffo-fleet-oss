@@ -7,6 +7,8 @@ resource "aws_sqs_queue" "events" {
   name                      = local.queue_name
   message_retention_seconds = var.message_retention_seconds
   receive_wait_time_seconds = 20
+  # The poller assumes 1200 s (consumer/event_source.py VISIBILITY_TIMEOUT); the AWS default is 30 s.
+  visibility_timeout_seconds = 1200
 }
 
 # Packaged from webhook/: the forwarder and its dependency-free edge rules, side by side.
@@ -83,6 +85,7 @@ resource "aws_lambda_function" "forwarder" {
       QUEUE_URL        = aws_sqs_queue.events.url
       ENABLED_REPOS    = join(",", var.enabled_repos)
       FLEET_BOT_LOGINS = join(",", var.bot_logins)
+      INTAKE_LABEL     = var.intake_label
     }
   }
 
@@ -153,9 +156,12 @@ data "aws_iam_policy_document" "consumer" {
     for_each = var.dashboard_bucket == "" ? [] : [var.dashboard_bucket]
 
     content {
-      sid       = "PublishStatus"
-      actions   = ["s3:PutObject"]
-      resources = ["arn:aws:s3:::${statement.value}/fleet-status.json"]
+      sid     = "PublishStatus"
+      actions = ["s3:PutObject"]
+      resources = [
+        "arn:aws:s3:::${statement.value}/fleet-status.json",
+        "arn:aws:s3:::${statement.value}/fleet-metrics.json",
+      ]
     }
   }
 }

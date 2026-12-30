@@ -21,10 +21,11 @@ import re
 import subprocess
 from collections.abc import Callable
 
-from consumer import reads
+from consumer import intake, reads
 from consumer.credentials import env_for
 from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_WAITING
 from consumer.owner_comments import trusted_issues
+from consumer.plan_preamble import without_shared_preamble
 from consumer.reads import COULD_NOT_READ
 
 
@@ -67,7 +68,7 @@ def issue_references_pr(issue_title: str, issue_body: str, pr_number: int, issue
     only asks about numbers that resolve to open PRs)."""
     if issue_number is not None and pr_number == issue_number:
         return False
-    text = f"{issue_title}\n{issue_body}"
+    text = f"{issue_title}\n{without_shared_preamble(issue_body)}"
     return bool(re.search(rf"(?<![\w/])#{pr_number}(?!\d)", text)
                 or re.search(rf"\b(?:PR|pull request)\s*#{pr_number}(?!\d)", text, re.IGNORECASE))
 
@@ -128,14 +129,14 @@ def select_linkable_prs(prs: list[dict], issue_number: int, issue_title: str = "
 
 
 def list_open_prs(repo_full_name: str):
-    """Open PRs (number, body, head branch, labels): [] when there are none. COULD_NOT_READ when the listing could not
-    be read (gh failed, no token, output that is not a list): never "no open PRs", which would let the issue be
-    built, or an upgrade opened, beside the PR that already covers it."""
+    """Open PRs (number, body, head branch, labels, author): [] when there are none. COULD_NOT_READ when the listing
+    could not be read (gh failed, no token, output that is not a list): never "no open PRs", which would let the issue
+    be built, or an upgrade opened, beside the PR that already covers it."""
     def run():
         try:
             return _run(
                 ["gh", "pr", "list", "--repo", repo_full_name, "--state", "open", "--limit", "100",
-                 "--json", "number,body,headRefName,labels"],
+                 "--json", "number,body,headRefName,labels,author"],
                 env=env_for(repo_full_name),
             )
         except RuntimeError as e:  # no token for the repo
@@ -376,7 +377,7 @@ def _view_issue(slug: str, number: int):
     COULD_NOT_READ when it could not be read: never "no such issue"."""
     def run():
         try:
-            return _run(["gh", "issue", "view", str(number), "--repo", slug, "--json", "number,title,state"],
+            return _run(["gh", "issue", "view", str(number), "--repo", slug, "--json", "number,title,state,labels"],
                         env=env_for(slug))
         except RuntimeError as e:  # no token for the repo
             run.why = f"{type(e).__name__}: {e}"
@@ -405,8 +406,10 @@ def resolve_release_prerequisites(repo_full_name: str, issue_number: int, contex
       1. an open issue in the carrying repo, filed by the fleet or an owner, that mentions the release tag;
       2. an open issue the issue text / owner comments already reference that either shares a
          line with the tag or whose title is about releasing/publishing/deploying.
+    An issue without the intake label is not one (in an enabled repo): the fleet would never work it.
     Returns `#N` / `owner/repo#N` targets (the issue itself excluded); [] if nothing resolves. COULD_NOT_READ when
-    nothing resolved and a read failed: never "unresolved" (the caller would ask the owner about it)."""
+    nothing resolved and a read, of labels too, failed: never "unresolved" (the caller would ask the owner about
+    it)."""
     tags = []
     for u in unresolved:
         for t in _RELEASE_TAG.findall(u):
@@ -414,8 +417,14 @@ def resolve_release_prerequisites(repo_full_name: str, issue_number: int, contex
                 tags.append(t)
     out: list[str] = []
 
-    def add(slug: str, number: int) -> None:
+    def add(slug: str, number: int, labels) -> None:
+        nonlocal unread
         if slug.lower() == repo_full_name.lower() and number == issue_number:
+            return
+        allowed = intake.may_reuse(slug, number, labels)
+        if allowed is COULD_NOT_READ:
+            unread = True
+        if allowed is not True:
             return
         t = f"#{number}" if slug.lower() == repo_full_name.lower() else f"{slug}#{number}"
         if t not in out:
@@ -424,7 +433,7 @@ def resolve_release_prerequisites(repo_full_name: str, issue_number: int, contex
     unread = False  # a read failed: "nothing resolves" is then not known
     for tag in tags:
         r = _run(["gh", "issue", "list", "--repo", repo_full_name, "--state", "open", "--search", tag,
-                  "--limit", "10", "--json", "number,title,body,author"], env=env_for(repo_full_name))
+                  "--limit", "10", "--json", "number,title,body,author,labels"], env=env_for(repo_full_name))
         if r.returncode != 0:
             log(f"could not read: reader=open_pr_dependency.release_search item={repo_full_name} tag={tag}")
             unread = True
@@ -436,14 +445,15 @@ def resolve_release_prerequisites(repo_full_name: str, issue_number: int, contex
             unread = True
             continue
         for it in trusted_issues(found if isinstance(found, list) else [], owners=True):
-            if tag.lower() in f"{it.get('title', '')}\n{it.get('body', '')}".lower():
-                add(repo_full_name, int(it["number"]))
+            if tag.lower() in f"{it.get('title', '')}\n{without_shared_preamble(it.get('body', ''))}".lower():
+                add(repo_full_name, int(it["number"]), it.get("labels"))
     if out:
         return out
 
-    tag_lines = {ln for ln in (context_text or "").splitlines() if any(t in ln for t in tags)}
+    context_text = without_shared_preamble(context_text or "")
+    tag_lines = {ln for ln in context_text.splitlines() if any(t in ln for t in tags)}
     seen: set[tuple[str, int]] = set()
-    for line in (context_text or "").splitlines():
+    for line in context_text.splitlines():
         for slug, num in _ISSUE_REF.findall(line):
             key = ((slug or repo_full_name).lower(), int(num))
             if key in seen:
@@ -456,5 +466,5 @@ def resolve_release_prerequisites(repo_full_name: str, issue_number: int, contex
             if not info or str(info.get("state", "")).upper() != "OPEN":
                 continue
             if line in tag_lines or _RELEASE_WORDS.search(info.get("title") or ""):
-                add(slug or repo_full_name, int(num))
+                add(slug or repo_full_name, int(num), info.get("labels"))
     return out or (COULD_NOT_READ if unread else out)

@@ -30,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="event source (default: delivery-log, no AWS; an existing config keeps its own)")
     setup.add_argument("--owner", action="append", help="owner login (repeatable; asked for if omitted)")
     setup.add_argument("--org", help="create the App under this organisation instead of your account")
-    setup.add_argument("--name", default="biffo-fleet", help="App name (must be unique on GitHub)")
+    setup.add_argument("--name", help="App name, unique on GitHub (default: biffo-fleet-<your login or --org>)")
     setup.add_argument("--homepage", default="https://github.com", help="App homepage URL")
     setup.add_argument("--webhook-url", help="public webhook URL (required with --source sqs)")
     setup.add_argument("--queue-url", help="the ingress SQS queue URL (required with --source sqs)")
@@ -41,6 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--no-browser", action="store_true", help="do not open a browser; print how to continue")
     setup.add_argument("--repo", action="append", help="owner/repo to enable (repeatable; asked for if omitted)")
     setup.add_argument("--allow-public", action="store_true", help="enable public repos without asking")
+    setup.add_argument("--intake-label",
+                       help="only pick up issues with this label, without asking ('' = every new issue)")
     service_choice = setup.add_mutually_exclusive_group()
     service_choice.add_argument("--service", action="store_true", default=None, help="install the systemd service")
     service_choice.add_argument("--no-service", dest="service", action="store_false",

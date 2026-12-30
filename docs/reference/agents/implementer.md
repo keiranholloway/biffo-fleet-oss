@@ -7,6 +7,7 @@ Writes the code an issue asks for; a deterministic step commits and opens the PR
 **Description.** Writes real code implementing what an issue asks for, from its own title and body -- no prior PR, no prosecutor findings to react to. Given the issue's full spec and the checked-out repository at its current default branch. Does NOT commit, push, or open a PR itself -- a separate, deterministic step does that, and only on a genuine DONE verdict with a real diff. NOT for anything the issue doesn't ask for, and NOT a substitute for a human decision when the issue is genuinely ambiguous.
 
 - **Model:** `sonnet`
+- **Effort level:** `high`
 - **Tools:** Read, Grep, Glob, Bash, Edit, Write
 - **Brief:** `.claude/agents/implementer.md`
 - **Permissions:** `.claude/settings/implementer.settings.json` (35 denied patterns, 0 allowed)

@@ -1,4 +1,5 @@
 {
+  "effortLevel": "high",
   "permissions": {
     "allow": [
       "Bash(consumer/extensions/biffo/bin/live-signin.sh:*)",

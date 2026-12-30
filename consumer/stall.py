@@ -18,7 +18,7 @@ from __future__ import annotations
 import functools
 import time
 
-from consumer import bounds, pool
+from consumer import bounds, intake, pool
 from consumer.branding import PRODUCT_NAME
 from consumer.owner_comments import with_comments
 
@@ -273,6 +273,8 @@ def escalate_stalled(repos: list[str]) -> list[str]:
     max_age = limit()
     for key, behind in sorted(roots(nodes, _parked_targets(nodes)).items()):
         node = nodes[key]
+        if intake.may_work_issue(node["repo"], node["number"], node["labels"]) is not True:
+            continue
         rec = node["rec"]
         conditions = rec.get("targets") or rec.get("checks") or rec.get("events") or rec.get("recheck_at")
         if not conditions or node["labels"] & _SKIP_LABELS:

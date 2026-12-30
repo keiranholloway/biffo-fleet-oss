@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 
-from consumer import lease, no_verdict, owner_steps, pool, waiting
+from consumer import intake, lease, no_verdict, owner_steps, pool, waiting
 from consumer.branding import PRODUCT_NAME
 from consumer.closure import check_issue_closure
 from consumer.decision import DECISION_COMMENT_MARKER, format_decision_comment
@@ -246,12 +246,13 @@ def post_missing_checklists(repos) -> list[str]:
     for repo in repos:
         try:
             rows = waiting._gh_json(repo, ["issue", "list", "--repo", repo, "--state", "open", "--label",
-                                           STATE_NEEDS_HUMAN, "--limit", "200", "--json", "number,title,body"])
+                                           STATE_NEEDS_HUMAN, "--limit", "200", "--json", "number,title,body,labels"])
         except Exception as e:  # noqa: BLE001
             log(f"owner_only: could not list the needs-human issues of {repo}: {e!r}")
             continue
         for row in rows if isinstance(rows, list) else []:
-            if not is_owner_only(row.get("body")):
+            if not is_owner_only(row.get("body")) \
+                    or intake.may_work_issue(repo, int(row["number"]), row.get("labels") or []) is not True:
                 continue
             try:
                 outcome = _post_missing(repo, int(row["number"]), row.get("title") or "", row["body"])

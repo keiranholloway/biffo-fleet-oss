@@ -22,6 +22,49 @@ behaviour it must touch. Triage reads the issue as written. Items that are ambig
 - An issue that points at another with `Part of #N` or a referenced spec is built against that
   spec's text.
 
+## Label-only intake
+
+An install can name one intake label ([how to set it](../operating/install.md#label-only-intake)). With
+no label set, nothing in this section applies. With one set, an issue without it is never triaged,
+claimed, commented on, relabelled or closed by the fleet, whatever other labels it has (`ready`,
+`waiting`, `needs-human` and `epic` included). Label names compare without regard to case.
+
+### What triggers an issue
+
+- **Opened with the label** by a trusted author: a fleet login, a GitHub App bot or someone with write
+  access.
+- **Given the label later** by a person with write access, whoever wrote the issue. A label added by
+  anyone else, or by a bot, triggers nothing; that includes an issue template that applies it for someone
+  without write access.
+
+`ready` on its own starts nothing. An issue is triaged once: adding the label to one that is closed or
+already has a fleet state does not triage it again. Issues the fleet files itself in an enabled repo
+carry the label, so epics and follow-ups complete.
+
+### Pull requests and failed runs
+
+The fleet works a pull request only if **the fleet opened it or it carries the label**. Any other is
+never reviewed, pushed to, rebased, commented on, labelled or merged, its merge closes and files nothing,
+and it holds up nobody in the merge order. Pull requests from forks are ignored even with the label.
+Adding the label to a pull request that is already open starts nothing by itself, but any later fleet
+pass or event that reaches the pull request may act on it. A push to the default branch can make the fleet
+rebase it, if it conflicts, and push the result to its branch; a push to its branch or a comment on it from
+an owner login can get it reviewed.
+
+A failed CI or deploy run is diagnosed and filed only when its commit came from a pull request the fleet
+handles, so a failure from a person's unlabelled pull request, or from a commit pushed with no pull
+request, starts no agent and files no issue.
+
+### Limits
+
+- One label for the whole install; there are no per-repo labels.
+- No backfill: an issue that already had the label before the install, or before you turned the setting
+  on, is not picked up. Remove the label and add it again. One that already has a fleet state and the
+  label carries on from that state.
+- Removing the label stops new work on an issue. It does not stop an agent that is already running.
+- The label is an intake filter, not a security boundary: anyone who can add it can start work
+  ([Security model](../security/index.md#the-intake-label)).
+
 ## What you see
 
 1. A `ready` label once triage accepts it.

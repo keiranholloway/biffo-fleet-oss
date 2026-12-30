@@ -26,7 +26,7 @@ REPO = "o/r"
 APP = "biffo-fleet[bot]"
 GENUINE, FORGED = 7, 66
 PATH = "infra/x.tf"
-TITLE = "CAPABILITY: no token"
+TITLE = "FLEET FAULT (Standard): no token"
 GAP_MARKER = "<!-- bounds-refusal:states:x -->"
 FLEET = ("app/biffo-fleet", "example-fleet-bot", "example-legacy-bot")
 OWNER = "example-owner"
@@ -43,6 +43,7 @@ def issue(number, body="", title="t", login="app/biffo-fleet", association="NONE
         "login": login,
         "association": association,
         "closedAt": None,
+        "labels": [],
     }
 
 

@@ -18,6 +18,11 @@ configurable runner becomes the GitHub-hosted `ubuntu-latest`. It then scans the
     `RUNNER_LABEL` or `self-hosted`.
   * the exported tree must not contain a symlink that points outside it or at an excluded path.
 
+After the scans, `--public-repo OWNER/REPO` (or `$BIFFO_FLEET_PUBLIC_REPO`) is written, in lower case, in
+place of PUBLIC_REPO_MARKER in the exported docs, so the public guide names its own published image. It is
+filled in after the deny-list scan because the owner's login may be deny-listed: the value comes from the
+command line, never from this repo's files. Docs that use the marker without a --public-repo are a finding.
+
 Exit 0 only with zero findings. A finding names the file and line, never the matched text. Stdlib only.
 """
 from __future__ import annotations
@@ -58,6 +63,31 @@ WORKFLOW_DIR = ".github/workflows/"
 # This repo picks its runner through a repository variable; the public tree is pinned to GitHub-hosted.
 CONFIGURABLE_RUNNER = re.compile(r"\$\{\{\s*vars\.RUNNER_LABEL\s*\|\|\s*'(ubuntu-latest)'\s*\}\}")
 GITHUB_HOSTED = re.compile(r"(ubuntu|windows|macos)-(latest|\d+(\.\d+)?)")
+
+
+PUBLIC_REPO_MARKER = "PUBLIC_OWNER/PUBLIC_REPO"
+PUBLIC_REPO = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
+
+
+def is_doc(rel: str) -> bool:
+    return rel.endswith(".md")
+
+
+def fill_public_repo(out: Path, files: list[str], public_repo: str | None) -> list[str]:
+    """Write the public repo's name in place of the marker in the exported docs; return findings."""
+    marked = [rel for rel in files if is_doc(rel) and not (out / rel).is_symlink()
+              and PUBLIC_REPO_MARKER in (out / rel).read_text()]
+    if not marked:
+        return []
+    if not public_repo:
+        return [f"{rel}:0: names the published image ({PUBLIC_REPO_MARKER}): pass --public-repo OWNER/REPO"
+                for rel in marked]
+    if not PUBLIC_REPO.fullmatch(public_repo):
+        return [f"--public-repo {public_repo!r} is not OWNER/REPO"]
+    for rel in marked:
+        path = out / rel
+        path.write_text(path.read_text().replace(PUBLIC_REPO_MARKER, public_repo.lower()))
+    return []
 
 
 def is_private(rel: str) -> bool:
@@ -175,7 +205,7 @@ def run_denylist(out: Path, files: list[str], path: Path | None) -> tuple[list[s
 
 
 def export(root: Path, out: Path, denylist_path: Path | None, skip_gitleaks: bool = False,
-           skip_denylist: bool = False) -> tuple[list[str], list[str]]:
+           skip_denylist: bool = False, public_repo: str | None = None) -> tuple[list[str], list[str]]:
     """Return (findings, notes). Zero findings means the exported tree is releasable."""
     if out.exists() and any(out.iterdir()):
         return [f"{out}: output directory is not empty"], []
@@ -194,6 +224,7 @@ def export(root: Path, out: Path, denylist_path: Path | None, skip_gitleaks: boo
     else:
         findings += run_gitleaks(out)
         notes.append("gitleaks ran")
+    findings += fill_public_repo(out, files, public_repo)  # after the scans: see the module docstring
     return findings, notes
 
 
@@ -203,9 +234,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--denylist", type=Path, default=None, help=f"deny-list file (default ${ENV_DENYLIST})")
     ap.add_argument("--skip-denylist", action="store_true")
     ap.add_argument("--skip-gitleaks", action="store_true")
+    ap.add_argument("--public-repo", default=os.environ.get("BIFFO_FLEET_PUBLIC_REPO"),
+                    help="OWNER/REPO of the public repository, named in the docs (default $BIFFO_FLEET_PUBLIC_REPO)")
     args = ap.parse_args(argv)
     dl = args.denylist or (Path(os.path.expanduser(os.environ[ENV_DENYLIST])) if os.environ.get(ENV_DENYLIST) else None)
-    findings, notes = export(ROOT, args.out, dl, args.skip_gitleaks, args.skip_denylist)
+    findings, notes = export(ROOT, args.out, dl, args.skip_gitleaks, args.skip_denylist, args.public_repo)
     for n in notes:
         print(n)
     for f in findings:

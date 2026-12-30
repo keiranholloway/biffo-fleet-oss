@@ -49,7 +49,7 @@ import subprocess
 import threading
 import time
 
-from consumer import bounds, extensions, lease, pool, reads, retry
+from consumer import bounds, extensions, intake, lease, pool, reads, retry
 from consumer.credentials import env_for
 from consumer.owner_comments import trusted_comments, with_comments
 from consumer.reads import COULD_NOT_READ
@@ -395,7 +395,7 @@ def _gh(repo: str, args: list[str]) -> subprocess.CompletedProcess | None:
     except RuntimeError as e:
         _no_token.error = str(e)
         return None
-    return _run(["gh", *args], env=env)
+    return reads.conditional_get(_run, ["gh", *args], env)  # a bare GET of something unchanged is a free 304
 
 
 def _gh_json(repo: str, args: list[str]):
@@ -456,23 +456,23 @@ def read_target(target: Target):
                  _target_answer)
 
 
+def _comments_args(item: Item) -> list[str]:
+    """The one read of an item's comments, the same argv as owner_comments.fetch_raw_comments(): a bare GET, so a
+    re-read of unchanged comments is a 304 (reads.conditional_get())."""
+    return ["api", "--paginate", f"repos/{item.repo}/issues/{item.number}/comments?per_page=100"]
+
+
 def find_record(item: Item) -> tuple:
     """(comment id, record) of the item's latest fleet-record comment; (None, None) if absent. A newest record
     that cannot be parsed is (comment id, RECORD_UNKNOWN), and comments that could not be read are
     (COULD_NOT_READ, COULD_NOT_READ): neither is ever absent."""
-    stdout = _read("find_record", item.repo, item.number,
-                   ["api", "--paginate", f"repos/{item.repo}/issues/{item.number}/comments",
-                    "--jq", ".[] | {id: .id, body: .body, user: {login: .user.login, type: .user.type, id: .user.id}}"],
-                   lambda result: result.stdout if result.returncode == 0 else COULD_NOT_READ)
-    if stdout is COULD_NOT_READ:
+    rows = _read("find_record", item.repo, item.number, _comments_args(item),
+                 lambda result: reads.json_rows(result.stdout) if result.returncode == 0 else COULD_NOT_READ)
+    if rows is COULD_NOT_READ:
         return COULD_NOT_READ, COULD_NOT_READ
     found: tuple[int | None, dict | None] = (None, None)
-    for line in stdout.splitlines():
-        try:
-            comment = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not trusted_comments([comment]):
+    for comment in rows:
+        if not isinstance(comment, dict) or not trusted_comments([comment]):
             continue
         rec = parse_record(comment.get("body"))
         if rec is not None:
@@ -1566,11 +1566,22 @@ def _clear(item: Item, met: bool = False, keep: bool = True) -> bool:
 
 # ------------------------------------------------------------------ re-check on the target's change
 
+def _intake_rows(repo: str, rows: list) -> list:
+    """The listed issues the fleet may work (intake.may_work_issue()), from the labels the listing carries."""
+    return [r for r in rows if intake.may_work_issue(repo, int(r["number"]), r.get("labels") or []) is True]
+
+
+def _intake_pr_rows(repo: str, rows: list) -> list:
+    """The listed pull requests the fleet may work (intake.may_work_pr()), from what the listing carries."""
+    return [r for r in rows
+            if intake.may_work_pr(repo, int(r["number"]), r.get("author"), r.get("labels")) is True]
+
+
 def _open_waiting(repo: str) -> list[tuple[int, list[Target]]]:
     rows = _listing("open_waiting", repo, ["issue", "list", "--repo", repo, "--state", "open", "--label",
-                                           STATE_WAITING, "--limit", "200", "--json", "number"])
+                                           STATE_WAITING, "--limit", "200", "--json", "number,labels"])
     out = []
-    for row in with_comments(repo, rows):
+    for row in with_comments(repo, _intake_rows(repo, rows)):
         rec = record_from_comments(row.get("comments"))
         out.append((int(row["number"]), (rec or {}).get("targets", [])))
     return out
@@ -1580,9 +1591,9 @@ def _open_escalated(repo: str) -> list[tuple[int, list[Target]]]:
     """(number, item conditions) of every open `needs-human` issue whose record carries `stall.escalated_at`
     and conditions: a stalled wait the fleet escalated, not a real decision."""
     rows = _listing("open_escalated", repo, ["issue", "list", "--repo", repo, "--state", "open", "--label",
-                                             STATE_NEEDS_HUMAN, "--limit", "200", "--json", "number"])
+                                             STATE_NEEDS_HUMAN, "--limit", "200", "--json", "number,labels"])
     out = []
-    for row in with_comments(repo, rows):
+    for row in with_comments(repo, _intake_rows(repo, rows)):
         rec = record_from_comments(row.get("comments")) or {}
         if not ((rec.get("stall") or {}).get("escalated_at")):
             continue
@@ -1598,17 +1609,15 @@ def _stall_is_current(item: Item) -> bool:
     marked decision. Unreadable comments read as not current: a decision is never withdrawn."""
     from consumer.decision import DECISION_COMMENT_MARKER
 
-    result = _gh(item.repo, ["api", "--paginate", f"repos/{item.repo}/issues/{item.number}/comments",
-                             "--jq", ".[] | {body: .body, user: {login: .user.login, type: .user.type, id: .user.id}}"])
+    result = _gh(item.repo, _comments_args(item))
     if result is None or result.returncode != 0:
         return False
+    rows = reads.json_rows(result.stdout)
+    if rows is COULD_NOT_READ:
+        return False
     latest = None
-    for line in result.stdout.splitlines():
-        try:
-            rows = trusted_comments([json.loads(line)])
-        except json.JSONDecodeError:
-            continue
-        body = (rows[0].get("body") or "") if rows else ""
+    for comment in trusted_comments(rows):
+        body = comment.get("body") or ""
         if DECISION_COMMENT_MARKER in body:
             latest = body
     return latest is not None and "**Stalled**" in latest
@@ -1689,9 +1698,10 @@ def _release_escalated(item: Item) -> str:
 def _open_waiting_prs(repo: str) -> list[tuple[int, list[Target], list[Event]]]:
     """(number, item conditions, event conditions) of every open `waiting` PR in the repo."""
     rows = _listing("open_waiting_prs", repo, ["pr", "list", "--repo", repo, "--state", "open", "--label",
-                                               STATE_WAITING, "--limit", "200", "--json", "number"])
+                                               STATE_WAITING, "--limit", "200", "--json",
+                                               "number,author,labels"])
     out = []
-    for row in with_comments(repo, rows):
+    for row in with_comments(repo, _intake_pr_rows(repo, rows)):
         rec = record_from_comments(row.get("comments"))
         out.append((int(row["number"]), (rec or {}).get("targets", []), (rec or {}).get("events", [])))
     return out
@@ -1701,14 +1711,14 @@ def _open_prs_at_head(repo: str, sha: str) -> list[tuple[int, list[Event]]]:
     """(number, event conditions) of every open PR in `repo` whose head is `sha`. Reads the open PRs
     and their records directly, not a `waiting` label search, which lags a fresh label write."""
     rows = _gh_json(repo, ["pr", "list", "--repo", repo, "--state", "open", "--limit", "200",
-                           "--json", "number,headRefOid"])
+                           "--json", "number,headRefOid,author,labels"])
     if not isinstance(rows, list):
         # An unreadable list is not "no PR waits here": it was logged as `none` and the delivery was deleted.
         # check_pass() re-checks every open waiting PR, so it is released there.
         log(f"waiting: open PRs of {repo} could not be read for check_suite at {sha}; the check pass re-checks them")
     out = []
     at_head = [r for r in (rows if isinstance(rows, list) else []) if str(r.get("headRefOid") or "").lower() == sha]
-    for row in with_comments(repo, at_head):
+    for row in with_comments(repo, _intake_pr_rows(repo, at_head)):
         rec = record_from_comments(row.get("comments"))
         out.append((int(row["number"]), (rec or {}).get("events", [])))
     return out
@@ -1751,6 +1761,8 @@ def _release_pr(item: Item, context: str) -> str:
     the next startup."""
     from consumer import lease, poll  # lazy: poll imports this module
 
+    if intake.may_work_pr(item.repo, item.number) is not True:  # unreadable: left waiting, the check pass reads again
+        return "not released: not a pull request the fleet is known to handle"
     if lease.held_since(lease.pr_lease(item.repo, item.number)) is not None:
         outcome = poll.redispatch_pr(item.repo, item.number, context)
         if outcome is COULD_NOT_READ:  # nothing was recorded for the holder: the check pass reads it again
@@ -1954,7 +1966,7 @@ _to_triage: set[Target] = set()  # stateless targets handed to _recheck_one, whi
 def enter_stateless(targets: list[Target]) -> list[Target]:
     """Open issues among `targets`, in a repo the fleet runs, that carry no fleet state label (and are not epics)
     enter the flow, so the items waiting on them have a path: each is triaged as a new issue would be
-    (poll.dispatch_issue_triage), or, if triage would skip it (a fleet CAPABILITY issue, which nothing works), it goes
+    (poll.dispatch_issue_triage), or, if triage would skip it (a fleet fault issue, which nothing works), it goes
     to `needs-human` so it is shown. The waiters keep waiting on it. Items can wait on such targets (legacy out-of-scope filings that skipped triage, or issues whose
     state label was retired); nothing would ever pick them up otherwise.
     Each target at most once per STATELESS_ENTRY_SECONDS. Returns the targets sent; never raises."""
@@ -1967,7 +1979,8 @@ def enter_stateless(targets: list[Target]) -> list[Target]:
                 continue
             info = read_target(target)
             if (not isinstance(info, dict) or info["is_pr"] or info["state"] != "open"
-                    or set(info["labels"]) & (RECOGNISED_STATE_LABELS | {STATE_EPIC})):
+                    or set(info["labels"]) & (RECOGNISED_STATE_LABELS | {STATE_EPIC})
+                    or intake.may_work_issue(*target, info["labels"]) is not True):
                 continue
             _entered[target] = now
             sent.append(target)
@@ -2001,12 +2014,14 @@ def _triage_stateless(target: Target) -> str:
         if _retry_stateless_failed(target).spent:
             return "could not be read: retries spent, it goes to a fleet gap wait"
         return "could not be read; retried at the next check pass"
+    if not intake.require(repo, number, data.get("labels") or []):
+        return "not triaged: no intake label"
     title, body = data.get("title") or "", data.get("body") or ""
     if is_fleet_capability_issue(repo, title, body):
         fail_on_fault(Item(repo, number), "waiting", "STATELESS_BLOCKER", step_fault(
-            "a fleet CAPABILITY issue other items wait on, which triage never takes and nothing works",
+            "a fleet fault issue other items wait on, which triage never takes and nothing works",
             "Other items wait on this issue, but it carries no state, so nothing would ever move it."))
-        return "a stateless fleet CAPABILITY issue others wait on: needs-human"
+        return "a stateless fleet fault issue others wait on: needs-human"
     trusted, reason = poll.issue_author_trusted(repo, data)
     if trusted is COULD_NOT_READ:
         _entered.pop(target, None)
@@ -2079,8 +2094,8 @@ def resume_unplanned_epics() -> None:
 def _plan_remembered(target: Target) -> None:
     """One remembered epic's planner. It is forgotten once the planner has run, or the issue is no longer an open
     epic in the state it was cut off in: no state or `ready`, or `needs-human` for one cut off in the startup release
-    of an owner answer (that release is then finished). A pause, a deferral or an unreadable issue keeps it for the
-    next startup or resume."""
+    of an owner answer (that release is then finished). A pause, a deferral, an unreadable issue or a missing intake
+    label keeps it for the next startup or resume."""
     from consumer import budget, poll, usage_limit
     from consumer.epic import dispatch_planner  # lazy: epic imports this module
 
@@ -2097,6 +2112,8 @@ def _plan_remembered(target: Target) -> None:
         cut_off_in = {STATE_READY, STATE_NEEDS_HUMAN} if answered else {STATE_READY}
         if (seen != NOT_FOUND and seen["state"] == "open" and STATE_EPIC in seen["labels"]
                 and not set(seen["labels"]) & (RECOGNISED_STATE_LABELS - cut_off_in)):
+            if intake.may_work_issue(repo, number, seen["labels"]) is not True:
+                return
             data = _gh_json(repo, ["api", f"repos/{repo}/issues/{number}"])
             info = _gh_json(repo, ["api", f"repos/{repo}"])
             if not isinstance(data, dict) or not isinstance(info, dict):
@@ -2122,6 +2139,8 @@ def _unmet_targets(item: Item, rec: dict) -> list[Target]:
 
 def recheck_pr(item: Item) -> str:
     """Releases a `waiting` PR whose conditions are all met."""
+    if not intake.require_pr(item.repo, item.number):
+        return "not worked: not a pull request the fleet handles"
     return retry.attempt(item, lambda: _recheck_pr(item))
 
 
@@ -2277,8 +2296,14 @@ def _recheck_issue(item: Item) -> str:
         _to_triage.discard((item.repo.lower(), item.number))
     if stateless:  # a target other items wait on, with no state: it enters the flow (enter_stateless)
         return _triage_stateless((item.repo, item.number))
-    view = current_issue_view(item.repo, item.number)
     entry = retry.get(item)
+    if not intake.require(item.repo, item.number):  # every re-check of a waiting issue ends here
+        if entry is None or not entry.intake:
+            return "not worked: no intake label"
+        from consumer import poll  # lazy: poll imports this module
+
+        return poll.run_pending_intake(item)  # which drops it
+    view = current_issue_view(item.repo, item.number)
     if entry is not None and entry.intake and (view is None or STATE_WAITING not in view[1]):
         from consumer import poll  # lazy: poll imports this module
 
@@ -2399,7 +2424,8 @@ def _recheck_issue(item: Item) -> str:
             str(c[1][0]).lower() == item.repo.lower() for c in pending):
         # A deploy wait in a repo that never deploys (a template repo): no deploy is coming, so live verification
         # runs now rather than waiting for ever. A wait on another repo's deploy (the instance) is not this.
-        outcome = _next_step(item, rec, lambda: deploy_gate.release_after_deploy(item, *deploy_wait))
+        outcome = _next_step(item, rec, lambda: deploy_gate.release_after_deploy(item, *deploy_wait),
+                             charge_unchanged=True)
         log(f"waiting: {item.repo}#{item.number} waited on a deploy in a repo that never deploys; {outcome}")
         return outcome
     if pending:
@@ -2409,7 +2435,8 @@ def _recheck_issue(item: Item) -> str:
         return "still waiting on " + ", ".join(_check_condition(c) for c in pending)
     if deploy_wait:
         # The merge is deployed: the live verifier runs now.
-        outcome = _next_step(item, rec, lambda: deploy_gate.release_after_deploy(item, *deploy_wait))
+        outcome = _next_step(item, rec, lambda: deploy_gate.release_after_deploy(item, *deploy_wait),
+                             charge_unchanged=True)
         log(f"waiting: {item.repo}#{item.number} deploy met, {outcome}")
         return outcome
     own = _own_prs(item, rec) if rec.get("reason") == OPEN_PR_REASON else False
@@ -2503,7 +2530,7 @@ def _own_prs(item: Item, rec: dict):
     return True
 
 
-def _next_step(item: Item, rec: dict, step) -> str:
+def _next_step(item: Item, rec: dict, step, charge_unchanged: bool = False) -> str:
     """The item's wait is met and its next step, `step()`, runs now under the issue's closure lease, so it never runs
     twice at once. The item stays `waiting` meanwhile: the met checks and events are dropped first (so the check pass
     stops re-running it, and a wait the step records starts clean) and its item conditions stay. A step that never
@@ -2511,7 +2538,8 @@ def _next_step(item: Item, rec: dict, step) -> str:
     it waited on and runs it again: with them dropped, an item that waited only on checks was left `waiting` on
     nothing and the startup re-check refused it to needs-human. When the record cannot be read then, they are merged
     into what was last written since the step's start, never over it with the record from before the step. Once the
-    step has moved the item on (closed, or another state) its wait is cleared."""
+    step has moved the item on (closed, or another state) its wait is cleared. With `charge_unchanged`, a step that
+    left the wait as it was is charged to the recheck budget (_charge_unchanged())."""
     from consumer import lease
 
     with lease.hold(lease.closure_lease(item.repo, item.number)) as held:
@@ -2549,7 +2577,33 @@ def _next_step(item: Item, rec: dict, step) -> str:
     view = current_issue_view(item.repo, item.number)
     if view is not None and (view[0] or STATE_WAITING not in view[1]):
         _clear(item, met=True)
+    elif view is not None and charge_unchanged:
+        return _charge_unchanged(item, rec, outcome)
     return outcome
+
+
+def _charge_unchanged(item: Item, rec: dict, outcome: str) -> str:
+    """A post-merge step that left the item's wait as it was runs again on the next check pass, so it is charged to
+    the recheck budget (consumer/budget.py); a spent budget routes the item and ends the loop."""
+    from consumer import budget  # lazy: budget reads and writes this record
+
+    now = find_record(item)[1]
+    if unknown(now) or not now:
+        return outcome
+    if (now.get("reason") != rec.get("reason") or sorted(now.get("targets") or []) != sorted(rec.get("targets") or [])
+            or any(now.get(k) for k in ("checks", "events", "recheck_at"))):
+        return outcome
+    if not budget.charge(item, "closer", "post-merge step changed nothing"):
+        retry.failed(item, "its post-merge step, which changed nothing, could not be charged")
+        return outcome
+    allowed = budget.allow(item.repo, item.number, "closer")
+    pool.on_agent_start(None)  # only asked whether it is spent: nothing is dispatched here
+    if allowed is not False:
+        return outcome
+    view = current_issue_view(item.repo, item.number)
+    if view is not None and STATE_WAITING not in view[1]:
+        _clear(item)  # not met: that would count as progress and reset the budget
+    return f"{outcome}; retries spent: the post-merge step changed nothing"
 
 
 def wait_for_merge(item: Item, pr_number: int) -> bool:
@@ -2613,9 +2667,24 @@ def _post_merge(item: Item, rec: dict) -> str:
                 return f"retries spent: {item.repo}#{n} could not be read, so the item goes to a fleet gap wait"
             return f"{item.repo}#{n} could not be read: retried by the check pass"
         prs.append(pr)
-    merged = sorted((pr for pr in prs if pr.get("merged_at")), key=lambda pr: pr["merged_at"])
+    merged = []
+    for pr in sorted((pr for pr in prs if pr.get("merged_at")), key=lambda pr: pr["merged_at"]):
+        handled = intake.may_work_pr(item.repo, pr.get("number"), pr.get("user"), pr.get("labels"))
+        if handled is COULD_NOT_READ:
+            retry.failed(item, "whether the fleet handles its merged PR could not be read")
+            return "its merged PR could not be read: retried by the check pass"
+        if handled:
+            merged.append(pr)
     if merged:
-        return _next_step(item, rec, lambda: poll.run_post_merge(item.repo, merged[-1], context="waiting re-check"))
+        return _next_step(item, rec, lambda: poll.run_post_merge(
+            item.repo, merged[-1], context="waiting re-check", issue=item.number), charge_unchanged=True)
+    if any(pr.get("merged_at") for pr in prs):
+        # Only pull requests the fleet does not handle merged: nothing is verified or closed on their word, and the
+        # issue's own work is its next step.
+        ok = transition(item, STATE_READY)
+        if ok:
+            _clear(item, met=True)
+        return "merged by a PR the fleet does not handle, released to ready" if ok else "release FAILED"
     stale = _is_staleness_item(item) if prs else False
     if stale is COULD_NOT_READ:  # neither branch: the check pass reads it again
         retry.failed(item, "its title could not be read")
@@ -2705,7 +2774,10 @@ def waiting_with_checks(repo: str) -> list[Item]:
     found = []
     for kind, sub in (("issue", "issue"), ("pr", "pr")):
         rows = _listing("waiting_with_checks", repo, [sub, "list", "--repo", repo, "--state", "open", "--label",
-                                                      STATE_WAITING, "--limit", "200", "--json", "number"])
+                                                      STATE_WAITING, "--limit", "200", "--json",
+                                                      "number,author,labels" if kind == "pr" else "number"])
+        if kind == "pr":
+            rows = _intake_pr_rows(repo, rows)
         for row in with_comments(repo, rows):
             rec = record_from_comments(row.get("comments")) or {}
             if rec.get("checks") or rec.get("core_wait") or rec.get("recheck_at") or rec.get("targets"):
@@ -2865,8 +2937,9 @@ def retry_depth_refusals() -> list[str]:
     out: list[str] = []
     for repo in sorted(load_enabled_repos()):
         rows = _listing("retry_depth_refusals", repo, ["issue", "list", "--repo", repo, "--state", "open", "--label",
-                                                       STATE_NEEDS_HUMAN, "--limit", "200", "--json", "number"])
-        for row in with_comments(repo, rows):
+                                                       STATE_NEEDS_HUMAN, "--limit", "200", "--json",
+                                                       "number,labels"])
+        for row in with_comments(repo, _intake_rows(repo, rows)):
             rec = record_from_comments(row.get("comments"))
             failure = (rec or {}).get("failure") or {}
             m = _DEPTH_REFUSAL_RE.search(f"{failure.get('cause', '')} {failure.get('detail', '')}")
@@ -2908,7 +2981,7 @@ def migrate_issue(repo: str, number: int, labels) -> bool:
     at ready or with no state label goes to waiting (ready if all met); one carrying any other
     state label keeps it. Returns True if it converted something."""
     found = legacy_targets(repo, labels)
-    if not found:
+    if not found or not intake.require(repo, number, labels):
         return False
     states = set(labels) & RECOGNISED_STATE_LABELS
     item = Item(repo, number)

@@ -6,7 +6,8 @@ Proposes a milestone breakdown for an epic.
 
 **Description.** Proposes a milestone breakdown for an epic -- an issue that tracks multiple pieces of work rather than being one bounded unit itself. Given the epic's full title and body and the checked-out repository at its current default branch. Does NOT create issues, comment, or label anything itself -- a separate, deterministic step posts the proposal and, once a human approves it, creates the milestone issues. NOT for implementing anything, and NOT a substitute for a human decision when the epic's own scope is still genuinely open.
 
-- **Model:** `sonnet`
+- **Model:** `opus`
+- **Effort level:** `high`
 - **Tools:** Read, Grep, Glob, Bash
 - **Brief:** `.claude/agents/planner.md`
 - **Permissions:** `.claude/settings/planner.settings.json` (39 denied patterns, 0 allowed)

@@ -47,6 +47,9 @@ class ClassifyTest(unittest.TestCase):
 
 class RouteTest(unittest.TestCase):
     def setUp(self):
+        filed = patch("consumer.just_filed.record")  # one test's filing is not the next one's
+        filed.start()
+        self.addCleanup(filed.stop)
         self.wd = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.wd, True)
         git(self.wd, "init", "-q")

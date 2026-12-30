@@ -9,7 +9,7 @@
 guided, resumable install: create the App, enable repos, check.
 
 ```
-biffo-fleet setup [--source] [--owner] [--org] [--name] [--homepage] [--webhook-url] [--queue-url] [--region] [--port] [--bind] [--no-browser] [--repo] [--allow-public] [--service] [--no-service] [--wait]
+biffo-fleet setup [--source] [--owner] [--org] [--name] [--homepage] [--webhook-url] [--queue-url] [--region] [--port] [--bind] [--no-browser] [--repo] [--allow-public] [--intake-label] [--service] [--no-service] [--wait]
 ```
 
 | Option | Description |
@@ -17,7 +17,7 @@ biffo-fleet setup [--source] [--owner] [--org] [--name] [--homepage] [--webhook-
 | `--source` | event source (default: delivery-log, no AWS; an existing config keeps its own) |
 | `--owner` | owner login (repeatable; asked for if omitted) |
 | `--org` | create the App under this organisation instead of your account |
-| `--name` | App name (must be unique on GitHub) |
+| `--name` | App name, unique on GitHub (default: biffo-fleet-<your login or --org>) |
 | `--homepage` | App homepage URL |
 | `--webhook-url` | public webhook URL (required with --source sqs) |
 | `--queue-url` | the ingress SQS queue URL (required with --source sqs) |
@@ -27,6 +27,7 @@ biffo-fleet setup [--source] [--owner] [--org] [--name] [--homepage] [--webhook-
 | `--no-browser` | do not open a browser; print how to continue |
 | `--repo` | owner/repo to enable (repeatable; asked for if omitted) |
 | `--allow-public` | enable public repos without asking |
+| `--intake-label` | only pick up issues with this label, without asking ('' = every new issue) |
 | `--service` | install the systemd service |
 | `--no-service` | do not offer the systemd service |
 | `--wait` | seconds to wait for the App to be installed |

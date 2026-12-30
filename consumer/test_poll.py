@@ -289,7 +289,7 @@ class ClosureTriggerTest(unittest.TestCase):
         mock_enabled.return_value = frozenset({"owner/repo"})
         body = self._merged_body()
         handle_message(SECRET, body, attrs(signature=sign(body)))
-        mock_closure.assert_called_once_with("owner/repo", "Refs #169", "dev", "h", "")
+        mock_closure.assert_called_once_with("owner/repo", "Refs #169", "dev", "h", "", None)
 
     @patch("consumer.poll.check_merged_pr", return_value="x")
     @patch("consumer.poll.verify_from_merged_pr", return_value=None)
@@ -307,7 +307,7 @@ class ClosureTriggerTest(unittest.TestCase):
         mock_closure.assert_not_called()  # the dispatch no longer closes
         body = self._merged_body(merger="biffo[bot]", merger_type="Bot")
         handle_message(SECRET, body, attrs(signature=sign(body)))
-        mock_closure.assert_called_once_with("owner/repo", "Refs #169", "dev", "h", "")
+        mock_closure.assert_called_once_with("owner/repo", "Refs #169", "dev", "h", "", None)
 
     @patch("consumer.transition._write_issue")
     @patch("consumer.poll.check_closure_from_merged_pr")

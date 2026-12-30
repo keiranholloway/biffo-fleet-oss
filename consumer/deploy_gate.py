@@ -17,7 +17,7 @@ import time
 
 from consumer import pool, self_deploy
 from consumer.reads import COULD_NOT_READ
-from consumer.closure import check_closure_from_merged_pr, fetch_issue, unverified_at_merge
+from consumer.closure import check_closure_from_merged_pr, fetch_issue, is_closed, unverified_at_merge
 from consumer.deploy_watch import is_deploy_workflow
 from consumer.issue_ref import find_referenced_issue
 from consumer.live_done_when import classify_issue_body
@@ -82,7 +82,7 @@ def never_deploys(repo: str) -> bool:
     return False
 
 
-def wait_for_deploy(repo: str, pr: dict) -> str | None:
+def wait_for_deploy(repo: str, pr: dict, issue_number: int | None = None) -> str | None:
     """None when live verification should run now (no live items, no merge sha, no deploy workflow,
     already verified); else an outcome string: the issue now waits on the deploy. In the fleet's own repo nothing
     waits once the running poller contains the merged commit; until then an item waits while a release is pending the
@@ -99,11 +99,12 @@ def wait_for_deploy(repo: str, pr: dict) -> str | None:
     # An unread running commit is not "contains it": the wait below goes on, and its delivered() check reads it again.
     if fleet and self_deploy.running_includes(sha) is True:
         return None
-    issue_number = find_referenced_issue(pr.get("body"), (pr.get("head") or {}).get("ref"))
+    if issue_number is None:
+        issue_number = find_referenced_issue(pr.get("body"), (pr.get("head") or {}).get("ref"))
     if issue_number is None:
         return None
     issue = fetch_issue(repo, issue_number)
-    if issue is None:
+    if issue is None or is_closed(issue):  # a closed issue waits on nothing
         return None
     cls = classify_issue_body(issue.get("body", "") or "")
     if not (cls.live_items or cls.post_merge_items):
@@ -225,7 +226,7 @@ def release_after_deploy(item: Item, pr_number: int, base_ref: str) -> str:
     unverified = unverified_at_merge(item.repo, pr_number)
     if unverified is COULD_NOT_READ:  # not "nothing unchecked": left for redelivery
         pool.defer(f"{item.repo}#{pr_number}: the prosecutor's verdict could not be read", pool.RecordUnread)
-    outcome = verify_from_merged_pr(item.repo, pr_number, body, base_ref, head_ref, unverified)
+    outcome = verify_from_merged_pr(item.repo, pr_number, body, base_ref, head_ref, unverified, item.number)
     if outcome is not None:
         return f"live verification: {outcome}"
-    return f"closure check: {check_closure_from_merged_pr(item.repo, body, base_ref, head_ref, unverified)}"
+    return f"closure check: {check_closure_from_merged_pr(item.repo, body, base_ref, head_ref, unverified, item.number)}"

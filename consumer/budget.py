@@ -565,6 +565,18 @@ def _start(item, agent: str) -> None:
     pool.on_attempt_cut(lambda reason: _cut(item, agent, at, reason))
 
 
+def charge(item, agent: str, outcome: str) -> bool:
+    """One attempt that has already run, with its outcome, for a step the fleet would otherwise repeat for ever.
+    False when the record could not be read or written."""
+    from consumer import waiting
+
+    comment_id, rec, attempts = _load(item)
+    if rec is waiting.RECORD_UNKNOWN:
+        return False
+    attempts.append({"at": _now().isoformat(), "agent": agent, "outcome": outcome})
+    return bool(_save(item, comment_id, rec, attempts))
+
+
 def _cut(item, agent: str, at: str, reason: str) -> None:
     """The attempt `agent` started at `at` was cut short by the fleet itself (a self-deploy drain or the /tmp guard
     deferred its dispatch): if it has no outcome yet, it is a fleet fault and not charged. Never raises."""

@@ -115,6 +115,40 @@ class ProcessPlanApprovalTest(unittest.TestCase):
             outcome = epic.process_plan_approval("owner/repo", 42)
         return outcome, create, comment, wait_on
 
+    def test_two_approvals_at_once_file_the_milestones_once(self, phase):
+        # fleet-dashboard#107: two deferred approvals were redelivered together and each filed a full set.
+        import os
+        import tempfile
+        import threading
+        import time
+
+        filed = threading.Event()
+        phase.side_effect = lambda *a: None if filed.is_set() else epic.PHASE_PLAN
+
+        def create(*a, **k):
+            time.sleep(0.2)  # both approvals have passed the state check by now, without the lease
+            return [101, 102]
+
+        def wait_on(*a, **k):
+            filed.set()
+            return True
+
+        outcomes = []
+        with tempfile.TemporaryDirectory() as state, patch.dict(os.environ, {"FLEET_STATE_DIR": state}), \
+                patch("consumer.epic.current_issue_labels", return_value=PLAN_LABELS), \
+                patch("consumer.epic.find_latest_plan_comment", return_value=SAMPLE_PLAN), \
+                patch("consumer.epic.create_milestone_issues", side_effect=create) as created, \
+                patch("consumer.epic.post_issue_comment"), patch("consumer.epic._issue_text", return_value=""), \
+                patch("consumer.waiting.wait_on", side_effect=wait_on):
+            threads = [threading.Thread(target=lambda: outcomes.append(epic.process_plan_approval("owner/repo", 42)))
+                       for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(created.call_count, 1, outcomes)
+        self.assertEqual(sum("not at the plan decision" in o for o in outcomes), 1, outcomes)
+
     def test_an_epic_that_is_not_at_the_plan_decision_is_ignored(self, phase):
         # A repeated approval on an epic that has moved on (`waiting`) must never re-create milestones.
         outcome, create, _, wait_on = self._run(labels={"epic", "waiting"})
@@ -414,6 +448,7 @@ class CheckEpicCompletionTest(unittest.TestCase):
 class FileGapMilestoneTest(unittest.TestCase):
     def test_a_gap_becomes_a_milestone_the_epic_waits_on(self):
         with patch("consumer.epic.create_milestone_issues", return_value=[205]) as create, \
+                patch("consumer.epic.find_latest_plan_comment", return_value=None), \
                 patch("consumer.epic.post_issue_comment", return_value=True) as comment, \
                 patch("consumer.waiting.wait_on", return_value=True) as wait_on:
             outcome = epic.file_gap_milestone("owner/repo", 42, "Epic #42 gap: X", "body", "The closer")
@@ -424,6 +459,7 @@ class FileGapMilestoneTest(unittest.TestCase):
 
     def test_a_failed_filing_leaves_the_epic_untouched(self):
         with patch("consumer.epic.create_milestone_issues", return_value=[]), \
+                patch("consumer.epic.find_latest_plan_comment", return_value=None), \
                 patch("consumer.waiting.wait_on") as wait_on:
             outcome = epic.file_gap_milestone("owner/repo", 42, "t", "b", "The closer")
         wait_on.assert_not_called()

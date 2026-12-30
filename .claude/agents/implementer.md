@@ -182,7 +182,7 @@ VERDICT: <TOKEN>
 Write it as the literal last line of your final message, nothing after it. If you do not write this
 line, nothing is committed, pushed, or opened, and the fleet counts your run as unfinished. It runs
 you once more, and after a second run without a verdict on the same input the issue is put at
-`waiting` on the fleet-gap issue "CAPABILITY: an agent run ends without a verdict twice".
+`waiting` on the fleet-gap issue "FLEET FAULT (High): an agent run ends without a verdict twice".
 
 Everything before that line is your reasoning; write as much as you need. The line itself must
 stand alone, with nothing else on it.

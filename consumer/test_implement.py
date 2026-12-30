@@ -801,7 +801,7 @@ class PrePushHookRetryTest(unittest.TestCase):
         mock_state.assert_not_called()
         mock_comment.assert_not_called()
         body = failed.call_args.args[4]
-        self.assertNotIn("Blocker class: CAPABILITY", body)
+        self.assertNotIn("Blocker class: FLEET FAULT", body)
         self.assertIn("pyright FAIL", body)
 
     @patch("consumer.escalate.file_capability_gap")

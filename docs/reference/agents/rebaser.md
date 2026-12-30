@@ -6,7 +6,8 @@ Resolves a real merge conflict between a PR branch and its base.
 
 **Description.** Resolves a real git merge conflict between a PR branch and its base -- the ONLY agent in this pipeline that decides which side of two genuinely conflicting changes is correct. Given the conflicted files (with real conflict markers) and both sides' intent. Does NOT commit or push -- a separate, deterministic step does that, and additionally refuses to trust a RESOLVED claim if any conflict marker survives. NOT for anything beyond resolving exactly the listed conflicts.
 
-- **Model:** `sonnet`
+- **Model:** `opus`
+- **Effort level:** `high`
 - **Tools:** Read, Grep, Glob, Bash, Edit, Write
 - **Brief:** `.claude/agents/rebaser.md`
 - **Permissions:** `.claude/settings/rebaser.settings.json` (36 denied patterns, 0 allowed)

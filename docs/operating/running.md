@@ -78,7 +78,9 @@ decision issue in its own repo and reuses it.
 
 With `[aws] dashboard_bucket` set, the current pause and the hits of the last 7 days are also
 [published to that bucket](install.md#publishing-the-usage-limit-status). A failed write is logged
-(`usage-limit: could not publish`) and holds nothing up.
+(`usage-limit: could not publish`) and holds nothing up. The poller also publishes `fleet-metrics.json` there once an
+hour (see the same section): a failed upload is logged as `fleet-metrics: could not publish` and holds nothing up.
+Without a bucket, `fleet-metrics.json` is still written to the state directory every hour.
 
 ## Self-deploy
 

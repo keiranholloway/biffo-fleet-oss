@@ -500,7 +500,7 @@ class OtherFleetStepTest(_Fleet):
             "consumer.capability_gap.is_fleet_capability_issue", return_value=True
         )
         waiting._triage_stateless(("o/r", 5))
-        self.assert_no_options("a fleet CAPABILITY issue other items wait on")
+        self.assert_no_options("a fleet fault issue other items wait on")
 
 
 if __name__ == "__main__":

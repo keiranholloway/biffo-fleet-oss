@@ -18,7 +18,8 @@ STUB_CLAUDE = """#!/bin/sh
 # stub `claude`: records its argv and cwd as the agent's --output-format json result
 python3 - "$@" <<'PY'
 import json, os, sys
-print(json.dumps({"result": "stub ran\\nVERDICT: DONE", "argv": sys.argv[1:], "cwd": os.getcwd()}))
+print(json.dumps({"result": "stub ran\\nVERDICT: DONE", "argv": sys.argv[1:], "cwd": os.getcwd(),
+                  "no_background": os.environ.get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")}))
 PY
 """
 
@@ -38,7 +39,7 @@ class ManifestTest(unittest.TestCase):
 
     def test_python_and_dependencies(self):
         project = self.meta["project"]
-        self.assertEqual(project["requires-python"], ">=3.11")
+        self.assertEqual(project["requires-python"], ">=3.13")
         self.assertEqual(sorted(d.lower() for d in project["dependencies"]), ["boto3", "pyyaml"])
 
     def test_console_script_and_package_data(self):
@@ -94,7 +95,20 @@ class RunnerTest(unittest.TestCase):
         home = runner.agent_home()
         for agent in runner.AGENTS:
             self.assertTrue((home / ".claude" / "agents" / f"{agent}.md").is_file(), agent)
-            self.assertTrue((home / ".claude" / "settings" / f"{agent}.settings.json").is_file(), agent)
+            packaged = home / ".claude" / "settings" / f"{agent}.settings.json"
+            self.assertTrue(packaged.is_file(), agent)
+            source = REPO / ".claude" / "settings" / f"{agent}.settings.json"
+            self.assertEqual(json.loads(packaged.read_text()).get("effortLevel"),
+                             json.loads(source.read_text()).get("effortLevel"), agent)
+
+    def test_every_agent_pins_its_model_in_frontmatter(self):
+        opus = {"planner", "decider", "rebaser"}
+        self.assertEqual(len(runner.AGENTS), 9)
+        for agent in runner.AGENTS:
+            text = (runner.agent_home() / ".claude" / "agents" / f"{agent}.md").read_text()
+            front = text.split("---")[1]
+            models = [ln.split(":", 1)[1].strip() for ln in front.splitlines() if ln.startswith("model:")]
+            self.assertEqual(models, ["opus" if agent in opus else "sonnet"], agent)
 
     def test_clone_layout_uses_the_clone_root(self):
         self.assertEqual(runner.agent_home(), REPO)
@@ -115,6 +129,19 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(settings.is_file())
         self.assertEqual(argv[argv.index("--add-dir") + 1], str(self.subject))
         self.assertEqual(Path(seen["cwd"]).resolve(), runner.agent_home().resolve())
+
+    def test_every_agent_runs_without_background_commands(self):
+        """A verifier started a background watcher and ended its turn to wait for it, leaving no record."""
+        env = stub_env(self.tmp)
+        env.pop("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            for agent in runner.AGENTS:
+                with self.subTest(agent=agent):
+                    self.assertEqual(runner.run_agent(agent, "b", str(self.out), str(self.subject)), 0)
+                    seen = json.loads(self.out.read_text())
+                    self.assertEqual(seen["no_background"], "1")
+                    prompt = seen["argv"][seen["argv"].index("--append-system-prompt") + 1]
+                    self.assertIn("Never end it to wait", prompt)
 
     def test_agent_dispatched_through_the_dispatcher_with_a_stub_claude(self):
         args = [sys.executable, "-m", "consumer.runner", "prosecutor", "judge", str(self.out), str(self.subject)]

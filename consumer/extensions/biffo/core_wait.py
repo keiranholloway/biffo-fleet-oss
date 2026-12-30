@@ -9,6 +9,7 @@ import json
 import re
 
 from consumer import config as _config
+from consumer import intake, just_filed
 from consumer.branding import PRODUCT_NAME
 from consumer import waiting as w
 from consumer.reads import COULD_NOT_READ
@@ -187,10 +188,29 @@ def _core_upgrade_target(repo: str):
     return (repo, int(pr)) if pr is not None else None
 
 
-def _file_staleness_issue(repo: str) -> int | None:
-    result = w._gh(repo, ["issue", "create", "--repo", repo, "--title",
-                          f"core staleness: {repo.split('/')[-1]} is behind biffo-template", "--body",
-                          f"{STALENESS_BODY}\n\n(via {PRODUCT_NAME})"])
+def _file_staleness_issue(repo: str):
+    """The repo's open core-staleness issue, filed when it has none: one per repo. The lookup and the create are one
+    step under a per-repo lease, so callers that each saw none do not each file one. None when the create failed;
+    COULD_NOT_READ when the lookup failed (nothing is filed)."""
+    from consumer.extensions.biffo import core_upgrade
+
+    key = core_upgrade.staleness_key(repo)
+    with just_filed.hold(key):
+        stale = core_upgrade.open_staleness_issue(repo)
+        if stale is not None:  # one is open, or COULD_NOT_READ
+            return stale
+        number = _create_staleness_issue(repo)
+        if number is not None:
+            just_filed.record(key, number)
+            w.log(f"waiting: {repo} opened core-staleness issue #{number}")
+        return number
+
+
+def _create_staleness_issue(repo: str) -> int | None:
+    result = w._gh(repo, intake.create_args(repo, [
+        "issue", "create", "--repo", repo, "--title",
+        f"core staleness: {repo.split('/')[-1]} is behind biffo-template", "--body",
+        f"{STALENESS_BODY}\n\n(via {PRODUCT_NAME})"]))
     if result is None or result.returncode != 0:
         return None
     m = re.search(r"/issues/(\d+)", result.stdout or "")
@@ -262,9 +282,9 @@ def _core_wait(item, rec: dict, unmet: list[Target]) -> str:
                 current = None
             elif current is None:
                 number = _file_staleness_issue(item.repo)
-                current = (item.repo, number) if number is not None else None
+                current = None if number is COULD_NOT_READ or number is None else (item.repo, number)
                 if current is not None:
-                    w.log(f"waiting: {item.repo}#{item.number} opened core-staleness issue #{number} for {note}")
+                    w.log(f"waiting: {item.repo}#{item.number} needs core-staleness issue #{number} for {note}")
             if current is not None and current != (item.repo, item.number) and current not in rec.get("targets", []):
                 w.wait_on(item, [current], rec.get("reason", ""), keep_state=True)
         return note

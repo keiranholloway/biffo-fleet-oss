@@ -80,7 +80,7 @@ class WaitingOnThisIssueTest(unittest.TestCase):
         self.assertIsNone(closure.live_instance_gate(body, REPO))
 
     def test_precondition_gap_does_not_wait_for_its_waiter_to_close(self):
-        self.assertIsNotNone(precondition._file_gap(Item("a/b", 337), "CAPABILITY: x", "boom"))
+        self.assertIsNotNone(precondition._file_gap(Item("a/b", 337), "FLEET FAULT (Standard): x", "boom"))
         self.assert_does_not_gate("waits on this until it closes")
 
     def test_fault_gap_does_not_wait_for_the_deferred_item_to_close(self):

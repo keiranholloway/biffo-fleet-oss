@@ -37,7 +37,7 @@ def is_bot_login(login, user_type, bot_logins=()) -> bool:
     return user_type == "Bot" or login.endswith("[bot]") or login in set(bot_logins or ())
 
 
-def should_forward(event_type, payload, bot_logins=()) -> tuple[bool, str]:
+def should_forward(event_type, payload, bot_logins=(), intake_label="") -> tuple[bool, str]:
     """Returns (forward, reason). reason is e.g. 'workflow_run/in_progress' when dropping."""
     payload = payload if isinstance(payload, dict) else {}
     action = payload.get("action")
@@ -72,6 +72,7 @@ def should_forward(event_type, payload, bot_logins=()) -> tuple[bool, str]:
         if action not in ISSUE_HANDLED_ACTIONS:
             return False, tag
         label = (payload.get("label") or {}).get("name") or ""
-        if action == "labeled" and label not in LABELED_TRIGGERS:
+        intake = bool(intake_label) and label.casefold() == intake_label.casefold()
+        if action == "labeled" and label not in LABELED_TRIGGERS and not intake:
             return False, f"{tag}/{label}"
     return True, "forward"

@@ -108,6 +108,26 @@ def leaky_tempdirs(src: str) -> list[str]:
     return bad
 
 
+def unguarded_check_pass_loops(src: str) -> bool:
+    """True when a test module runs the real poll._check_pass_loop() without stopping the daemon thread that
+    fleet_metrics.start_publish_if_due() starts (it writes under FLEET_STATE_DIR and outlives the test's temp dir)."""
+    runs_it = any(_is_call_to(n, "_check_pass_loop") for n in ast.walk(ast.parse(src)))
+    return runs_it and "start_publish_if_due" not in src and "fleet_metrics.threading.Thread" not in src
+
+
+class PublishThreadGuardTest(unittest.TestCase):
+    def test_no_test_runs_the_check_pass_with_a_live_publish_thread(self):
+        bad = [p.name for p in sorted(Path(__file__).parent.glob("test_*.py"))
+               if p.name != Path(__file__).name and unguarded_check_pass_loops(p.read_text())]
+        self.assertEqual(bad, [], "runs poll._check_pass_loop() without patching fleet_metrics.start_publish_if_due")
+
+    def test_the_guard_flags_an_unpatched_loop(self):
+        self.assertTrue(unguarded_check_pass_loops("def t():\n    poll._check_pass_loop()\n"))
+        self.assertFalse(unguarded_check_pass_loops(
+            "def t():\n    patch('consumer.fleet_metrics.start_publish_if_due')\n    poll._check_pass_loop()\n"))
+        self.assertFalse(unguarded_check_pass_loops("def t():\n    patch.object(poll, '_check_pass_loop')\n"))
+
+
 class MkdtempLintTest(unittest.TestCase):
     def test_every_mkdtemp_in_tests_is_removed(self):
         bad = []

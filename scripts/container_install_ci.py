@@ -289,6 +289,8 @@ def follow(host, guide: str) -> None:
     first.say("acme")
     first.wait_for("open http://127.0.0.1:")
     approve_app(host.host_port())
+    first.wait_for("Only pick up issues with this label")
+    first.say("")
     first.wait_for("Repos to enable")
     first.say("1")
     code = first.finish()

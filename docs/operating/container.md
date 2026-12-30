@@ -10,13 +10,13 @@ Claude login or Anthropic API key. The container needs neither the Docker socket
 
 ## Install
 
-Pull the released image and give it the short name the commands below use. `OWNER/REPO` is the
-GitHub repository that publishes it, in lower case; use a version such as `:1.2.3` instead of
-`:latest` to choose one. The published image is for `linux/amd64`.
+Pull the released image and give it the short name the commands below use. Use a version such as
+`:0.1.0` instead of `:latest` to choose one. The published image is for `linux/amd64`. A fork
+publishes under its own name, `ghcr.io/<its owner>/<its repo>` in lower case.
 
 ```sh
-docker pull ghcr.io/OWNER/REPO:latest
-docker tag ghcr.io/OWNER/REPO:latest biffo-fleet
+docker pull ghcr.io/keiranholloway/biffo-fleet-oss:latest
+docker tag ghcr.io/keiranholloway/biffo-fleet-oss:latest biffo-fleet
 ```
 
 Where there is no published image, or on another architecture, build it from a source checkout:
@@ -50,19 +50,26 @@ docker build -t biffo-fleet .
     docker run -it --rm -p 127.0.0.1:8765:8765 -v biffo-fleet-data:/data biffo-fleet setup --bind 0.0.0.0
     ```
 
-    `setup` asks for your GitHub login, then does these steps:
+    `setup` asks for your GitHub login, checks that it exists on GitHub, then does these steps:
 
-    1. Creates the GitHub App: open `http://127.0.0.1:8765/` in a browser and approve it. (With no
+    1. Creates the GitHub App: open `http://127.0.0.1:8765/` in a browser and approve it. This is
+       a new, private App that you own, separate from any App you already have; creating it is
+       expected, so approve it. The fleet needs its own App for its identity (what it acts as on
+       GitHub), for its tokens (short-lived, scoped to the repos you enable), and for the App's
+       delivery log, which the no-AWS event source reads to see new events. (With no
        way to reach the port, use the
        [pasted code](install.md#over-ssh-or-in-a-container).) Add `--org <org>` to create the App
        under an organisation.
     2. Prints the App's installation page and waits until you have installed it.
-    3. Lists the repos the App can see, enables the ones you choose and creates their labels.
-    4. Runs `doctor`. If a check fails, apply the printed fix and run the same command again.
+    3. Asks "Only pick up issues with this label" (blank = every new issue; `--intake-label` answers
+       it). See [Label-only intake](#label-only-intake).
+    4. Lists the repos the App can see, enables the ones you choose and creates their labels.
+    5. Runs `doctor`. If a check fails, apply the printed fix and run the same command again.
 
     It selects the no-AWS event source, and skips the service step: there is no systemd in a
     container. Running it again on the same volume resumes an interrupted run, and changes nothing
-    on a finished one.
+    on a finished one. A re-run keeps the login already saved and does not ask again: see
+    [Correcting the owner login](#correcting-the-owner-login).
 
 4. **Start the poller.** It runs in the foreground of the container; `-d` detaches the container.
 
@@ -71,15 +78,49 @@ docker build -t biffo-fleet .
     docker logs -f biffo-fleet
     ```
 
-5. **Open a test issue** in the enabled repo and add the `ready` label.
+5. **Open a test issue** in the enabled repo and add the `ready` label (if you chose an intake label,
+   add that one instead).
 
-To enable another repo later, then restart so every part of the poller sees it:
+To enable another repo later, first add it to the App's installation on GitHub if that covers only
+selected repositories. Then onboard it and restart so every part of the poller sees it:
 
 ```sh
 docker exec biffo-fleet biffo-fleet onboard acme/gadgets
 docker restart biffo-fleet
 ```
 
+
+## Label-only intake
+
+The fleet can work only the issues that carry a label you choose. Choose it when `setup` asks, or add
+`--intake-label biffo-fleet` to the `setup` command in step 3.
+
+To turn it on for an existing install, [upgrade](#upgrading) to an image that has it, then run `setup`
+again on the same volume:
+
+```sh
+docker run -it --rm -v biffo-fleet-data:/data biffo-fleet setup --intake-label biffo-fleet
+```
+
+This saves the label, creates it in every enabled repo and runs `doctor`; the running poller reads the
+new config without a restart. `--intake-label ''` turns the filter off again. The image uses the
+delivery-log source, so there is no Terraform variable to set (on an AWS edge it is `intake_label`; see
+[Installing](install.md#label-only-intake)).
+
+[Working with the fleet](../working/index.md#label-only-intake) says what starts work, which pull requests
+are worked and what the limits are. The label is an intake filter, **not a security boundary**: anyone who
+can add it can start work ([Security model](../security/index.md#the-intake-label)).
+
+## Correcting the owner login
+
+`setup` saves your login in `[owners] logins` and does not ask for it again. Comments from logins
+not listed there are not treated as the owner's. To correct it, set it in the volume's config (the
+image has no text editor), then restart the poller if it is running:
+
+```sh
+docker run --rm -v biffo-fleet-data:/data --entrypoint sed biffo-fleet -i 's/^logins = .*/logins = ["YOUR-LOGIN"]/' /data/.config/biffo-fleet/config.toml
+docker restart biffo-fleet
+```
 ## Memory limit
 
 On a systemd host the agents run in a memory-capped slice. A container has no systemd, so the poller

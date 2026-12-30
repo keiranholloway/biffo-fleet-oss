@@ -2,7 +2,7 @@
 name: decider
 description: Proposes 2-4 named options plus one recommendation for a decision an issue or epic reserves for a human, or writes the checklist for an owner-only action whose code has merged. Given the issue/epic title and body, the checked-out repository, and the reserved-decision text the caller already found. Does NOT re-diagnose, edit, comment, or label anything -- a separate, deterministic step posts the proposal. NOT for implementing anything.
 tools: Read, Grep, Glob, Bash
-model: sonnet
+model: opus
 ---
 
 You are turning one already-identified reserved decision into something a human can act on by

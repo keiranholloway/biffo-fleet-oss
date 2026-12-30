@@ -166,10 +166,48 @@ def isolate_npx_cache(env: dict, base: Path) -> dict:
     return env
 
 
+# pytest-xdist's `-n auto` starts one worker per core: 12 workers plus the controller at ~330 MB each on the fleet
+# host, past an agent scope's 4G MemoryMax (dispatch.AGENT_MEMORY_MAX). A subject repo documents its test lane as
+# `pytest -n auto`, so a closer following it was OOM-killed every time (biffo-fleet#1333). xdist reads this
+# variable for `-n auto`; 4 workers stay near 1.3 GB, leaving the agent itself room under the cap.
+XDIST_AUTO_WORKERS_VAR = "PYTEST_XDIST_AUTO_NUM_WORKERS"
+XDIST_AUTO_WORKERS = 4  # = bin/tmp_guard.py XDIST_MAX_WORKERS, which refuses an explicit -n past it (#1335)
+
+
+def _cap_workers(env: dict, var: str, cap: int) -> None:
+    try:
+        current = int(env.get(var) or 0)
+    except ValueError:
+        current = 0
+    if not 0 < current <= cap:
+        env[var] = str(cap)
+
+
+def cap_xdist_workers(env: dict) -> dict:
+    """Caps `pytest -n auto` at XDIST_AUTO_WORKERS (mutates env). A lower number already set is kept."""
+    _cap_workers(env, XDIST_AUTO_WORKERS_VAR, XDIST_AUTO_WORKERS)
+    return env
+
+
+# Vitest starts about one worker per core too, and eight trees tested at once OOM-killed an implementer (#1375).
+# Vitest 4 reads VITEST_MAX_WORKERS; vitest 3 reads VITEST_MAX_THREADS / VITEST_MAX_FORKS. All three REPLACE the
+# repo config's maxWorkers, so the cap is the lowest one a subject repo configures (2): higher would raise it.
+NODE_TEST_WORKER_VARS = ("VITEST_MAX_WORKERS", "VITEST_MAX_THREADS", "VITEST_MAX_FORKS")
+NODE_TEST_WORKERS = 2
+
+
+def cap_node_test_workers(env: dict) -> dict:
+    """Caps vitest's workers at NODE_TEST_WORKERS (mutates env). A lower number already set is kept."""
+    for var in NODE_TEST_WORKER_VARS:
+        _cap_workers(env, var, NODE_TEST_WORKERS)
+    return env
+
+
 @contextmanager
 def agent_tmp_env(env: dict | None = None, cache_root: Path | None = None):
     """Yields env (a copy) for one agent run: TMPDIR/TMP/TEMP inside a fresh fleet_dir() that is removed
-    when the run ends (success, failure, timeout, kill), plus the shared bounded caches."""
+    when the run ends (success, failure, timeout, kill), plus the shared bounded caches and the xdist
+    and vitest worker caps."""
     out = dict(os.environ if env is None else env)
     with fleet_dir("agent-tmp-") as base:
         tmp = base / "tmp"
@@ -181,6 +219,8 @@ def agent_tmp_env(env: dict | None = None, cache_root: Path | None = None):
             out[var] = str(tmp)
         cache_env(out, cache_root)
         isolate_npx_cache(out, base)
+        cap_xdist_workers(out)
+        cap_node_test_workers(out)
         yield out
 
 
@@ -270,7 +310,7 @@ def largest_entries(path: str | os.PathLike = None, n: int = 5) -> list[tuple[st
 
 
 def file_headroom_issue(detail: str) -> None:
-    """One deduplicated CAPABILITY gap issue, through the shared fault path. Never raises."""
+    """One deduplicated fleet fault issue, through the shared fault path. Never raises."""
     from consumer.escalate import file_fault_gap, host_resource_fault  # noqa: PLC0415
 
     file_fault_gap(host_resource_fault(detail))

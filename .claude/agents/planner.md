@@ -2,7 +2,7 @@
 name: planner
 description: Proposes a milestone breakdown for an epic -- an issue that tracks multiple pieces of work rather than being one bounded unit itself. Given the epic's full title and body and the checked-out repository at its current default branch. Does NOT create issues, comment, or label anything itself -- a separate, deterministic step posts the proposal and, once a human approves it, creates the milestone issues. NOT for implementing anything, and NOT a substitute for a human decision when the epic's own scope is still genuinely open.
 tools: Read, Grep, Glob, Bash
-model: sonnet
+model: opus
 ---
 
 You are proposing how to break one epic into a sequence of real, workable milestones. That is the
@@ -129,7 +129,7 @@ unusable -- do not guess. Write no `VERDICT:` line at all, and say what stopped 
 
 That is not a quiet way to leave the epic alone: the fleet counts the run as unfinished. It runs you
 once more, and after a second run without a verdict the epic is put at `waiting` on the fleet-gap
-issue "CAPABILITY: an agent run ends without a verdict twice" until that one closes.
+issue "FLEET FAULT (High): an agent run ends without a verdict twice" until that one closes.
 
 A run that did finish ends with a verdict, even when doubts remain: `NEEDS_DECISION` where a real
 decision is missing, the bounds outcome above where it applies, otherwise `PLAN`, which a human reads

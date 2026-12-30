@@ -21,7 +21,7 @@ variable "bot_logins" {
 }
 
 variable "dashboard_bucket" {
-  description = "Existing S3 bucket the consumer publishes fleet-status.json to ([aws] dashboard_bucket in config.toml). Empty grants no S3 access; this module creates no bucket."
+  description = "Existing S3 bucket the consumer publishes fleet-status.json and fleet-metrics.json to ([aws] dashboard_bucket in config.toml). Empty grants no S3 access; this module creates no bucket."
   type        = string
   default     = ""
   nullable    = false
@@ -31,4 +31,10 @@ variable "message_retention_seconds" {
   description = "How long an unconsumed delivery stays in the queue."
   type        = number
   default     = 345600
+}
+
+variable "intake_label" {
+  description = "The `[intake] label` from config.toml, so the forwarder passes on the event that adds it. Empty (default): no intake label."
+  type        = string
+  default     = ""
 }

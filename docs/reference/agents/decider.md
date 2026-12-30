@@ -6,7 +6,8 @@ Proposes 2-4 options and a recommendation for a decision reserved for a person.
 
 **Description.** Proposes 2-4 named options plus one recommendation for a decision an issue or epic reserves for a human, or writes the checklist for an owner-only action whose code has merged. Given the issue/epic title and body, the checked-out repository, and the reserved-decision text the caller already found. Does NOT re-diagnose, edit, comment, or label anything -- a separate, deterministic step posts the proposal. NOT for implementing anything.
 
-- **Model:** `sonnet`
+- **Model:** `opus`
+- **Effort level:** `high`
 - **Tools:** Read, Grep, Glob, Bash
 - **Brief:** `.claude/agents/decider.md`
 - **Permissions:** `.claude/settings/decider.settings.json` (39 denied patterns, 0 allowed)

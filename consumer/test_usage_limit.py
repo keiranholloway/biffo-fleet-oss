@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -280,6 +281,14 @@ class PublishStatusTest(StateDir):
         self.config = self.patched("consumer.config.get", return_value=self.configured)
         self.s3 = MagicMock()
         self.patched("consumer.usage_limit._s3_client", return_value=self.s3)
+        # The real check pass starts fleet-metrics' publish on a daemon thread that writes under FLEET_STATE_DIR; one
+        # that outlives the test races the temp dir's removal (ENOTEMPTY). These tests are about the status object.
+        self.start_publish = self.patched("consumer.fleet_metrics.start_publish_if_due")
+        self.addCleanup(self.assert_no_publish_thread)
+
+    def assert_no_publish_thread(self):
+        alive = [t.name for t in threading.enumerate() if t.name == "fleet-metrics" and t.is_alive()]
+        self.assertEqual(alive, [], "a fleet-metrics publish thread outlived the test")
 
     def written(self):
         return [json.loads(c.kwargs["Body"]) for c in self.s3.put_object.call_args_list]
@@ -320,8 +329,8 @@ class PublishStatusTest(StateDir):
         usage_limit.record_hit(usage_limit.Limit(MESSAGE, now + timedelta(hours=1)), now)
         usage_limit.take_resume(now + timedelta(hours=1, minutes=2))
         self.assertEqual(self.written(), [
-            {"paused": True, "reset_at": "2026-12-03T19:30:00+00:00", "hits_last_7_days": 1},
-            {"paused": False, "reset_at": None, "hits_last_7_days": 1}])
+            {"paused": True, "reset_at": "2026-12-03T19:30:00+00:00", "hits_last_7_days": 1, "login_lost": False},
+            {"paused": False, "reset_at": None, "hits_last_7_days": 1, "login_lost": False}])
         for call in self.s3.put_object.call_args_list:
             self.assertEqual((call.kwargs["Bucket"], call.kwargs["Key"]), ("zz-dashboard", "fleet-status.json"))
             self.assertEqual(call.kwargs["ContentType"], "application/json")
@@ -338,21 +347,21 @@ class PublishStatusTest(StateDir):
         self.pause_at(again, again + timedelta(hours=1))  # the first run after the resume hits it again
         self.assertEqual(len(self.written()), 4)
         self.assertEqual(self.written()[-1],
-                         {"paused": True, "reset_at": "2026-12-03T21:33:00+00:00", "hits_last_7_days": 2})
+                         {"paused": True, "reset_at": "2026-12-03T21:33:00+00:00", "hits_last_7_days": 2, "login_lost": False})
 
     def pause_at(self, now, reset):
         usage_limit.record_hit(usage_limit.Limit(MESSAGE, reset), now)
 
     def test_the_poller_writes_it_at_start(self):
         self.start_poller()
-        self.assertEqual(self.written(), [{"paused": False, "reset_at": None, "hits_last_7_days": 0}])
+        self.assertEqual(self.written(), [{"paused": False, "reset_at": None, "hits_last_7_days": 0, "login_lost": False}])
 
     def test_the_check_pass_writes_it_so_the_seven_day_count_stays_current(self):
         old = datetime.now(UTC) - timedelta(days=8)
         usage_limit.record_hit(usage_limit.Limit(MESSAGE, old + timedelta(hours=1)), old)
         self.s3.reset_mock()
         self.check_pass_once()
-        self.assertEqual(self.written(), [{"paused": False, "reset_at": None, "hits_last_7_days": 0}])
+        self.assertEqual(self.written(), [{"paused": False, "reset_at": None, "hits_last_7_days": 0, "login_lost": False}])
 
     def test_nothing_is_written_when_no_bucket_is_configured(self):
         self.config.return_value = replace(self.configured, dashboard_bucket="")
@@ -413,7 +422,7 @@ class PublishStatusTest(StateDir):
 class TerraformPublishGrantTest(unittest.TestCase):
     """CI validates the module; this holds the grant to the one key the poller writes."""
 
-    def test_the_consumer_policy_may_put_only_the_status_object_and_only_with_a_bucket(self):
+    def test_the_consumer_policy_may_put_only_the_two_published_objects_and_only_with_a_bucket(self):
         module = Path(__file__).resolve().parent.parent / "deploy" / "terraform"
         main = (module / "main.tf").read_text()
         policy = main[main.index('data "aws_iam_policy_document" "consumer"'):
@@ -421,8 +430,10 @@ class TerraformPublishGrantTest(unittest.TestCase):
         self.assertEqual(main.count('"s3:'), 1)
         grant = policy[policy.index('dynamic "statement"'):]
         self.assertIn('for_each = var.dashboard_bucket == "" ? [] : [var.dashboard_bucket]', grant)
-        self.assertIn('actions   = ["s3:PutObject"]', grant)
-        self.assertIn(f'resources = ["arn:aws:s3:::${{statement.value}}/{usage_limit.STATUS_KEY}"]', grant)
+        self.assertIn('actions = ["s3:PutObject"]', grant)
+        self.assertIn(f'"arn:aws:s3:::${{statement.value}}/{usage_limit.STATUS_KEY}",', grant)
+        self.assertIn('"arn:aws:s3:::${statement.value}/fleet-metrics.json",', grant)
+        self.assertEqual(grant.count("arn:aws:s3:::"), 2)
         variables = (module / "variables.tf").read_text()
         declared = variables[variables.index('variable "dashboard_bucket"'):]
         self.assertIn('default     = ""', declared[:declared.index("\n}")])

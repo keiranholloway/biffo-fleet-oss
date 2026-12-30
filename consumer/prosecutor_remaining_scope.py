@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 
+from consumer import intake
 from consumer.credentials import env_for
 from consumer.filing_failure import preserve_failed_filing
 from consumer.owner_comments import fetch_raw_comments, fleet_bodies, trusted_issues
@@ -101,12 +102,13 @@ def fork_marker(parent: int | None, digest: str) -> str:
 
 def find_existing_fork(repo_full_name: str, title: str, digest: str):
     """An OPEN issue in the repo carrying the same remainder hash (any parent; the fleet's own issues
-    only) or the same normalised title (the fleet's or an owner's). None when nothing matches. COULD_NOT_READ when
+    only) or the same normalised title (the fleet's or an owner's). One without the intake label never matches
+    (intake.may_work_issue()). None when nothing matches. COULD_NOT_READ when
     the search fails: never "no fork", which files the same remainder a second time. Callers file nothing."""
     try:
         result = _run(
             ["gh", "issue", "list", "--repo", repo_full_name, "--state", "open", "--limit", "200",
-             "--json", "number,title,body,author"],
+             "--json", "number,title,body,author,labels"],
             env=env_for(repo_full_name),
         )
     except (RuntimeError, OSError, subprocess.SubprocessError):  # no token for the owner, gh not runnable
@@ -123,7 +125,8 @@ def find_existing_fork(repo_full_name: str, title: str, digest: str):
     for issue in trusted_issues(issues, owners=True):
         m = FORK_MARKER_RE.search(issue.get("body") or "")
         marked = m is not None and m.group(2) == digest and bool(trusted_issues([issue]))
-        if marked or normalise_title(issue.get("title") or "") == want:
+        if (marked or normalise_title(issue.get("title") or "") == want) \
+                and intake.may_work_issue(repo_full_name, issue["number"], issue.get("labels") or []) is True:
             return issue["number"]
     return None
 
@@ -244,7 +247,8 @@ def file_scope_issue(repo_full_name: str, pr_number: int, title: str, body: str,
         prefix += f"\n\nOriginal claim:\n\n{quoted}"
     full_body = f"{prefix}\n\n{body}\n\n{fork_marker(parent_issue, remainder_hash(title, body))}"
     result = _run(
-        ["gh", "issue", "create", "--repo", repo_full_name, "--title", title, "--body", full_body],
+        intake.create_args(repo_full_name, ["gh", "issue", "create", "--repo", repo_full_name, "--title", title,
+                                            "--body", full_body]),
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
@@ -313,17 +317,23 @@ def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, ful
                 and _LIVE_SIGNALS.search(own_scope_text(parent_body)):
             kind = KIND_LIVE
         if kind != KIND_CODE:
-            recorded = (record_pending(repo_full_name, parent_issue, kind, title, body, digest)
-                        if parent_issue is not None else False)
-            if recorded is COULD_NOT_READ:
-                notes.append(f"{kind} remainder {title!r}: not recorded, #{parent_issue}'s comments could not be read")
+            allowed = intake.may_work_issue(repo_full_name, parent_issue) if parent_issue is not None else True
+            if allowed is COULD_NOT_READ:
+                notes.append(f"{kind} remainder {title!r}: not recorded, #{parent_issue}'s labels could not be read")
                 unread.append(title)
-            elif recorded:
-                notes.append(f"{kind} remainder {title!r}: recorded as Pending on #{parent_issue}, not forked")
-                pending.append(title)
-            else:
-                notes.append(f"{kind} remainder {title!r}: not forked (no parent issue to record on, or comment failed)")
-            continue
+                continue
+            if allowed:  # a parent without the intake label is left alone: the remainder is filed as its own issue
+                recorded = (record_pending(repo_full_name, parent_issue, kind, title, body, digest)
+                            if parent_issue is not None else False)
+                if recorded is COULD_NOT_READ:
+                    notes.append(f"{kind} remainder {title!r}: not recorded, #{parent_issue}'s comments could not be read")
+                    unread.append(title)
+                elif recorded:
+                    notes.append(f"{kind} remainder {title!r}: recorded as Pending on #{parent_issue}, not forked")
+                    pending.append(title)
+                else:
+                    notes.append(f"{kind} remainder {title!r}: not forked (no parent issue to record on, or comment failed)")
+                continue
         if parent_body and is_fork_of_fork(parent_body, title, body, digest):
             msg = f"LOOP refused: fork of fork #{parent_issue} would carry the same remainder {title!r}"
             print(msg, flush=True)

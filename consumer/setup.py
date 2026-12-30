@@ -1,7 +1,7 @@
 """`biffo-fleet setup`: one guided, resumable command over `init`, `onboard`, `doctor` and `service install`.
 
-The steps: create the App, wait for the operator to install it, choose repos among those the App can see,
-create their labels and enable them, run `doctor`, offer the systemd service. Nothing records progress:
+The steps: create the App, wait for the operator to install it, ask for the intake label, choose repos among those the
+App can see, create their labels and enable them, run `doctor`, offer the systemd service. Nothing records progress:
 every step is skipped when the real state (the config and key, the App's installations, the enabled list,
 the repos' labels, the unit files) shows it is done, so an interrupted run resumes where it stopped and a
 finished one changes nothing.
@@ -22,6 +22,9 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,15 +94,8 @@ def visible_repos() -> list[tuple[str, bool]]:
 
     found: dict[str, bool] = {}
     for owner in sorted(gh_app.discover_installations(force=True)):
-        token = gh_app.installation_token(owner)
-        page = 1
-        while True:
-            rows = gh_app._api(f"/installation/repositories?per_page=100&page={page}", token)["repositories"]
-            for row in rows:
-                found[row["full_name"]] = row.get("private") is True  # unknown counts as public: it warns
-            if len(rows) < 100:
-                break
-            page += 1
+        for row in onboard.installation_repos(owner):
+            found[row["full_name"]] = row.get("private") is True  # unknown counts as public: it warns
     return sorted(found.items())
 
 
@@ -134,6 +130,20 @@ def wait_for_code(args: argparse.Namespace, no_browser: bool, read_paste: Callab
     return wait
 
 
+def github_user_exists(login: str) -> bool | None:
+    """Whether GitHub has a user or organisation with this login (a public, unauthenticated lookup); None
+    when GitHub could not say, such as offline or rate-limited: setup then goes on without the check."""
+    req = urllib.request.Request(f"https://api.github.com/users/{urllib.parse.quote(login, safe='')}",
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "biffo-fleet"})
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            return True
+    except urllib.error.HTTPError as e:
+        return False if e.code == 404 else None
+    except OSError:
+        return None
+
+
 @dataclass
 class Env:
     """The external steps of setup; tests replace them."""
@@ -144,6 +154,7 @@ class Env:
     flow: Callable[..., init_app.Flow] | None = None  # (args, env) -> Flow; None: the real one
     probes: Callable[[], doctor.Probes] | None = None  # None: doctor.Probes
     visible_repos: Callable[[], list] = visible_repos
+    user_exists: Callable[[str], bool | None] = github_user_exists
     existing_labels: Callable[[str], set] = onboard._existing_labels
     create_label: Callable[[str, str, str, str], None] = onboard._create_label
     systemd_available: Callable[[], bool] = systemd_available
@@ -180,9 +191,15 @@ def _queue_url(args: argparse.Namespace, env: Env) -> str:
 
 def _owners(args: argparse.Namespace, env: Env) -> list[str]:
     if args.owner:
-        return list(args.owner)
-    answer = _required(env, None, "your GitHub login (whose comments count as the owner's)", "--owner")
-    return answer.replace(",", " ").split()
+        logins = list(args.owner)
+    else:
+        answer = _required(env, None, "your GitHub login (whose comments count as the owner's)", "--owner")
+        logins = answer.replace(",", " ").split()
+    for login in logins:
+        if env.user_exists(login) is False:
+            raise SetupError(f"{login!r} is not a GitHub login: check the spelling and run setup again "
+                             "(nothing was saved)")
+    return logins
 
 
 def _move_leftovers(cfg_dir: Path, org: str | None, env: Env) -> None:
@@ -228,7 +245,7 @@ def step_app(args: argparse.Namespace, env: Env, cfg_path: Path) -> tuple[config
     owners = _owners(args, env)
     _move_leftovers(cfg_path.parent, args.org, env)
     init_args = argparse.Namespace(
-        owner=owners, org=args.org, name=args.name, homepage=args.homepage, port=args.port, force=False,
+        owner=owners, org=args.org, name=args.name or default_app_name(args.org or owners[0]), homepage=args.homepage, port=args.port, force=False,
         webhook_url=webhook or PLACEHOLDER_WEBHOOK, event_source=source, ingress_url=ingress, guided=True)
     if init_app.run(init_args, (env.flow or _real_flow)(args, env)) != 0:
         raise SetupError("creating the App did not finish; see the `init:` message above")
@@ -259,6 +276,41 @@ def step_installed(args: argparse.Namespace, env: Env, cfg: config.Config, probe
         env.sleep(INSTALL_POLL_SECONDS)
 
 
+def default_app_name(account: str) -> str:
+    """App names are unique across all of GitHub, and `biffo-fleet` is taken; the account's own name normally
+    is not. GitHub allows 34 characters."""
+    return f"biffo-fleet-{account}"[:34].rstrip("-")
+
+
+def _saved_intake(cfg_path: Path) -> str | None:
+    """The `[intake] label` the config file holds, blank included; None when it holds none (never answered)."""
+    return tomllib.loads(cfg_path.read_text()).get("intake", {}).get("label")
+
+
+def step_intake(args: argparse.Namespace, env: Env, cfg_path: Path) -> None:
+    """Save the intake label, a blank one too, so a later run does not ask again."""
+    saved = _saved_intake(cfg_path)
+    label = args.intake_label
+    if label is None and saved is None:
+        while True:
+            answer = env.ask("Only pick up issues with this label (blank = every new issue): ")
+            if answer is None:  # no input: nothing was answered, so nothing is saved
+                env.say("intake label: not set; every new issue is picked up (--intake-label sets one)")
+                return
+            try:
+                label = config.check_intake_label(answer)
+                break
+            except config.ConfigError as e:
+                env.say(str(e))
+    if label is not None:
+        label = config.check_intake_label(label)
+        if label != saved:
+            literal = onboard._array_literal([label])[1:-1]  # one TOML string
+            onboard.write_config(cfg_path, onboard.set_toml_key(cfg_path.read_text(), "intake", "label", literal))
+    label = config.load(cfg_path).intake_label
+    env.say(f"intake label: {label}" if label else "intake label: none; every new issue is picked up")
+
+
 def _match(name: str, visible: dict[str, bool]) -> str | None:
     return next((repo for repo in visible if repo.lower() == name.lower()), None)
 
@@ -270,8 +322,11 @@ def _choose(env: Env, visible: dict[str, bool]) -> list[str]:
         env.say(f"  {number}. {repo} ({'private' if visible[repo] else 'PUBLIC'})")
     while True:
         answer = env.ask("Repos to enable (numbers or owner/repo, separated by spaces; `all`): ")
-        if not answer:
+        if answer is None:
             raise SetupError("no repo chosen; run `biffo-fleet setup` again, or pass --repo owner/repo")
+        if not answer:
+            env.say("Enter at least one repo number or name, or `all`.")
+            continue
         if answer.lower() == "all":
             return names
         chosen, bad = [], []
@@ -317,8 +372,10 @@ def step_repos(args: argparse.Namespace, env: Env, cfg_path: Path) -> None:
         chosen = [r for r in picked if visible[r] or _confirm_public(args, env, r)]
         if not chosen and not enabled:
             raise SetupError("no repo enabled")
+    intake = config.load(cfg_path).intake_label
     for repo in [*sorted(enabled), *chosen]:  # labels first: the poller must never act on a repo without them
-        created = onboard.create_labels(repo, env.existing_labels, env.create_label, say=lambda _: None)
+        created = onboard.create_labels(repo, env.existing_labels, env.create_label, say=lambda _: None,
+                                        intake=intake)
         env.say(f"{repo}: labels " + (f"created ({', '.join(created)})" if created else "present"))
     for repo in onboard.enable_repos(chosen, cfg_path):  # one write: a stopped run asks for the choice again
         env.say(f"{repo}: enabled")
@@ -368,11 +425,14 @@ def run(args: argparse.Namespace, env: Env | None = None) -> int:
     env = env or Env()
     cfg_path = config.config_path()
     try:
+        if args.intake_label is not None:  # refused before anything is created
+            config.check_intake_label(args.intake_label)
         cfg, queue_url = step_app(args, env, cfg_path)
         probes = (env.probes or doctor.Probes)()
         if queue_url:
             probes.environ = {**probes.environ, "QUEUE_URL": queue_url}
         step_installed(args, env, cfg, probes)
+        step_intake(args, env, cfg_path)
         step_repos(args, env, cfg_path)
         step_doctor(env, cfg_path, probes)
         step_service(args, env, config.load(cfg_path), queue_url)

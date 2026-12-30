@@ -36,9 +36,9 @@ class MappingTest(unittest.TestCase):
             self.assertEqual(classify(issue("needs-human", comments=["x", head]))[0], ModelState.DECISION)
 
     def test_needs_human_unmappable_with_first_line(self):
-        st, _, reasons = classify(issue("needs-human", comments=["Blocker class: CAPABILITY"]))
+        st, _, reasons = classify(issue("needs-human", comments=["Blocker class: FLEET FAULT"]))
         self.assertIs(st, UNMAPPABLE)
-        self.assertIn("Blocker class: CAPABILITY", reasons[0])
+        self.assertIn("Blocker class: FLEET FAULT", reasons[0])
 
     def test_a_pr_is_in_the_issue_states(self):
         self.assertEqual(classify(pr("waiting"))[0], W)

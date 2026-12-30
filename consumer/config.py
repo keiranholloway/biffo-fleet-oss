@@ -21,6 +21,11 @@ DEFAULT_CONFIG_PATH = "~/.config/biffo-fleet/config.toml"
 # The shipped allow-list, used only when the config names neither `repos.enabled` nor `repos.enabled_file`.
 BUNDLED_ENABLED_REPOS = Path(__file__).resolve().parent.parent / "enabled-repos.txt"
 EVENT_SOURCES = ("sqs", "delivery-log")  # [events] source; consumer/event_source.py
+INTAKE_MAX = 50  # GitHub's limit on a label name
+# The names the intake label may not take: the fleet's own labels, current and pre-rename. Written out because the
+# modules that own them load this config at import; consumer/test_config.py keeps this equal to theirs.
+RESERVED_NAMES = frozenset({"ready", "fleet-in-progress", "fleet-v2-in-progress", "needs-human", "waiting", "epic",
+                            "closed-by-fleet", "deploy-failure"})
 
 
 class ConfigError(ValueError):
@@ -54,6 +59,8 @@ class Config:
     enabled_repos_file: Path | None = None
     # [events]
     event_source: str = "sqs"  # one of EVENT_SOURCES
+    # [intake] label -- work only issues that carry this label; empty = every new issue
+    intake_label: str = ""
     # [aws]
     edge_lambda_name: str = ""
     edge_log_group: str = ""
@@ -86,6 +93,7 @@ class Config:
     work_dir: Path | None = None  # default: <cache_dir>/work
     browser_dir: Path = field(default_factory=lambda: _path("~/.local/share/biffo-fleet/browser"))
     heartbeat_path: Path = field(default_factory=lambda: _path("~/.biffo-fleet-heartbeat"))
+    usage_log_path: Path | None = None  # default: <state_dir>/usage.jsonl (consumer/usage.py)
 
     @property
     def bot_login(self) -> str:
@@ -138,6 +146,20 @@ def parse_repo_file(path: Path) -> frozenset[str]:
     return frozenset(repos)
 
 
+def check_intake_label(value: str) -> str:
+    """`value` stripped of surrounding space, or ConfigError when it cannot be the intake label."""
+    name = value.strip()
+    if "," in name:
+        raise ConfigError(f"config: [intake] label must not contain a comma, got {name!r}")
+    if any(c in name for c in '"\r\n'):  # `gh --label` reads its value as CSV: these fail or name another label
+        raise ConfigError(f"config: [intake] label must not contain a double quote or line break, got {name!r}")
+    if len(name) > INTAKE_MAX:
+        raise ConfigError(f"config: [intake] label must be at most {INTAKE_MAX} characters, got {len(name)}")
+    if name.casefold() in RESERVED_NAMES:
+        raise ConfigError(f"config: [intake] label must not be one of the fleet's own labels, got {name!r}")
+    return name
+
+
 def _table(doc: dict, *keys: str) -> dict:
     cur = doc
     for k in keys:
@@ -181,6 +203,7 @@ def from_dict(doc: dict) -> Config:
     agents, branches, paths = _table(doc, "agents"), _table(doc, "branches"), _table(doc, "paths")
     extensions = _table(doc, "extensions")
     events = _table(doc, "events")
+    intake = _table(doc, "intake")
     deploys = _table(doc, "self_deploy")
     window = _typed(deploys, "restart_window_minutes", int, base.restart_window_minutes, "[self_deploy] ")
     if window < 0:
@@ -195,6 +218,7 @@ def from_dict(doc: dict) -> Config:
     source = _typed(events, "source", str, base.event_source, "[events] ")
     if source not in EVENT_SOURCES:
         raise ConfigError(f"config: [events] source must be one of {', '.join(EVENT_SOURCES)}, got {source!r}")
+    intake_label = check_intake_label(_typed(intake, "label", str, base.intake_label, "[intake] "))
     enabled = _str_list(repos, "enabled", None, "[repos] ")
     enabled_file = _typed(repos, "enabled_file", str, None, "[repos] ")
     key_path = _typed(app, "key_path", str, None, "[app] ")
@@ -205,6 +229,7 @@ def from_dict(doc: dict) -> Config:
     cache = _typed(paths, "cache_dir", str, None, "[paths] ")
     browser = _typed(paths, "browser_dir", str, None, "[paths] ")
     heartbeat = _typed(paths, "heartbeat_path", str, None, "[paths] ")
+    usage_log = _typed(paths, "usage_log", str, None, "[paths] ")
     template_repo = _typed(repos, "template", str, base.template_repo, "[repos] ")
     # The biffo extension is on whenever a template repo is configured; an explicit [extensions] enabled overrides.
     default_extensions = ("biffo",) if template_repo else base.extensions
@@ -221,6 +246,7 @@ def from_dict(doc: dict) -> Config:
         enabled_repos=enabled,
         enabled_repos_file=_path(enabled_file) if enabled_file else None,
         event_source=source,
+        intake_label=intake_label,
         edge_lambda_name=_typed(aws, "edge_lambda_name", str, base.edge_lambda_name, "[aws] "),
         edge_log_group=_typed(aws, "edge_log_group", str, base.edge_log_group, "[aws] "),
         ingress_url=_typed(aws, "ingress_url", str, base.ingress_url, "[aws] "),
@@ -242,6 +268,7 @@ def from_dict(doc: dict) -> Config:
         work_dir=_path(work) if work else None,
         browser_dir=_path(browser) if browser else base.browser_dir,
         heartbeat_path=_path(heartbeat) if heartbeat else base.heartbeat_path,
+        usage_log_path=_path(usage_log) if usage_log else None,
     )
 
 

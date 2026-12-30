@@ -187,6 +187,11 @@ class ReadersAndCallersTest(unittest.TestCase):
                 return opd._view_issue(REPO, 9)
         row("_view_issue: gh failed", view(failed()), COULD_NOT_READ)
         row("_view_issue: no such issue stays None", view(failed("GraphQL: Could not resolve to an Issue with the number of 9.")), None)
+        from consumer import closure
+        for text in ("GraphQL: Could not resolve to an Issue with the number of 9. (repository.issue)",
+                     "GraphQL: Could not resolve to an issue or pull request with the number of 9. (repository.issue)"):
+            row(f"closure._issue_answer: no such issue is None ({text[:40]}...)", closure._issue_answer(failed(text)), None)
+        row("closure._issue_answer: any other failure is unread", closure._issue_answer(failed("HTTP 502")), COULD_NOT_READ)
 
         def release(search, views=None):
             def run(args, env=None):

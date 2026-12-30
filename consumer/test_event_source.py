@@ -1,6 +1,7 @@
 """The event sources (consumer/event_source.py): the same intake tests run against SQS and against the App's
 webhook delivery log, then what only the delivery log does, and a start without boto3."""
 
+import dataclasses
 import hashlib
 import hmac
 import io
@@ -269,6 +270,19 @@ class BothSources:
         self.assertEqual(self.dispatched, [7])
         self.later()
         self.assertEqual(self.handle_all(), 0)
+
+    def test_the_intake_label_event_is_received(self):
+        payload = labeled()
+        payload["label"] = {"name": "fleet"}
+        payload["issue"]["labels"] = [{"name": "fleet"}]
+        with mock.patch.object(poll.intake, "label", return_value="fleet"), \
+                mock.patch.object(event_source.config, "get",
+                                  return_value=dataclasses.replace(config.get(), intake_label="fleet")), \
+                mock.patch.object(poll, "_intake_triage",
+                                  side_effect=lambda repo, number, *a, **k: self.dispatched.append(number)):
+            self.world.publish("issues", payload | {"sender": {"login": "writer", "type": "User"}})
+            self.handle_all()
+        self.assertEqual(self.dispatched, [7])
 
     def test_author_trust_applies(self):
         self.world.publish("issues", opened("stranger"), "g1")

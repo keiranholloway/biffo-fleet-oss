@@ -19,8 +19,9 @@ class AgentDeferred(Exception):
 
 
 class UsageLimited(AgentDeferred):
-    """The deferral of a Claude usage limit (consumer/usage_limit.py): unlike a drain, no restart follows, so the
-    handlers that would otherwise record a failure let it through and put back what they had changed."""
+    """The deferral of a Claude usage limit or a GitHub rate limit (consumer/usage_limit.py): unlike a drain, no
+    restart follows, so the handlers that would otherwise record a failure let it through and put back what they had
+    changed."""
 
 
 class RecordUnread(AgentDeferred):

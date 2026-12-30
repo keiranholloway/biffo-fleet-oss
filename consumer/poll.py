@@ -28,8 +28,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from consumer import no_verdict
-from consumer import config, event_source, event_state, lease, loop_breaker, usage_limit
+from consumer import intake, no_verdict
+from consumer import config, event_source, event_state, fleet_metrics, lease, loop_breaker, usage_limit
 from consumer.pool import Dispatcher, get_dispatcher, set_dispatcher, submit_background
 from consumer.build import fix_broken_pr
 from consumer.closure import CLOSURE_NOT_READ, check_closure_from_merged_pr, check_issue_closure
@@ -268,6 +268,9 @@ def dispatch_pr(
     holder finishes it re-dispatches the PR once per recorded delivery whose head sha differs from
     the head it just ran at; a duplicate event for the same head is dropped. A NO_VERDICT_RETRY is always run."""
     args = (repo_full_name, pr_number, head_sha, head_ref, pr_title, pr_body, base_ref, context, force_prosecute)
+    if not intake.require_pr(repo_full_name, pr_number):
+        log(f"poll: {context} -- {repo_full_name}#{pr_number} is not a PR the fleet handles, ignoring")
+        return None
     with lease.hold(_pr_lease(repo_full_name, pr_number)) as held:
         if not held:
             log(f"poll: {context} -- {repo_full_name}#{pr_number} is already being processed, "
@@ -456,6 +459,8 @@ def rebase_if_conflicting(
             log(f"poll: {context} -- {repo_full_name}#{pr_number} is from a fork, not rebasing")
             return None
         if pr.get("mergeable") != "CONFLICTING" and pr.get("mergeStateStatus") != "DIRTY":
+            return None
+        if not intake.require_pr(repo_full_name, pr_number, pr.get("author"), pr.get("labels")):
             return None
         head_ref = head_ref or pr.get("headRefName")
         base_ref = base_ref or pr.get("baseRefName")
@@ -704,10 +709,11 @@ def after_merge(repo_full_name: str, pr: dict, context: str = "webhook", wait: b
     return True
 
 
-def run_post_merge(repo_full_name: str, pr: dict, context: str) -> str:
+def run_post_merge(repo_full_name: str, pr: dict, context: str, issue: int | None = None) -> str:
     """Live verification, otherwise the closure check, for a merged PR. The caller holds the issue's closure
     lease. A PR merged on an UNVERIFIED verdict carries what the prosecutor could not check into the brief
-    (closure.unverified_at_merge())."""
+    (closure.unverified_at_merge()). `issue` is the item whose wait this step is (it need not be the one the PR
+    names); without it, the issue the PR names."""
     from consumer.closure import unverified_at_merge
 
     if self_deploy.restart_requested():
@@ -716,12 +722,17 @@ def run_post_merge(repo_full_name: str, pr: dict, context: str) -> str:
     pr_body = pr.get("body")
     base_ref = (pr.get("base") or {}).get("ref")
     head_ref = (pr.get("head") or {}).get("ref")
+    judged = issue or find_referenced_issue(pr_body, head_ref)
+    if judged and not intake.require(repo_full_name, judged):
+        return f"post-merge step not run: issue #{judged} does not carry the intake label"
+    if not intake.require_pr(repo_full_name, pr_number, pr.get("user"), pr.get("labels")):
+        return "post-merge step not run: the fleet does not handle this pull request"
     if base_ref:
         # Live items are judged only once the merge is deployed: with a deploy workflow the issue
         # waits on it (consumer/deploy_gate.py) and the verifier runs when that condition is met.
         from consumer.deploy_gate import wait_for_deploy
 
-        deploy_outcome = wait_for_deploy(repo_full_name, pr)
+        deploy_outcome = wait_for_deploy(repo_full_name, pr, issue)
         if deploy_outcome is not None:
             log(f"poll: {context} -- live verification deferred: {deploy_outcome}")
             return deploy_outcome
@@ -730,9 +741,9 @@ def run_post_merge(repo_full_name: str, pr: dict, context: str) -> str:
         unverified = unverified_at_merge(repo_full_name, pr_number)
         if unverified is reads.COULD_NOT_READ:  # not "nothing unchecked": the closer would run without it
             pool.defer(f"{repo_full_name}#{pr_number}: the prosecutor's verdict could not be read", pool.RecordUnread)
-        outcome = verify_from_merged_pr(repo_full_name, pr_number, pr_body, base_ref, head_ref, unverified)
+        outcome = verify_from_merged_pr(repo_full_name, pr_number, pr_body, base_ref, head_ref, unverified, issue)
         if outcome is None:
-            outcome = check_closure_from_merged_pr(repo_full_name, pr_body, base_ref, head_ref, unverified)
+            outcome = check_closure_from_merged_pr(repo_full_name, pr_body, base_ref, head_ref, unverified, issue)
         log(f"poll: {context} -- post-merge step: {outcome}")
         return outcome
     return "no base branch: post-merge step not run"
@@ -744,6 +755,8 @@ def release_issue(repo_full_name: str, issue_number: int, context: str, pr_numbe
     waiting on that PR for its post-merge step keeps that wait."""
     from consumer.open_pr_dependency import depend_on_open_pr
 
+    if not intake.require(repo_full_name, issue_number):
+        return
     awaits = waiting.awaits_merge(repo_full_name, issue_number, pr_number)
     if awaits is reads.COULD_NOT_READ:
         # Not "does not wait": a new wait would replace the post-merge one. No state is written; the issue keeps its
@@ -923,6 +936,9 @@ def dispatch_issue(
     call, but only one of them will ever actually claim and dispatch. It also enforces the
     per-repo cap (FLEET_MAX_IN_PROGRESS_PER_REPO).
     """
+    if not intake.require(repo_full_name, issue_number):
+        log(f"poll: {context} -- issue #{issue_number} does not carry the intake label, not dispatched")
+        return "not claimed"
     held = held_for_owner(repo_full_name, issue_number, issue_title, issue_body, f"poll: {context}")
     if held:  # every `ready` path ends here: claim_next_ready(), a `labeled` event, a hand-off
         return held
@@ -1162,6 +1178,8 @@ def recover_leaked_claims() -> None:
             log(f"poll: startup -- {repo}: its in-progress issues could not be read; its claims are not recovered")
             continue
         for number in sorted(numbers):
+            if intake.may_work_issue(repo, number) is not True:  # unlabelled or unreadable: its labels are left
+                continue
             with lease.hold(lease.issue_lease(repo, number)) as held:
                 if held and retry.holds_wait(Item(repo, number)):
                     log(f"poll: startup -- {repo}#{number} keeps its claim: its wait is still to be written")
@@ -1255,6 +1273,9 @@ def claim_next_ready(repo_full_name: str, context: str = "handoff", exclude: set
                     tried.add(number)
                     log(f"poll: {context} -- claim_next_ready {repo_full_name}#{number}: carries `epic`, skipped")
                     continue
+                if intake.may_work_issue(repo_full_name, number, issue.get("labels")) is not True:
+                    tried.add(number)  # unlabelled, or unreadable: the next hand-off lists again
+                    continue
                 if repo_at_capacity(repo_full_name):
                     log(f"poll: {context} -- claim_next_ready {repo_full_name}: {_capacity_reason(repo_full_name)}")
                     return last_outcome
@@ -1321,6 +1342,10 @@ def dispatch_issue_triage(
     running it inline here costs nothing on the ordinary case -- only a genuinely-already-
     done issue ever short-circuits triage.
     """
+    if not intake.require(repo_full_name, issue_number):
+        outcome = "SKIPPED: the issue does not carry the intake label"
+        log(f"poll: {context} -- issue #{issue_number} -- {outcome}")
+        return outcome
     # An issue created already blocked (e.g. a milestone sibling) must NOT be triaged now:
     # NOT_READY would park it at needs-human, which nothing ever re-triggers. A wait is released
     # to ready when its target changes. Legacy dependency labels on a new issue are converted
@@ -1343,13 +1368,18 @@ def dispatch_issue_triage(
         log(f"poll: {context} -- issue #{issue_number} opened -- {outcome}")
         return outcome
 
+    if usage_limit.is_login_issue(repo_full_name, issue_title):
+        outcome = "SKIPPED: the lost-login notice is the owner's, never triaged"
+        log(f"poll: {context} -- issue #{issue_number} opened -- {outcome}")
+        return outcome
+
     if usage_limit.is_decision_issue(repo_full_name, issue_title):
         outcome = "SKIPPED: the usage-limit decision is the owner's, never triaged"
         log(f"poll: {context} -- issue #{issue_number} opened -- {outcome}")
         return outcome
 
     if is_fleet_capability_issue(repo_full_name, issue_title, issue_body):
-        outcome = "SKIPPED: fleet CAPABILITY issue is already specified; routed to the gap flow, not triage"
+        outcome = "SKIPPED: fleet fault issue is already specified; routed to the gap flow, not triage"
         log(f"poll: {context} -- issue #{issue_number} opened -- {outcome}")
         return outcome
 
@@ -1390,7 +1420,8 @@ def handle_issue_closed(payload: dict, delivery_id: str) -> str | None:
     from consumer.routes import CLOSED
     from consumer.transition import Item, transition
 
-    if names & RECOGNISED_STATE_LABELS:  # an epic's state labels clear the same way
+    # an epic's state labels clear the same way
+    if names & RECOGNISED_STATE_LABELS and intake.require(repo, number, issue.get("labels") or []):
         transition(Item(repo, number), CLOSED)
     # A milestone closing advanced its epic above: recheck_waiters() found the epic's record naming it.
     return "; ".join(outcomes) or None
@@ -1439,7 +1470,7 @@ def handle_issue_message(secret: str, body: str, attributes: dict) -> str | None
             log(f"poll: delivery {delivery_id} -- label applied by the fleet bot/non-human, ignoring")
             return None
         label_name = (payload.get("label") or {}).get("name")
-        if label_name not in LABELED_TRIGGERS:
+        if label_name not in LABELED_TRIGGERS and not intake.is_intake_label(label_name):
             log(f"poll: delivery {delivery_id} -- label '{label_name}' triggers nothing here, ignoring")
             return None
 
@@ -1466,6 +1497,9 @@ def handle_issue_message(secret: str, body: str, attributes: dict) -> str | None
         sender = payload.get("sender") or {}
         if _is_bot_actor(repo_full_name, sender.get("login"), sender.get("type")):
             log(f"poll: delivery {delivery_id} -- edit by the fleet bot/non-human, ignoring")
+            return None
+        if not intake.require(repo_full_name, issue_number):
+            log(f"poll: delivery {delivery_id} -- {repo_full_name}#{issue_number} edited: no intake label, ignoring")
             return None
         labels = {l.get("name") for l in issue.get("labels") or []}
         on_a_gap = no_verdict.waits_on_a_gap(Item(repo_full_name, issue_number)) if STATE_WAITING in labels else False
@@ -1504,7 +1538,24 @@ def handle_issue_message(secret: str, body: str, attributes: dict) -> str | None
         log(f"poll: delivery {delivery_id} -- repo '{repo_full_name}' is not in enabled-repos.txt, refusing")
         return None
 
+    if action == "labeled" and intake.is_intake_label(label_name):
+        login = (payload.get("sender") or {}).get("login")
+        maintainer = is_repo_maintainer(repo_full_name, login) if login else False
+        if maintainer is reads.COULD_NOT_READ:
+            retry.failed(Item(repo_full_name, issue_number), f"the write access of {login} could not be read",
+                         stateless=True, intake={"event": retry.OPENED, "editors": [login]})
+            return None
+        if not maintainer:
+            log(f"poll: delivery {delivery_id} -- {repo_full_name}#{issue_number} labelled by {login}, who has no "
+                "write access: not triaged")
+            return None
+        return _intake_triage(repo_full_name, issue_number, issue_title, issue_body, default_branch,
+                              f"delivery {delivery_id}")
+
     if action == "opened":
+        if not intake.require(repo_full_name, issue_number):
+            log(f"poll: delivery {delivery_id} -- {repo_full_name}#{issue_number} opened without the intake label")
+            return None
         trusted, reason = issue_author_trusted(repo_full_name, issue)
         if trusted is reads.COULD_NOT_READ:
             retry.failed(Item(repo_full_name, issue_number), reason, stateless=True, intake={"event": retry.OPENED})
@@ -1513,16 +1564,39 @@ def handle_issue_message(secret: str, body: str, attributes: dict) -> str | None
             log(f"poll: delivery {delivery_id} -- {repo_full_name}#{issue_number} opened: not triaged, {reason}; "
                 "a maintainer adopts it with the `ready` label")
             return None
-        return dispatch_issue_triage(
-            repo_full_name, issue_number, issue_title, issue_body, default_branch,
-            context=f"delivery {delivery_id}",
-            labels=[l.get("name") for l in issue.get("labels") or [] if l.get("name")],
+        return _intake_triage(
+            repo_full_name, issue_number, issue_title, issue_body, default_branch, f"delivery {delivery_id}",
+            [l.get("name") for l in issue.get("labels") or [] if l.get("name")],
         )
 
     return dispatch_issue(
         repo_full_name, issue_number, issue_title, issue_body, default_branch,
         context=f"delivery {delivery_id}",
     )
+
+
+def _intake_triage(repo: str, number: int, title: str, body: str, branch: str, context: str,
+                   labels: list[str] | None = None) -> str | None:
+    """Triage for a new or newly labelled issue. With the intake label set, `opened` and `labeled` can both arrive
+    for one issue, so it is triaged once: nothing is done while another event triages it, or once it is closed or
+    has a fleet state. `labels` are the delivery's (None: the live ones)."""
+    if not intake.label():
+        return dispatch_issue_triage(repo, number, title, body, branch, context=context, labels=labels)
+    with lease.hold(f"intake-{lease.issue_lease(repo, number)}") as held:
+        if not held:
+            log(f"poll: {context} -- {repo}#{number} is already being triaged, nothing to do")
+            return None
+        try:
+            view = current_issue_view(repo, number)
+        except Exception:  # noqa: BLE001
+            view = None
+        if view is None:
+            pool.defer(f"{repo}#{number}: its labels could not be read, so triage is not run", pool.RecordUnread)
+        closed, live = view
+        if closed or live & RECOGNISED_STATE_LABELS:
+            log(f"poll: {context} -- {repo}#{number} is closed or has a fleet state, nothing to do")
+            return None
+        return dispatch_issue_triage(repo, number, title, body, branch, context=context, labels=sorted(live))
 
 
 def _drop_pending_intake(item: Item) -> None:
@@ -1536,7 +1610,7 @@ def run_pending_intake(item: Item) -> str:
     the check repeated, and a trusted author's opened issue triaged, or a maintainer's body edit re-triaged. The
     entry goes once that has an answer; a failed read counts against its cap. A deferred agent propagates, and the
     entry stays."""
-    intake = retry.get(item).intake
+    pending = retry.get(item).intake
     repo, number = item.repo, item.number
     data = waiting._gh_json(repo, ["api", f"repos/{repo}/issues/{number}"])
     info = waiting._gh_json(repo, ["api", f"repos/{repo}"])
@@ -1544,22 +1618,27 @@ def run_pending_intake(item: Item) -> str:
         retry.failed(item, "its pending author check could not read the issue")
         return "pending author check: the issue could not be read"
     labels = [l.get("name") for l in data.get("labels") or [] if l.get("name")]
-    opened = intake["event"] == retry.OPENED
+    opened = pending["event"] == retry.OPENED
     stale = set(labels) & RECOGNISED_STATE_LABELS if opened else STATE_NEEDS_HUMAN not in labels
     if str(data.get("state") or "").lower() != "open" or stale:
         retry.done(item)
         return "pending author check dropped: the issue has moved on"
-    if opened:
-        trusted, reason = issue_author_trusted(repo, data)
-    else:
+    if not intake.require(repo, number, labels):
+        retry.done(item)
+        return "pending author check dropped: no intake label"
+    by_author = opened and (pending.get("author") or not pending.get("editors"))
+    trusted, reason = issue_author_trusted(repo, data) if by_author else (False, "")
+    # "editors" on an opened entry: who added the intake label
+    if trusted is not True and pending.get("editors"):
+        unread_author = trusted is reads.COULD_NOT_READ
         answers = []
-        for editor in intake["editors"]:
+        for editor in pending["editors"]:
             answers.append(is_repo_maintainer(repo, editor))
             if answers[-1] is True:
                 break
         unread = any(a is reads.COULD_NOT_READ for a in answers)
-        trusted = True if answers[-1] is True else reads.COULD_NOT_READ if unread else False
-        reason = f"write access of editor {', '.join(intake['editors'])}"
+        trusted = True if answers[-1] is True else reads.COULD_NOT_READ if unread or unread_author else False
+        reason = f"write access of editor {', '.join(pending['editors'])}"
     if trusted is reads.COULD_NOT_READ:
         retry.failed(item, f"the {reason} could not be read" if not opened else reason)
         return "pending author check: it could not be read"
@@ -1571,8 +1650,7 @@ def run_pending_intake(item: Item) -> str:
     title, body, branch = data.get("title") or "", data.get("body") or "", info.get("default_branch") or ""
     try:
         if opened:
-            outcome = dispatch_issue_triage(repo, number, title, body, branch, context="pending author check",
-                                            labels=labels)
+            outcome = _intake_triage(repo, number, title, body, branch, "pending author check", labels)
         else:
             outcome = retriage_parked_issue(repo, number, title, body, branch, "pending author check")
     except pool.AgentDeferred:
@@ -1589,6 +1667,9 @@ def retriage_parked_issue(
     repo_full_name: str, issue_number: int, issue_title: str, issue_body: str, default_branch: str,
     context: str,
 ) -> str | None:
+    if not intake.require(repo_full_name, issue_number):
+        log(f"poll: {context} -- issue #{issue_number} does not carry the intake label, not re-triaged")
+        return None
     if usage_limit.is_decision_issue(repo_full_name, issue_title):
         resolved = _resolved_choice(Item(repo_full_name, issue_number))
         if resolved is reads.COULD_NOT_READ:  # not "no option chosen": the owner's answer may be there
@@ -1727,6 +1808,12 @@ def owner_reply(item: Item, comment: dict, issue: dict | None = None, context: s
 
     No debounce: path 2's lease and the loop budget already stop duplicate runs."""
     number = item.number
+    if item.kind == "issue" and not intake.require(item.repo, number):
+        log(f"poll: {context} -- owner comment on #{number}: no intake label, ignoring")
+        return None
+    if item.kind == "pr" and not intake.require_pr(item.repo, number):
+        log(f"poll: {context} -- owner comment on PR #{number}: not a PR the fleet handles, ignoring")
+        return None
     issue = issue or {}
     comment_body = comment.get("body") or ""
     labels = _owner_reply_labels(item, issue.get("labels"))
@@ -2017,6 +2104,11 @@ def handle_workflow_run_message(secret: str, body: str, attributes: dict) -> str
         log(f"poll: delivery {delivery_id} -- repo '{repo_full_name}' is not in enabled-repos.txt, refusing")
         return None
 
+    if conclusion == "failure" and not intake.require_commit(repo_full_name, workflow_run.get("head_sha")):
+        log(f"poll: delivery {delivery_id} -- the failed run's commit is from no pull request the fleet handles, "
+            "ignoring")
+        return None
+
     if is_ci_workflow(workflow_name):
         watch = clear_ci_failures_on_success if conclusion == "success" else watch_ci_failure
     else:
@@ -2032,7 +2124,7 @@ def fetch_pr(repo_full_name: str, pr_number: int) -> dict | None:
     result = subprocess.run(
         [
             "gh", "pr", "view", str(pr_number), "--repo", repo_full_name,
-            "--json", "title,body,headRefOid,headRefName,baseRefName,labels,state,mergeable,mergeStateStatus,isCrossRepository",
+            "--json", "title,body,headRefOid,headRefName,baseRefName,labels,author,state,mergeable,mergeStateStatus,isCrossRepository",
         ],
         env=env_for(repo_full_name),
         capture_output=True,
@@ -2261,6 +2353,7 @@ def _handle(source, message: dict) -> None:
     extender = threading.Thread(target=_extend_visibility, args=(source, message, stop), daemon=True)
     extender.start()
     try:
+        usage_limit.defer_for_github()  # a GitHub rate-limit pause: every gh call would fail, so it waits unread
         route_message(source.secret, message["Body"], message.get("MessageAttributes", {}))
     except Exception as e:
         log(f"poll: unhandled error processing message {message.get('MessageId')}: {e}")
@@ -2331,7 +2424,8 @@ def _release_answered_items() -> list[str]:
                     "so none of them is released this startup")
             for row in rows if isinstance(rows, list) else []:
                 number = int(row["number"])
-                if number in seen or STATE_EPIC in {l.get("name") for l in row.get("labels") or []}:
+                if number in seen or STATE_EPIC in {l.get("name") for l in row.get("labels") or []} \
+                        or intake.may_work_issue(repo, number, row.get("labels") or []) is not True:
                     continue
                 seen.add(number)
                 item = Item(repo, number)
@@ -2483,12 +2577,15 @@ def release_approved_bounds_prs() -> list[str]:
     out: list[str] = []
     for repo in sorted(load_enabled_repos()):
         rows = waiting._gh_json(repo, ["pr", "list", "--repo", repo, "--state", "open", "--label", STATE_NEEDS_HUMAN,
-                                       "--limit", "200", "--json", "number,headRefOid"])
+                                       "--limit", "200", "--json", "number,headRefOid,author,labels"])
         if not isinstance(rows, list):  # not "no approved PRs": logged, and listed again on the next pass
             log(f"poll: check of approved bounds PRs -- {repo}: its needs-human PRs could not be read")
         for row in rows if isinstance(rows, list) else []:
             try:
                 number = int(row["number"])
+                # unreadable is not True: read again next pass
+                if intake.may_work_pr(repo, number, row.get("author"), row.get("labels")) is not True:
+                    continue
                 approval = _decide_module.owner_approval(repo, number, row["headRefOid"])
                 if approval is reads.COULD_NOT_READ or not approval:  # unreadable: read again next pass
                     continue
@@ -2574,6 +2671,10 @@ def _check_pass_loop() -> None:
     while True:
         time.sleep(liveness.CHECK_PASS_INTERVAL_SECONDS)
         usage_limit.publish_status()  # keeps the 7-day hit count current; never raises
+        fleet_metrics.start_publish_if_due()  # fleet-metrics.json, hourly, on its own thread; never raises
+        if usage_limit.github_holds():  # every read would fail: the resume re-checks every waiting item instead
+            log("poll: check pass skipped: a GitHub rate-limit pause holds")
+            continue
         try:
             log(f"poll: check pass -- {len(waiting.check_pass())} waiting item(s) with a check re-checked")
         except Exception as e:  # noqa: BLE001
@@ -2650,7 +2751,9 @@ def run(queue_url: str | None, secret: str | None) -> None:
     dispatcher = Dispatcher(max_concurrency())
     set_dispatcher(dispatcher)
     if usage_limit.holds():
-        log(f"poll: a usage-limit pause holds: no agent starts until {usage_limit.resumes_at().isoformat()}")
+        until = usage_limit.resumes_at()
+        log("poll: a Claude pause holds: no agent starts until "
+            + (until.isoformat() if until else "Claude can authenticate"))
     usage_limit.publish_status()
     _install_drain_signal_handlers()
     try:  # the "v2" rename: old label -> new in every enabled repo (idempotent)

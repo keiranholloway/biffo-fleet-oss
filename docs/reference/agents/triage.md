@@ -7,6 +7,7 @@ Decides whether a new issue is ready to implement.
 **Description.** Decides whether an issue is well-specified enough to hand to the implementer agent, has a real, specific problem that needs a human to look at first, is a tracker rather than a bounded unit, actually belongs in a different, named repo entirely, or already looks resolved in the checkout. Runs on issues nothing has touched yet -- BEFORE any code is written, before the single-concurrency claim, before an implementer ever checks anything out. NOT for building, NOT for fixing what it finds, NOT for closing the issue itself (LOOKS_DONE routes to a separate closer check for that).
 
 - **Model:** `sonnet`
+- **Effort level:** `high`
 - **Tools:** Read, Grep, Glob, Bash
 - **Brief:** `.claude/agents/triage.md`
 - **Permissions:** `.claude/settings/triage.settings.json` (39 denied patterns, 0 allowed)

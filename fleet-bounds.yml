@@ -54,6 +54,7 @@ event_handlers:
 triggers:
   - "entrypoint:bin.extract_verdict"
   - "entrypoint:consumer.poll"
+  - "entrypoint:consumer.usage_report"
   - "handoff:consumer.decide->waiting.release_merge_retry"
   - "handoff:consumer.poll->claim_next_ready"
   - "handoff:consumer.waiting->_recheck_one"
@@ -86,8 +87,14 @@ check_primitives:
   - "pr_merged"
   - "release_published"
   - "tag_exists"
+  - "time_reached"
   - "token_expires_within"
   - "workflow_succeeded"
+fault_severities:
+  - "Critical"
+  - "High"
+  - "Low"
+  - "Standard"
 verdict_tokens:
   build:
     - "BOUNDS_EXTENSION_NEEDED"

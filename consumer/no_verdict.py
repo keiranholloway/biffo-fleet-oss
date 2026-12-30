@@ -45,7 +45,7 @@ import subprocess
 from collections.abc import Callable
 from typing import NamedTuple
 
-from consumer import pool
+from consumer import fleet_events, pool, run_item
 from consumer import retry as retry_path
 from consumer.dispatch import (
     AGENT_TIMEOUT_CEILING_SECONDS,
@@ -84,6 +84,7 @@ AGENTS = (
 SCOPE_RERUN = "prosecutor-scope"
 # How an outcome string says the item now waits on a fleet gap. Not "NONE": callers route that.
 WAITING_PREFIX = "NO_VERDICT:"
+ALREADY_HELD = "already waiting on fleet gap"
 
 # The step an issue or epic takes when its gap closes, kept in the entry as `resume`. None: the ordinary release
 # (an issue to `ready`, a PR re-dispatched, an epic's completion check).
@@ -93,7 +94,7 @@ RESUME_INTAKE = "intake"  # the cold closure check of a new issue, then triage
 RESUME_PLANNER = "planner"
 RESUME_DECIDER = "decider"  # the step that needed the decision
 
-GAP_TITLE = "CAPABILITY: an agent run ends without a verdict twice"
+GAP_TITLE = "FLEET FAULT (High): an agent run ends without a verdict twice"
 
 
 class Routed(NamedTuple):
@@ -419,6 +420,13 @@ def held_without_a_run(
             isinstance(gap, dict) and gap.get("state") == "closed"
         ):
             pool.defer("no-verdict wait not recorded: its gap's state is not settled")
+    gap = entry.get("gap")
+    waits = {(r.lower(), n) for r, n in (record or {}).get("targets") or []}
+    if gap and not entry.get("changed") and (FLEET_REPO.lower(), gap) in waits \
+            and (not resume or entry.get("resume") == resume):
+        # The wait is already recorded: filing again would comment on the gap on every pass.
+        return (f"{WAITING_PREFIX} the {agent} ended without a verdict twice, {ALREADY_HELD} "
+                f"{FLEET_REPO}#{gap}")
     key = _seen_key(item, agent)
     entry = dict(entry)
     if resume:
@@ -564,6 +572,9 @@ def after_no_verdict(
         log(
             f"no_verdict: {item.repo}#{item.number} {agent} ended without a verdict ({cause}), retrying once"
         )
+        # The run just ended is the one retried: its spend is `retried`, joined to the event by its run id.
+        fleet_events.run(agent, fleet_events.RETRIED, item.repo, item.number,
+                         run_id=run_item.last_run_id(item.repo, item.number, agent))
         retry()
         return Routed(RETRY, RETRIED)
     gap = _wait_on_gap(item, agent, cause, entries)
@@ -588,6 +599,11 @@ def settle(
     the item waits and the value is `unrun`, shaped like launch()'s with no verdict. `counted_by_caller` is the
     wall-clock cap of a run whose caller counts and routes it (the epic completion check): it runs once and its value
     is returned as it is."""
+    with run_item.working_on(item.repo, item.number):  # the runs launched here are for this item (run_item)
+        return _settle(item, agent, key, launch, missing, resume, counted_by_caller, unrun)
+
+
+def _settle(item, agent, key, launch, missing, resume, counted_by_caller, unrun) -> Settled:
     if counted_by_caller is not None:
         return Settled(launch(counted_by_caller, {}))
     while True:
@@ -631,6 +647,7 @@ def settle_unattached(
             log(
                 f"no_verdict: {subject}: the {agent} ended without a verdict ({cause}), retrying once"
             )
+            fleet_events.run(agent, fleet_events.RETRIED)
             timeout = max(timeout, AGENT_TIMEOUT_CEILING_SECONDS)
     gap = _file_gap(GAP_TITLE, subject, agent, cause, instance=None)
     if gap is None:

@@ -77,11 +77,13 @@ class QuickstartTest(unittest.TestCase):
                 installation_permissions=lambda: {"acme": dict(app_spec.PERMISSIONS)},
                 http_status=lambda url: 200, sqs_attributes=lambda q: {}, delivery_log=lambda: None,
                 repo_labels=lambda repo: set(onboard.canonical_labels()), environ={})
-            answers = {"your GitHub login": "acme", "Repos to enable": "1", "Install the systemd": "y"}
+            answers = {"your GitHub login": "acme", "Repos to enable": "1", "Install the systemd": "y",
+                       "Only pick up issues": ""}
             env = setup.Env(
                 ask=lambda prompt: next(v for k, v in answers.items() if prompt.startswith(k)),
                 flow=lambda args, env: flow, probes=lambda: probes,
-                visible_repos=lambda: [("acme/widgets", True)], existing_labels=lambda repo: set(),
+                visible_repos=lambda: [("acme/widgets", True)], user_exists=lambda login: True,
+                existing_labels=lambda repo: set(),
                 create_label=lambda repo, name, color, text: created.append(name),
                 systemd_available=lambda: True, unit_dir=lambda: units)
             with (mock.patch.dict(os.environ, {config.ENV_VAR: str(cfg_path)}),
@@ -110,12 +112,17 @@ class QuickstartTest(unittest.TestCase):
         steps = {c[0]: c for c in doc_commands(INSTALL) if c[0] != "setup"}
         for name in ("init", "doctor", "onboard", "service"):
             self.assertIn(name, steps, f"the manual route has no `biffo-fleet {name}` step")
+
+        def api(path, token, method="GET", body=None):
+            if path.startswith("/installation/repositories?"):
+                return {"repositories": [{"full_name": steps["onboard"][1]}]}
+            created.append(body["name"])
+
         with (mock.patch.object(init_app, "Flow", lambda: flow),
               mock.patch.object(doctor, "Probes", lambda: probes),
               mock.patch("consumer.gh_app.installation_token", lambda owner: "t"),
               mock.patch("consumer.gh_app._api_list", lambda path, token: []),
-              mock.patch("consumer.gh_app._api",
-                         lambda path, token, method="GET", body=None: created.append(body["name"]))):
+              mock.patch("consumer.gh_app._api", api)):
             rc, _, err = self.cli(steps["init"])
             self.assertEqual(rc, 0, err)
             self.assertTrue(self.cfg_path.is_file())

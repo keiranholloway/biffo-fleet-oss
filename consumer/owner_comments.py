@@ -19,7 +19,7 @@ import re
 import subprocess
 from typing import NamedTuple
 
-from consumer import config, gh_app
+from consumer import config, gh_app, reads
 from consumer.credentials import env_for
 
 # GitHub's own authorAssociation vocabulary for "this commenter has real standing on this
@@ -182,17 +182,20 @@ def _normalised(comment: dict) -> dict:
 
 def fetch_raw_comments(repo_full_name: str, issue_number: int) -> list[dict] | None:
     """Every comment on an issue or PR, oldest first, from the REST API: `gh ... --json comments` gives the App's
-    login bare and no account type, so its author cannot be identified. None when it cannot be read."""
-    result = _run(
-        ["gh", "api", "--paginate", f"repos/{repo_full_name}/issues/{issue_number}/comments?per_page=100",
-         "--jq", ".[]"],
-        env=env_for(repo_full_name),
+    login bare and no account type, so its author cannot be identified. None when it cannot be read. A re-read of
+    unchanged comments is a 304 (reads.conditional_get()), which costs no rate limit."""
+    result = reads.conditional_get(
+        _run, ["gh", "api", "--paginate", f"repos/{repo_full_name}/issues/{issue_number}/comments?per_page=100"],
+        env_for(repo_full_name),
     )
     if result.returncode != 0:
         return None
+    rows = reads.json_rows(result.stdout)
+    if rows is reads.COULD_NOT_READ:
+        return None
     try:
-        return [_normalised(json.loads(line)) for line in result.stdout.split("\n") if line.strip()]
-    except (json.JSONDecodeError, TypeError, AttributeError):
+        return [_normalised(row) for row in rows]
+    except (TypeError, AttributeError):
         return None
 
 

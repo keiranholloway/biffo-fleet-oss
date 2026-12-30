@@ -1,0 +1,33 @@
+name: Terraform
+
+# Only the Terraform modules are checked here, so this runs only when they change.
+on:
+  pull_request:
+    paths: ["deploy/**", ".github/workflows/terraform.yml"]
+  push:
+    branches: [main]
+    paths: ["deploy/**", ".github/workflows/terraform.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    name: terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: fmt
+        run: terraform -chdir=deploy/terraform fmt -check -recursive
+      - name: validate
+        run: |
+          terraform -chdir=deploy/terraform init -backend=false -input=false
+          terraform -chdir=deploy/terraform validate
+      - name: alarms fmt
+        run: terraform -chdir=deploy/alarms fmt -check
+      - name: alarms validate
+        run: |
+          terraform -chdir=deploy/alarms init -backend=false
+          terraform -chdir=deploy/alarms validate

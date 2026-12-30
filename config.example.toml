@@ -35,6 +35,15 @@ enabled = ["example-owner/example-repo"]
 # the poller reads the App's own webhook delivery log (the [aws] table is then not needed).
 source = "sqs"
 
+[intake]
+# Work only the issues that carry this label (at most 50 characters, no comma, double quote or line break, not one of
+# the fleet's own labels).
+# `setup` and `onboard` create it in each enabled repo. An issue without it is never triaged, claimed or written to;
+# adding it (by someone with write access) picks an issue up. A pull request is worked only if the fleet opened it or
+# it carries the label, and a failed CI or deploy run only if its commit came from such a pull request. With the AWS
+# edge, set the Terraform variable `intake_label` to the same value. Empty (default): every new issue.
+label = ""
+
 [aws]
 # The edge webhook-forwarder Lambda and its CloudWatch log group (default /aws/lambda/<name>).
 edge_lambda_name = "my-fleet-webhook-forwarder"
@@ -42,7 +51,9 @@ edge_lambda_name = "my-fleet-webhook-forwarder"
 # The public URL GitHub delivers webhooks to; `biffo-fleet doctor` checks it answers.
 # ingress_url = "https://example.invalid/webhook"
 # Optional: the S3 bucket of your dashboard. The poller writes `fleet-status.json` there: whether a Claude usage-limit
-# pause holds, its reset time and the number of limit hits in the last 7 days. Unset, nothing is published.
+# pause holds, its reset time and the number of limit hits in the last 7 days, and once an hour `fleet-metrics.json`:
+# agent runs, pauses, item stages and usage by hour for the last 30 days. Unset, nothing is published;
+# `fleet-metrics.json` is still written to the state directory every hour.
 # dashboard_bucket = "my-fleet-dashboard"
 
 [agents]
@@ -88,6 +99,7 @@ cache_dir = "~/.cache/biffo-fleet"
 # work_dir = "~/.cache/biffo-fleet/work"   # default: <cache_dir>/work
 browser_dir = "~/.local/share/biffo-fleet/browser"
 heartbeat_path = "~/.biffo-fleet-heartbeat"
+# usage_log = "~/.biffo-fleet-state/usage.jsonl"   # default: <state_dir>/usage.jsonl; JSON lines, one record per agent run
 
 [delivery.local_clones]
 # Repos deployed by a local cron rather than a workflow: owner/repo = the deploy clone whose HEAD is what runs.

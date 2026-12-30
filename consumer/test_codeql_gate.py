@@ -32,8 +32,7 @@ NEEDS_CODE_SECURITY = "gh: Code Security must be enabled for this repository to 
 NO_ANALYSIS = "gh: no analysis found (HTTP 404)"
 NO_PERMISSION = "gh: Resource not accessible by integration (HTTP 403)"
 FAILURES = (
-    NO_PERMISSION,
-    "gh: API rate limit exceeded for installation ID 1. (HTTP 403)",
+    NO_PERMISSION,  # a rate limit is no failed read: it pauses the fleet (test_github_rate_limit.py)
     "gh: Resource protected by organization SAML enforcement. (HTTP 403)",
     "gh: Not Found (HTTP 404)",
     "gh: Server Error (HTTP 502)",

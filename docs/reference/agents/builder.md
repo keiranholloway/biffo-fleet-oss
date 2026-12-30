@@ -7,6 +7,7 @@ Fixes exactly what a prosecutor's BROKEN/INERT findings name.
 **Description.** Fixes exactly what an independent prosecutor's own BROKEN/INERT findings describe, nothing more. Given the findings verbatim and the checked-out repository. Does NOT commit or push -- a separate, deterministic step does that only on a genuine FIXED verdict. NOT for open-ended feature work, NOT for anything the findings don't name.
 
 - **Model:** `sonnet`
+- **Effort level:** `high`
 - **Tools:** Read, Grep, Glob, Bash, Edit, Write
 - **Brief:** `.claude/agents/builder.md`
 - **Permissions:** `.claude/settings/builder.settings.json` (35 denied patterns, 0 allowed)

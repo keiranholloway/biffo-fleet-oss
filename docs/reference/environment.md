@@ -6,7 +6,7 @@ Every variable the code reads. Prefer the config file; these are overrides and p
 
 | Variable | Description |
 |---|---|
-| `ANTHROPIC_API_KEY` | Read by `biffo-fleet doctor`: if set, counts as a Claude login (otherwise `claude auth status` or `~/.claude/.credentials.json` is used). |
+| `ANTHROPIC_API_KEY` | Read by `biffo-fleet doctor` when its test run cannot tell whether Claude authenticates (offline, say): if set, counts as a login (otherwise `claude auth status` is used). |
 | `BIFFO_FLEET_CONFIG` | Path of the operator config file (default `~/.config/biffo-fleet/config.toml`). |
 | `DISPLAY` | Read by `biffo-fleet setup`: on Linux, with neither this nor `WAYLAND_DISPLAY`, no browser is opened. |
 | `ENABLED_REPOS` | Forwarder Lambda only: comma-separated `owner/repo` allow-list applied at the edge. |
@@ -19,6 +19,7 @@ Every variable the code reads. Prefer the config file; these are overrides and p
 | `FLEET_TEST_HARNESS` | Set by `scripts/test.sh`: marks a hermetic test run. Never set it in production. |
 | `FLEET_VISIBILITY_EXTEND_SECONDS` | Seconds between the poller's extensions of an in-flight message's visibility (default 300). |
 | `GITHUB_WEBHOOK_SECRET` | The App's webhook secret; the poller verifies the signature of every delivery from SQS with it. Not used with the delivery log. |
+| `INTAKE_LABEL` | Forwarder Lambda only: the `[intake] label`, so the event that adds it is passed on. |
 | `PLAYWRIGHT_BROWSERS_PATH` | Read to find installed browsers; set by the fleet for agents from `[paths] browser_dir`. |
 | `QUEUE_URL` | URL of the SQS queue the poller long-polls (the `queue_url` Terraform output); not used with `[events] source = 'delivery-log'`. In the forwarder Lambda: the queue it sends to. |
 | `SSH_CONNECTION` | Read by `biffo-fleet setup`: set in an SSH session, so no browser is opened. |

@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
-      # The script needs Python 3.11+ (tomllib), which the runner's own python3 may not be.
+      # The script needs Python 3.13, which the runner's own python3 may not be.
       - name: Tag matches pyproject.toml and CHANGELOG.md
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
         run: uv run --no-project --python 3.13 scripts/check_release.py "${GITHUB_REF_NAME}"

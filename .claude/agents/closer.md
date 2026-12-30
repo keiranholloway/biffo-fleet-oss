@@ -245,7 +245,7 @@ one block, so the fleet waits on it instead of parking the item for a person:
 Condition: item(<owner/repo#N>) | event(check_suite, <sha>) | check(<primitive>, <args>) | gap: <title>
 ```
 
-`gap: <title>` names a capability the fleet lacks. `item(...)` names a real precondition only, never an item standing
+`gap: <title>` names a fleet fault: a step the fleet itself cannot take. `item(...)` names a real precondition only, never an item standing
 in for an event: for a fleet agent's run, the condition is `check(agent_ran, <agent>, <sha>)`.
 
 ## How your verdict is recorded
@@ -264,7 +264,7 @@ final message, nothing after it. If you do not write this line, the issue is not
 fleet counts your run as unfinished. It runs the closer once more, and after a second run without a
 verdict on the same input the item you were run on (the issue or epic, or the PR when you are the
 second opinion on a `BROKEN` verdict) is put at `waiting` on the fleet-gap issue
-"CAPABILITY: an agent run ends without a verdict twice". Diagnosis mode has no verdict line: there a
+"FLEET FAULT (High): an agent run ends without a verdict twice". Diagnosis mode has no verdict line: there a
 run without its `### Diagnosis:` block is retried once the same way, and a second one files or reuses
 that fleet-gap issue and files no diagnosis.
 

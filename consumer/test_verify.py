@@ -149,7 +149,7 @@ class PollWiringTest(unittest.TestCase):
 
     def test_verifier_takes_over_closure(self):
         ver, closure = self._run("handled")
-        ver.assert_called_once_with("owner/repo", 7, "Refs #1", "dev", None, "")
+        ver.assert_called_once_with("owner/repo", 7, "Refs #1", "dev", None, "", None)
         closure.assert_not_called()
 
     def test_falls_back_to_closure(self):
@@ -266,6 +266,60 @@ class RunVerifierTimeoutTest(unittest.TestCase):
             record, text = verify.run_verifier(Path("/tmp"), "brief", "o/r")
         self.assertIsNone(record)
         self.assertIn("timed out", text)
+
+
+class RunVerifierRecordTest(unittest.TestCase):
+    """biffo-fleet#1282: the verifier's record was discarded, and the run counted as having no verdict, because the
+    agent ended its message with a `VERDICT:` line after the record."""
+
+    def _run(self, text):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        out = Path(d.name) / "verifier-output.json"
+        out.write_text(json.dumps({"result": text}))
+        with patch("consumer.verify.run_bounded", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                patch("consumer.verify.agent_output_path", return_value=out), \
+                patch("consumer.verify.self_verify.is_fleet_repo", return_value=False):
+            return verify.run_verifier(Path("/tmp"), "brief", "o/r")
+
+    def test_a_line_after_the_record_does_not_discard_it(self):
+        for tail in ("\n\nVERDICT: fail", "\n\nVERDICT: unverifiable", ""):
+            with self.subTest(tail=tail):
+                record, _ = self._run(
+                    "Prose first.\n\n<!-- biffo-verification-record v1 -->\n### Verification record\n\n"
+                    "- [fail] the scout completes ranking\n  - evidence: it hit the 240s wall clock" + tail)
+                self.assertIsNotNone(record)
+                self.assertIn("- [fail] the scout completes ranking", record)
+
+    def test_a_record_cut_before_a_later_result_is_no_verdict(self):
+        head = "<!-- biffo-verification-record v1 -->\n### Verification record\n\n- [pass] item A\n"
+        fail = "\n- [fail] item B on dev\n  - evidence: HTTP 500"
+        for rest in ("  - evidence: ran the spec:\n    3 passed (12s)" + fail,
+                     "  - evidence: it wraps\nonto a second line" + fail,
+                     "- [FAIL] item B",
+                     "\n**Post-merge**" + fail,
+                     "\n### Post-merge" + fail,
+                     "- FAIL: item B\n  - evidence: HTTP 500"):
+            with self.subTest(rest=rest):
+                record, _ = self._run(head + rest)
+                self.assertIsNone(record)
+
+    def test_the_marker_counts_only_as_a_whole_line(self):
+        marker = "<!-- biffo-verification-record v1 -->"
+        text = (f"{marker}\n- [fail] item A\n- [pass] item B\n  - evidence: the comment has {marker}\n"
+                f"- [pass] item C\n\nThe record above starts with {marker} as asked.")
+        record, _ = self._run(text)
+        for item in ("- [fail] item A", "- [pass] item B", "- [pass] item C"):
+            self.assertIn(item, record)
+
+    def test_no_record_is_still_no_verdict(self):
+        record, _ = self._run("Prose only.\n\nVERDICT: fail")
+        self.assertIsNone(record)
 
 
 class DeliveryGateRefusedWaitTest(unittest.TestCase):

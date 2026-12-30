@@ -30,7 +30,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from consumer import no_verdict, pool, usage_limit
+from consumer import intake, no_verdict, pool, usage_limit
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import harden_agent_env, env_for
 from consumer.repos import load_enabled_repos
@@ -39,6 +39,7 @@ from consumer.decision import post_decision_proposal
 from consumer.dispatch import AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, checkout_pr, cleanup, install_dependencies, read_result_text, write_dispatch_status
 from consumer.reads import COULD_NOT_READ
 from consumer.owner_comments import fetch_raw_comments, fleet_bot_login, is_owner_comment, owner_input, trusted_comments
+from consumer.plan_preamble import shared_preamble_section
 from consumer.epic_state import current_issue_labels
 from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_WAITING
 from consumer.routes import route_for
@@ -345,7 +346,12 @@ EXISTING_LINE = re.compile(r"^[ \t]*Existing:[ \t]*(?:(?P<repo>[\w.-]+/[\w.-]+))
 ISSUE_REF = re.compile(r"(?<![\w./-])(?:(?P<repo>[\w.-]+/[\w.-]+))?#(?P<num>\d+)\b")
 
 
+# The footer format_plan_comment() appends under the planner's output: no part of the last milestone.
+_PLAN_FOOTER = re.compile(r"\n\(via [^\n]*'s planner\)\s*$")
+
+
 def _parse_milestone_blocks(text: str) -> list[tuple[str, str, list[int], str | None, str | None]]:
+    text = _PLAN_FOOTER.sub("", text)
     matches = list(MILESTONE_HEADER.finditer(text))
     blocks: list[tuple[str, str, list[int], str | None, str | None]] = []
     for i, match in enumerate(matches):
@@ -374,12 +380,31 @@ def _parse_milestone_blocks(text: str) -> list[tuple[str, str, list[int], str | 
 def parse_plan_comment(text: str) -> list[tuple[str, str]]:
     """Parses '### Milestone: <title>' blocks into (title, body) pairs -- the exact
     format planner.md's own brief requires the planner to use, so a deterministic step
-    can parse it without guessing. A trailing 'VERDICT: ...' line on the last milestone's
-    body is stripped. A milestone with an empty title or body after stripping is dropped,
-    never turned into a real issue with nothing in it. 'Depends-on:' lines are stripped
-    from the body too -- see parse_plan_dependencies() for what they mean.
+    can parse it without guessing. format_plan_comment()'s footer and a trailing 'VERDICT: ...'
+    line are stripped from the last milestone's body. A milestone with an empty title or body
+    after stripping is dropped, never turned into a real issue with nothing in it. 'Depends-on:'
+    lines are stripped from the body too -- see parse_plan_dependencies() for what they mean.
     """
     return [(title, body) for title, body, _, _, _ in _parse_milestone_blocks(text)]
+
+
+def parse_plan_preamble(text: str) -> str:
+    """What the plan says above its first milestone, for all of them: without format_plan_comment()'s action line and
+    marker paragraph (a plan an owner posts starts with the marker paragraph too). "" when there is nothing else.
+    """
+    from consumer.decision_options import strip_action
+
+    first = MILESTONE_HEADER.search(text)
+    if first is None:
+        return ""
+    head = strip_action(text[:first.start()])
+    if head.lstrip("#* ").startswith(PLAN_COMMENT_MARKER):
+        paragraph, *rest = re.split(r"\r?\n[ \t]*\r?\n", head, maxsplit=1)
+        if "reply" in paragraph and "Approved" in paragraph:
+            head = "".join(rest)
+        else:  # a bare marker line: what follows it in the same paragraph is the plan's own
+            head = head.partition("\n")[2]
+    return head.strip()
 
 
 def parse_plan_dependencies(text: str) -> dict[int, list[int]]:
@@ -439,8 +464,9 @@ def _read_issue(repo: str, number: int, fields: str):
 
 def open_referenced_issues(epic_repo: str, text: str):
     """{(repo, number): title} of the OPEN issues (not PRs) `text` names by `#N` or `owner/repo#N`. A closed issue,
-    or one GitHub says does not exist, is left out. COULD_NOT_READ when any referenced issue could not be read: never
-    a filter that is missing issues (milestones would then duplicate open issues)."""
+    one GitHub says does not exist, or one without the intake label is left out. COULD_NOT_READ when any referenced
+    issue or its labels could not be read: never a filter that is missing issues (milestones would then duplicate
+    open issues)."""
     found: dict[tuple[str, int], str] = {}
     seen: set[tuple[str, int]] = set()
     enabled = load_enabled_repos() | {epic_repo}
@@ -450,12 +476,47 @@ def open_referenced_issues(epic_repo: str, text: str):
         if key in seen or repo not in enabled:
             continue
         seen.add(key)
-        data = _read_issue(repo, key[1], "state,title,url")
+        data = _read_issue(repo, key[1], "state,title,url,labels")
         if data is COULD_NOT_READ:
             return COULD_NOT_READ
         if isinstance(data, dict) and data.get("state") == "OPEN" and "/pull/" not in (data.get("url") or ""):
-            found[key] = data.get("title") or ""
+            allowed = intake.may_reuse(repo, key[1], data.get("labels"))
+            if allowed is COULD_NOT_READ:
+                return COULD_NOT_READ
+            if allowed:
+                found[key] = data.get("title") or ""
     return found
+
+
+def _file_unlabelled_existing(epic_repo: str, epic_number: int, milestones: list[tuple[str, str]],
+                              repos: dict[int, str], existing: dict[int, tuple[str, int]]) -> None:
+    """Takes out of `existing` each open issue without the intake label: the fleet would never work it, so the epic
+    would wait on it for good. Its milestone is filed instead, in that issue's repo unless the plan names one, and
+    points at it as the spec. Updates `milestones`, `repos` and `existing` in place; unreadable labels defer."""
+    if not intake.label():
+        return
+    enabled = {r.casefold() for r in load_enabled_repos() | {epic_repo}}
+    for position, (repo, number) in list(existing.items()):
+        if repo.casefold() not in enabled:  # it never had the label created in it, and may not be readable
+            continue
+        data = _read_issue(repo, number, "state,url,labels")
+        allowed = True
+        if data is COULD_NOT_READ:
+            allowed = COULD_NOT_READ
+        elif isinstance(data, dict) and data.get("state") == "OPEN" and "/pull/" not in (data.get("url") or ""):
+            allowed = intake.may_reuse(repo, number, data.get("labels"))
+        if allowed is COULD_NOT_READ:
+            pool.defer(f"{epic_repo}#{epic_number}: the labels of {repo}#{number} could not be read, so its plan is "
+                       "not approved yet", pool.RecordUnread)
+        if allowed:
+            continue
+        del existing[position]
+        title, body = milestones[position - 1]
+        spec = (f"Spec: {repo}#{number}. It does not carry the intake label, so the fleet leaves it alone and works "
+                "this issue instead.")
+        milestones[position - 1] = (title, f"{spec}\n\n{body}".rstrip())
+        if repo != epic_repo:
+            repos.setdefault(position, repo)
 
 
 def _norm_title(title: str) -> str:
@@ -517,12 +578,15 @@ def create_milestone_issues(
     dependencies: dict[int, list[int]] | None = None,
     repos: dict[int, str] | None = None,
     existing: dict[int, tuple[str, int]] | None = None,
+    preamble: str = "",
 ) -> list[int | str]:
     """Opens one real issue per milestone (except those in `existing` -- {position: (repo,
     number)} of already-open issues the milestone merely names: no duplicate is filed, and
     a `Depends-on` on that position resolves to the existing issue), body-prefixed with its parent epic -- the
     literal convention fleet v1's own fleet-planner already used, so the existing
-    triage/closure machinery picks these up with zero new code.
+    triage/closure machinery picks these up with zero new code. The plan's shared `preamble`
+    (parse_plan_preamble()) goes into every body, quoted and apart from the milestone's own text; nothing is
+    classified or routed by it.
 
     Cross-repo (`repos` = {position: target repo}): a milestone is filed in its target
     repo using THAT repo's credentials (env_for(target)). Its parent line becomes the
@@ -556,7 +620,7 @@ def create_milestone_issues(
         if target is None:
             log(f"epic: milestone {position} names repo {repos.get(position)!r}, not the epic's repo or an enabled one -- refused")
             preserve_failed_filing(
-                "epic", repo_full_name, title, body,
+                "epic", repo_full_name, title, shared_preamble_section(preamble, f"#{epic_number}") + body,
                 subprocess.CompletedProcess([], 1, "", f"refused: repo {repos.get(position)!r} is not enabled"),
             )
             continue
@@ -569,8 +633,8 @@ def create_milestone_issues(
         refs = [ref for ref in (refs_by_position.get(d) for d in wanted) if ref]
         deps = [f"{ref[0]}#{ref[1]}" for ref in refs]
         depends = f"Depends-on: {', '.join(deps)}\n\n" if deps and position in owner_positions else ""
-        full_body = f"Part of {parent}\n\n{depends}{body}"
-        args = ["gh", "issue", "create", "--repo", target, "--title", title, "--body", full_body]
+        full_body = f"Part of {parent}\n\n{depends}{shared_preamble_section(preamble, parent)}{body}"
+        args = intake.create_args(target, ["gh", "issue", "create", "--repo", target, "--title", title, "--body", full_body])
         result = _run(args, env=env)
         if result.returncode != 0:
             preserve_failed_filing("epic", target, title, full_body, result)
@@ -665,8 +729,17 @@ def process_plan_approval(repo_full_name: str, epic_number: int) -> str:
     """The plan DECISION + a bare affirmation (poll.py has checked the author and the comment):
     creates the milestones and makes the epic wait on them, one `item(milestone)` condition each.
     Guards against a repeated approval by confirming the epic is still at the plan DECISION: once
-    the conditions are recorded it is `waiting`, and the milestones are never created twice.
+    the conditions are recorded it is `waiting`, and the milestones are never created twice. The check and the
+    filing run under one lease per epic, so a second approval handled at the same moment waits and then finds the
+    milestones already recorded (fleet-dashboard#107 filed every milestone twice without it).
     """
+    from consumer import lease
+
+    with lease.hold(lease.epic_approval_lease(repo_full_name, epic_number), wait=True):
+        return _process_plan_approval(repo_full_name, epic_number)
+
+
+def _process_plan_approval(repo_full_name: str, epic_number: int) -> str:
     from consumer import waiting
 
     current = current_issue_labels(repo_full_name, epic_number)
@@ -684,6 +757,7 @@ def process_plan_approval(repo_full_name: str, epic_number: int) -> str:
         return "the plan comment had no parseable milestones: left untouched"
 
     existing = parse_plan_existing(plan_comment, repo_full_name)
+    repos = parse_plan_repos(plan_comment)
     epic_text = _issue_text(repo_full_name, epic_number)
     if epic_text is COULD_NOT_READ:  # milestones are never filed without the duplicate filter or the owner's blocks
         pool.defer(f"{repo_full_name}#{epic_number}: the epic could not be read, so its plan is not approved yet",
@@ -696,9 +770,10 @@ def process_plan_approval(repo_full_name: str, epic_number: int) -> str:
                        "milestones cannot be checked for duplicates", pool.RecordUnread)
         for position, ref in duplicate_milestone_positions(milestones, referenced).items():
             existing.setdefault(position, ref)
+    _file_unlabelled_existing(repo_full_name, epic_number, milestones, repos, existing)
     created = create_milestone_issues(
         repo_full_name, epic_number, milestones, parse_plan_dependencies(plan_comment),
-        parse_plan_repos(plan_comment), existing,
+        repos, existing, parse_plan_preamble(plan_comment),
     )
     if not created and existing:
         log(f"epic: every milestone of {repo_full_name}#{epic_number} is an existing issue; none created")
@@ -989,10 +1064,13 @@ def file_gap_milestone(repo_full_name: str, epic_number: int, title: str, body: 
                        target: str | None = None) -> str:
     """Missing work on an epic becomes a new milestone (`Part of #<epic>`), its condition is added to the epic's record
     and the epic returns to `waiting` on it. `source` says who found the gap (the closer's check); `target` is the
-    enabled repo the work belongs in when it is not the epic's own (create_milestone_issues files it there)."""
+    enabled repo the work belongs in when it is not the epic's own (create_milestone_issues files it there). It carries
+    the plan's shared preamble like any other milestone."""
     from consumer import waiting
 
-    created = create_milestone_issues(repo_full_name, epic_number, [(title, body)], **({"repos": {1: target}} if target else {}))
+    preamble = parse_plan_preamble(find_latest_plan_comment(repo_full_name, epic_number) or "")
+    options = {**({"repos": {1: target}} if target else {}), **({"preamble": preamble} if preamble else {})}
+    created = create_milestone_issues(repo_full_name, epic_number, [(title, body)], **options)
     if not created:
         return "gap milestone filing FAILED: left untouched"
     links = ", ".join(f"#{n}" if isinstance(n, int) else str(n) for n in created)

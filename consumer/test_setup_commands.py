@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import os
+import re
 import stat
 import tempfile
 import tomllib
@@ -46,6 +47,11 @@ class ManifestTest(unittest.TestCase):
     def test_events_cover_every_routed_handler(self):
         handled = {h.split("/", 1)[0] for h in bounds.load_manifest()["event_handlers"]}
         self.assertEqual(handled, set(app_spec.EVENTS))
+
+    def test_onboard_skill_hook_subscribes_to_every_event(self):
+        skill = REPO / ".claude/skills/onboard_repo/SKILL.md"
+        subscribed = re.findall(r"-f 'events\[\]=(\w+)'", skill.read_text())
+        self.assertEqual(sorted(subscribed), sorted(app_spec.EVENTS))
 
     def test_gh_app_requirements_are_declared(self):
         from consumer import gh_app
@@ -257,7 +263,7 @@ class OnboardTest(_TmpCase):
         created = []
         rc, _, err = self.run_quiet(
             onboard.onboard, "acme/one", self.cfg_path, existing=lambda r: set(),
-            create=lambda r, n, c, d: created.append((r, n)))
+            create=lambda r, n, c, d: created.append((r, n)), sees=lambda r: True)
         self.assertEqual(rc, 0, err)
         self.assertEqual({n for _, n in created}, set(bounds.load_manifest()["labels"]))
         self.assertEqual(config.load(self.cfg_path).enabled_repo_list(),
@@ -266,12 +272,29 @@ class OnboardTest(_TmpCase):
     def test_only_missing_labels_and_idempotent_enable(self):
         created = []
         have = {"ready", "waiting"}
-        kw = dict(existing=lambda r: have, create=lambda r, n, c, d: created.append(n))
+        kw = dict(existing=lambda r: have, create=lambda r, n, c, d: created.append(n), sees=lambda r: True)
         self.run_quiet(onboard.onboard, "acme/one", self.cfg_path, **kw)
         self.assertNotIn("ready", created)
         before = self.cfg_path.read_text()
         self.run_quiet(onboard.onboard, "acme/one", self.cfg_path, **kw)
         self.assertEqual(self.cfg_path.read_text(), before)
+
+    def test_repo_outside_the_installation_is_refused(self):
+        wrote = []
+        rc, _, err = self.run_quiet(
+            onboard.onboard, "acme/one", self.cfg_path, existing=lambda r: set(),
+            create=lambda *a: wrote.append(a), sees=lambda r: False)
+        self.assertEqual(rc, 1)
+        self.assertIn("add it to the App's installation", err)
+        self.assertEqual(wrote, [])
+        self.assertFalse(self.cfg_path.exists())
+
+    def test_app_sees_reads_every_page_and_ignores_case(self):
+        pages = [[{"full_name": f"acme/r{i}"} for i in range(100)], [{"full_name": "Acme/One"}]]
+        with mock.patch("consumer.gh_app.installation_token", return_value="t"), \
+                mock.patch("consumer.gh_app._api", side_effect=[{"repositories": p} for p in pages * 2]):
+            self.assertTrue(onboard.app_sees("acme/one"))
+            self.assertFalse(onboard.app_sees("acme/two"))
 
     def test_edits_inline_list_and_enabled_file(self):
         self.cfg_path.parent.mkdir(parents=True)

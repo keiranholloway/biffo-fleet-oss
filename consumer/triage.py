@@ -20,7 +20,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from consumer import no_verdict, pool
+from consumer import fleet_events, no_verdict, pool
 from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.ci_evidence import default_branch_ci_evidence
@@ -430,6 +430,8 @@ def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title:
         token, full_text = settled.value
         if settled.waiting:
             return settled.waiting
+        if token:
+            fleet_events.stage(repo_full_name, issue_number, fleet_events.TRIAGED)
 
         # An issue that already carries `epic` always goes to the planner, whatever the agent
         # answered: the owner's approval of the decomposition is never skipped by a triage judgement.

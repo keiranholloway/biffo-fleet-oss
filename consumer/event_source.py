@@ -391,7 +391,8 @@ class DeliveryLogSource:
             _log(f"poll: delivery {guid} -- the log holds no payload for this {entry['event']} delivery, discarding")
             self._finish(guid)
             return None
-        forward, reason = should_forward(entry["event"], payload)  # the same filter as the AWS edge
+        forward, reason = should_forward(entry["event"], payload,  # the same filter as the AWS edge
+                                         intake_label=config.get().intake_label)
         if not forward:
             _log(f"poll: delivery {guid} -- nothing to do for {reason}")
             self._finish(guid)

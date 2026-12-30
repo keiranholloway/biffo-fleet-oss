@@ -35,15 +35,16 @@ CONFIG_DESCRIPTIONS = {
     "app.key_path": "Path of the App's private key (PEM, mode 0600).",
     "owners.logins": "Human logins whose comments count as the owner's. The first is the primary owner.",
     "owners.legacy_fleet_logins": "Logins the fleet wrote as before it was a GitHub App, kept so old history is still recognised.",
-    "repos.fleet": "The repo holding this fleet's own code: self-deploy, capability gaps, edge deploy, temp hygiene.",
+    "repos.fleet": "The repo holding this fleet's own code: self-deploy, fleet faults, edge deploy, temp hygiene.",
     "repos.template": "Optional upstream template repo that template-owned changes are routed to. Setting it enables the `biffo` extension unless `[extensions] enabled` says otherwise.",
     "repos.enabled": "List of `owner/repo` the fleet acts on.",
     "repos.enabled_file": "File with one `owner/repo` per line, read fresh each time. Used when `enabled` is not given.",
     "events.source": "Where events come from: `sqs` (default, the AWS ingress queue) or `delivery-log` (the App's webhook delivery log, no AWS).",
+    "intake.label": "Work only the issues that carry this label (default empty: every new issue). At most 50 characters, no comma, double quote or line break, not one of the fleet's own labels in any case. `setup` and `onboard` create it in each enabled repo; an issue without it is never acted on. A pull request is worked only if the fleet opened it or it carries the label, and a failed CI or deploy run is diagnosed only if its commit came from such a pull request. With the AWS edge, set the Terraform variable `intake_label` to the same value.",
     "aws.edge_lambda_name": "Name of the edge webhook-forwarder Lambda.",
     "aws.edge_log_group": "CloudWatch log group of that Lambda (default `/aws/lambda/<edge_lambda_name>`).",
     "aws.ingress_url": "Public webhook URL GitHub delivers to; `biffo-fleet doctor` probes it (default unset).",
-    "aws.dashboard_bucket": "S3 bucket the poller writes the public usage-limit status (`fleet-status.json`) to; unset, nothing is published.",
+    "aws.dashboard_bucket": "S3 bucket the poller writes the public usage-limit status (`fleet-status.json`) and the hourly `fleet-metrics.json` to; unset, nothing is published (`fleet-metrics.json` is still written to the state directory).",
     "agents.heavy_hook_repos": "Repos whose pre-push hook legitimately runs for minutes.",
     "agents.max_consecutive_rebases": "Rebases of one PR the rebaser may resolve in a row before the PR waits on the merge order (default 5, at least 1).",
     "agents.timeouts": "Table of `owner/repo = seconds`: per-repo agent wall-clock cap (default 600).",
@@ -56,6 +57,7 @@ CONFIG_DESCRIPTIONS = {
     "paths.work_dir": "Where agents' checkouts are made (default `<cache_dir>/work`).",
     "paths.browser_dir": "Playwright browser install directory (default `~/.local/share/biffo-fleet/browser`).",
     "paths.heartbeat_path": "Heartbeat file the poller touches (default `~/.biffo-fleet-heartbeat`).",
+    "paths.usage_log": "Usage log: JSON lines, one record per agent run (default `<state_dir>/usage.jsonl`).",
     "installations": "Optional table of `owner = installation id`. Left out, installations are discovered through `GET /app/installations` and cached.",
     "credentials.cloudwatch_readonly": "Table of `owner = path`: a JSON file of read-only CloudWatch credentials for that owner.",
     "credentials.live_test": "Table of `owner = path`: a JSON file of live-test credentials for that owner (`biffo` extension).",
@@ -76,9 +78,10 @@ ENV_DESCRIPTIONS = {
     "FLEET_TEST_HARNESS": "Set by `scripts/test.sh`: marks a hermetic test run. Never set it in production.",
     "QUEUE_URL": "URL of the SQS queue the poller long-polls (the `queue_url` Terraform output); not used with `[events] source = 'delivery-log'`. In the forwarder Lambda: the queue it sends to.",
     "GITHUB_WEBHOOK_SECRET": "The App's webhook secret; the poller verifies the signature of every delivery from SQS with it. Not used with the delivery log.",
+    "INTAKE_LABEL": "Forwarder Lambda only: the `[intake] label`, so the event that adds it is passed on.",
     "ENABLED_REPOS": "Forwarder Lambda only: comma-separated `owner/repo` allow-list applied at the edge.",
     "PLAYWRIGHT_BROWSERS_PATH": "Read to find installed browsers; set by the fleet for agents from `[paths] browser_dir`.",
-    "ANTHROPIC_API_KEY": "Read by `biffo-fleet doctor`: if set, counts as a Claude login (otherwise `claude auth status` or `~/.claude/.credentials.json` is used).",
+    "ANTHROPIC_API_KEY": "Read by `biffo-fleet doctor` when its test run cannot tell whether Claude authenticates (offline, say): if set, counts as a login (otherwise `claude auth status` is used).",
     "SSH_CONNECTION": "Read by `biffo-fleet setup`: set in an SSH session, so no browser is opened.",
     "SSH_TTY": "Read by `biffo-fleet setup`, as `SSH_CONNECTION`.",
     "DISPLAY": "Read by `biffo-fleet setup`: on Linux, with neither this nor `WAYLAND_DISPLAY`, no browser is opened.",
@@ -342,7 +345,7 @@ def agent_pages() -> dict[str, str]:
         perms = settings.get("permissions", {})
         lines = [PREAMBLE, f"# Agent: `{name}`\n\n{AGENT_ROLE[name]}\n\n",
                  f"**Description.** {fm.get('description', '')}\n\n",
-                 (f"- **Model:** `{fm.get('model', '')}`\n- **Tools:** {fm.get('tools', '')}\n"
+                 (f"- **Model:** `{fm.get('model', '')}`\n- **Effort level:** `{settings.get('effortLevel', '')}`\n- **Tools:** {fm.get('tools', '')}\n"
                  f"- **Brief:** `.claude/agents/{name}.md`\n"
                  f"- **Permissions:** `.claude/settings/{name}.settings.json` "
                  f"({len(perms.get('deny', []))} denied patterns, {len(perms.get('allow', []))} allowed)\n\n")]

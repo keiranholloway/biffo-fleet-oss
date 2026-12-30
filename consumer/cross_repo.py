@@ -25,7 +25,7 @@ from consumer.branding import PRODUCT_NAME
 import re
 import subprocess
 
-from consumer import pool
+from consumer import intake, pool
 from consumer.credentials import KNOWN_OWNERS, env_for
 from consumer.reads import COULD_NOT_READ
 from consumer.filing_failure import preserve_failed_filing
@@ -85,7 +85,8 @@ def file_cross_repo_issue(source_repo: str, source_issue_number: int, target_rep
         return None
     full_body = f"Filed from {source_repo}#{source_issue_number}\n\n{body}"
     result = _run(
-        ["gh", "issue", "create", "--repo", target_repo, "--title", title, "--body", full_body],
+        intake.create_args(target_repo, ["gh", "issue", "create", "--repo", target_repo, "--title", title,
+                                         "--body", full_body]),
         env=env_for(target_repo),
     )
     if result.returncode != 0:
@@ -221,7 +222,11 @@ def filed_elsewhere(source_repo: str, source_number: int):
         if view is COULD_NOT_READ:
             return COULD_NOT_READ
         if isinstance(view, dict) and view.get("state") == "OPEN":
-            still_open[repo] = number
+            allowed = intake.may_reuse(repo, number)
+            if allowed is COULD_NOT_READ:
+                return COULD_NOT_READ
+            if allowed:  # one without the intake label is left alone: the work is filed again, with it
+                still_open[repo] = number
     return still_open
 
 

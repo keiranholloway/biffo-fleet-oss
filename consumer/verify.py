@@ -15,10 +15,10 @@ import sys
 import subprocess
 from pathlib import Path
 
-from consumer import no_verdict, pool
+from consumer import intake, no_verdict, pool
 from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
-from consumer.closure import check_issue_closure, fetch_issue, fleet_evidence_for, post_issue_comment
+from consumer.closure import check_issue_closure, fetch_issue, fleet_evidence_for, is_closed, post_issue_comment
 from consumer.credentials import agent_env_for, env_for, with_browser
 from consumer.dispatch import (
     AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, agent_output_path, checkout_pr, cleanup,
@@ -75,7 +75,9 @@ RUN_SPECS_LINE = (
 FAIL_NOT_UNVERIFIABLE_LINE = (
     "\n\nWhen a live step cannot proceed because the system under test errors or fails (a run ends `failed`, a 5xx, a "
     "timeout, data the feature should produce is missing), that item is `fail`, with what failed as the evidence. "
-    "`unverifiable` is only for when YOU lack access, credentials, a tool or a URL to check it."
+    "`unverifiable` is only for when YOU lack access, credentials, a tool or a URL to check it, or when what you must "
+    "observe is not due yet (the next scheduled run or publish): never end your run to wait for it, and never wait "
+    "for it past your run's deadline; name `check(time_reached, <ISO-8601 UTC time>)` in a `### Blocked by` block."
 )
 
 
@@ -119,7 +121,10 @@ def run_verifier(workdir: Path, brief: str, repo_full_name: str, timeout: int | 
             result["cause"] = no_verdict.NO_OUTPUT
             return None, "(the verifier produced no output at all)"
         full_text = read_result_text(output_path)
-        record = parse_record(full_text)
+        # The record is read up to its last result line: a line the agent adds after it (seen: `VERDICT: fail`,
+        # biffo-fleet#1282) is not part of the record and no longer discards it. A result or evidence line after an
+        # unrecognised one does: the record is never passed on without it.
+        record = record_in(full_text, reject_cut=True)
         if record is None or not record.results:
             result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
@@ -135,13 +140,14 @@ def run_verifier(workdir: Path, brief: str, repo_full_name: str, timeout: int | 
 
 
 def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | None, base_ref: str, head_ref: str | None = None,
-                          unverified: str = "") -> str | None:
+                          unverified: str = "", issue_number: int | None = None) -> str | None:
     """Returns None when this PR's issue has no live done-when items (caller then runs the
     ordinary closure check), else a human-readable outcome string (verification and closer
     handoff were handled here, or were skipped as already done). `unverified` (what the prosecutor could not
     check, closure.unverified_at_merge()) goes to the closer with the record. An issue, its comments or its labels that
     could not be read defer the step (pool.RecordUnread): never "not an issue", "not yet verified" or "still waiting"."""
-    issue_number = find_referenced_issue(pr_body, head_ref)
+    if issue_number is None:  # no waiting item was named: the issue the PR names
+        issue_number = find_referenced_issue(pr_body, head_ref)
     if issue_number is None:
         return None
     issue = fetch_issue(repo_full_name, issue_number, strict=True)
@@ -149,6 +155,8 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
         pool.defer(f"{repo_full_name}#{issue_number}: the issue could not be read", pool.RecordUnread)
     if issue is None:
         return None
+    if is_closed(issue):
+        return f"issue #{issue_number} is closed: post-merge step not run"
     body = issue.get("body", "") or ""
     cls = classify_issue_body(body)
     items = list(cls.live_items) + list(cls.post_merge_items)
@@ -212,11 +220,12 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
     if settled.waiting:
         # Nothing was verified: the issue waits, and no closure check runs on it meanwhile.
         return f"issue #{issue_number}: {settled.waiting}"
-    evidence = f"{marker_for(repo_full_name, pr_number)}\n{record_text}{paid_gate.run_marker(fp, record_text)}"
+    beside = beside_record(full_text)  # posted too: a redelivery runs the closer on the comment alone
+    evidence = f"{marker_for(repo_full_name, pr_number)}\n{record_text}{beside}{paid_gate.run_marker(fp, record_text)}"
     if not post_issue_comment(repo_full_name, issue_number, evidence):
         return f"issue #{issue_number}: evidence comment FAILED to post -- closer not invoked"
     closer = check_issue_closure(repo_full_name, issue_number, title, body, base_ref,
-                                 extra_evidence=_with(record_text + missing_section(full_text), unverified))
+                                 extra_evidence=_with(record_text + beside, unverified))
     return f"issue #{issue_number}: verified, evidence posted; closer: {closer}"
 
 
@@ -234,6 +243,14 @@ def missing_section(verifier_text: str) -> str:
 
     missing = parse_missing(verifier_text)
     return f"\n\nThe verifier's missing capability:\n{SECTION}\n{missing.line}" if missing is not None else ""
+
+
+def beside_record(verifier_text: str) -> str:
+    """What the verifier said beside its record that the closer routes on: its missing capability and its
+    `### Blocked by` condition. "" when it said neither."""
+    from consumer.precondition import verifier_section
+
+    return missing_section(verifier_text) + verifier_section(verifier_text)
 
 
 def delivery_gate(repo_full_name: str, issue_number: int) -> str | None:
@@ -320,8 +337,8 @@ def verify_live_issue(repo_full_name: str, issue_number: int, issue_title: str, 
     Returns an outcome string; "NONE: ..." when nothing was run or no trustworthy record
     came back (the caller decides the fallback: route_none()). `result["full_text"]` is the
     verifier's own output when it ran, so the caller can read its `### Missing capability`.
-    A missing capability the verifier names alongside its record goes to the closer with the
-    record: the record is re-formatted and would drop it.
+    A missing capability or `### Blocked by` condition the verifier names alongside its record goes to
+    the closer with the record (beside_record()): the record is re-formatted and would drop them.
     """
     undelivered = delivery_gate(repo_full_name, issue_number)
     if undelivered is not None:
@@ -381,10 +398,11 @@ def verify_live_issue(repo_full_name: str, issue_number: int, issue_title: str, 
     note = core_state_note(repo_full_name, issue_number)
     if note:
         record_text = f"{record_text.rstrip()}\n\n{note}\n"
+    beside = beside_record(full)
     if not post_issue_comment(
-            repo_full_name, issue_number, f"{marker}\n{record_text}{paid_gate.run_marker(fp, record_text)}"):
+            repo_full_name, issue_number, f"{marker}\n{record_text}{beside}{paid_gate.run_marker(fp, record_text)}"):
         return "NONE: evidence comment FAILED to post -- closer not invoked"
-    evidence = (f"{extra_evidence}\n\n{record_text}" if extra_evidence else record_text) + missing_section(full)
+    evidence = (f"{extra_evidence}\n\n{record_text}" if extra_evidence else record_text) + beside
     closer = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, base_ref, extra_evidence=evidence)
     return f"VERIFY: verified, evidence posted; closer: {closer}"
 
@@ -447,7 +465,8 @@ def reevaluate_unjudged_items() -> list[str]:
         log(f"verify: could not read the waiting issues of {repo}: none is re-evaluated this startup")
     for row in rows if isinstance(rows, list) else []:
         number = int(row["number"])
-        if STATE_EPIC in {label.get("name") for label in row.get("labels") or []}:
+        if STATE_EPIC in {label.get("name") for label in row.get("labels") or []} \
+                or intake.may_work_issue(repo, number, row.get("labels") or []) is not True:
             continue
         try:
             held = _held_by_no_heading(repo, number)

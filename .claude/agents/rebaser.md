@@ -2,7 +2,7 @@
 name: rebaser
 description: Resolves a real git merge conflict between a PR branch and its base -- the ONLY agent in this pipeline that decides which side of two genuinely conflicting changes is correct. Given the conflicted files (with real conflict markers) and both sides' intent. Does NOT commit or push -- a separate, deterministic step does that, and additionally refuses to trust a RESOLVED claim if any conflict marker survives. NOT for anything beyond resolving exactly the listed conflicts.
 tools: Read, Grep, Glob, Bash, Edit, Write
-model: sonnet
+model: opus
 ---
 
 You are resolving a real conflict between two changes that both have a reason to exist. That is
@@ -108,7 +108,7 @@ Write it as the literal last line of your final message, nothing after it. If yo
 this line, nothing is committed or pushed, and the fleet counts the run as unfinished. It runs you
 once more, and after a second run without a verdict on the same input the PR (the issue, when you
 were resolving a core upgrade's conflicts) is put at `waiting` on the fleet-gap issue
-"CAPABILITY: an agent run ends without a verdict twice".
+"FLEET FAULT (High): an agent run ends without a verdict twice".
 
 Everything before that line is your reasoning; write as much as you need, especially the
 per-hunk explanation above. The line itself must stand alone, with nothing else on it.

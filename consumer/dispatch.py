@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from consumer import config, pool, usage_limit
+from consumer import config, fleet_events, pool, run_item, usage_limit
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import agent_env_for, env_for
 from consumer.tmp_hygiene import agent_tmp_env, make_fleet_dir, remove_dir, is_npx_rename_fault
@@ -71,16 +71,25 @@ def run_bounded(args: list[str], cwd: Path | None = None, env: dict | None = Non
     of every agent run is read for a usage limit (usage_limit.end_of_run()): such a run raises pool.UsageLimited. Any
     other run that ended is noted in the run journal (run_journal.record())."""
     if _is_agent_run(args):
+        item, run_id = run_item.current(), run_item.new_run_id()  # the item this run is for, known here for certain
         with agent_slot(), agent_tmp_env(env) as agent_env:
+            run_item.tag_env(agent_env, item, run_id)  # the runner's usage record carries them too
+            run_item.tag_deadline(agent_env, timeout)  # set once the slot is held: the timeout starts below
             try:
                 result = _run_bounded(args, cwd, agent_env, timeout)
             except subprocess.TimeoutExpired:
+                _note_agent_run(args, fleet_events.INTERRUPTED, item, run_id)
                 _end_of_agent_run(args)
                 _journal_agent_run(args)
                 raise
-            _end_of_agent_run(args)
+            try:
+                _end_of_agent_run(args)
+            except BaseException:  # pool.UsageLimited: the run was cut short by a pause
+                _note_agent_run(args, fleet_events.INTERRUPTED, item, run_id)
+                raise
             if result.returncode == 0:  # else the runner got no output at all: no run to note
                 _journal_agent_run(args)
+            _note_agent_run(args, _agent_run_outcome(args, result), item, run_id)
             return result
     if _runs_repo_hooks(args):
         # The poller itself has no TMPDIR, so a repo's pre-commit/pre-push gate (pytest basetemp, node/tsx compile
@@ -93,6 +102,24 @@ def run_bounded(args: list[str], cwd: Path | None = None, env: dict | None = Non
 def _end_of_agent_run(args: list[str]) -> None:
     if len(args) > 5 and args[1] == "-m":  # <python> -m <runner module> agent brief output dir
         usage_limit.end_of_run(args[5])
+
+
+def _agent_run_outcome(args: list[str], result: subprocess.CompletedProcess) -> str:
+    """How an agent run that ended is told in fleet-metrics.json: a verdict line in its output, or none."""
+    if result.returncode != 0 or len(args) <= 5:
+        return fleet_events.NO_VERDICT
+    return fleet_events.verdict_outcome(args[5])
+
+
+def _note_agent_run(args: list[str], outcome: str, item: tuple[str, int] | None = None, run_id: str | None = None) -> None:
+    """Notes the run's outcome, its item and its run id in the fleet event log (consumer/fleet_events.py). Never
+    raises."""
+    try:
+        if len(args) > 3 and args[1] == "-m":  # <python> -m <runner module> agent ...
+            run_item.note_run(item, args[3], run_id or "")
+            fleet_events.run(args[3], outcome, *(item or (None, None)), run_id=run_id)
+    except Exception as e:  # noqa: BLE001 -- must never change how the run itself is handled
+        log(f"dispatch: could not note the {outcome} run in the event log: {e!r}")
 
 
 def _journal_agent_run(args: list[str]) -> None:
@@ -880,11 +907,12 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
         from consumer.ci_evidence import pr_head_ci_evidence  # lazy: ci_evidence imports this module
 
         ci = pr_head_ci_evidence(repo_full_name, head_sha, claim)
-        token, full_text = run_prosecution(workdir, build_brief(pr_title, workdir, install_status, claim, repo_full_name, owner_comments_text,
-                                                                ci_evidence=ci), repo_full_name,
-                                           timeout=max(no_verdict.run_timeout(item, key, head_sha)
-                                                       for key in ("prosecutor", no_verdict.SCOPE_RERUN)),
-                                           result=result)
+        with run_item.working_on(repo_full_name, pr_number):  # the prosecutor's run is for this PR
+            token, full_text = run_prosecution(workdir, build_brief(pr_title, workdir, install_status, claim, repo_full_name, owner_comments_text,
+                                                                    ci_evidence=ci), repo_full_name,
+                                               timeout=max(no_verdict.run_timeout(item, key, head_sha)
+                                                           for key in ("prosecutor", no_verdict.SCOPE_RERUN)),
+                                               result=result)
         if token is not None:
             no_verdict.forget_after_verdict(item, "prosecutor")
             if scope_rerun or token != "SURVIVES-INCOMPLETE":

@@ -26,7 +26,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
-from consumer import config
+from consumer import config, intake
 from consumer.credentials import env_for, git_identity_env
 from consumer.reads import COULD_NOT_READ, error_line
 
@@ -173,7 +173,8 @@ def is_fleet_merge(payload: dict) -> bool:
 def _file_issue(title: str, body: str) -> None:
     try:
         subprocess.run(
-            ["gh", "issue", "create", "--repo", FLEET_REPO, "--title", title, "--body", body],
+            intake.create_args(FLEET_REPO, ["gh", "issue", "create", "--repo", FLEET_REPO, "--title", title,
+                                            "--body", body]),
             capture_output=True, text=True, timeout=120, env=env_for(FLEET_REPO),
         )
     except (OSError, subprocess.SubprocessError) as e:

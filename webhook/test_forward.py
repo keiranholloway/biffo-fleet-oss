@@ -12,17 +12,12 @@ class ForwardTest(unittest.TestCase):
         self.env_patcher = patch.dict(os.environ, {"QUEUE_URL": "https://sqs.example/test-queue"})
         self.env_patcher.start()
         self.sqs_client = MagicMock()
-        # boto3 may not be installed where the tests run; stub it so the patch target resolves.
-        try:
-            import boto3  # noqa: F401, PLC0415
-        except ImportError:
-            fake_boto3 = MagicMock()
-            self.modules_patcher = patch.dict(sys.modules, {"boto3": fake_boto3})
-            self.modules_patcher.start()
-        else:
-            self.modules_patcher = None
-        self.boto_patcher = patch("boto3.client", return_value=self.sqs_client)
-        self.boto_patcher.start()
+        # Always stub boto3 rather than patching the real module's `client`: the real module can be half
+        # imported when a background thread (fleet-metrics) is importing it, and has no `client` yet.
+        fake_boto3 = MagicMock()
+        fake_boto3.client.return_value = self.sqs_client
+        self.modules_patcher = patch.dict(sys.modules, {"boto3": fake_boto3})
+        self.modules_patcher.start()
 
         global forward
         import webhook.forward as forward  # noqa: PLC0415
@@ -31,9 +26,7 @@ class ForwardTest(unittest.TestCase):
         self.forward = forward
 
     def tearDown(self):
-        self.boto_patcher.stop()
-        if self.modules_patcher:
-            self.modules_patcher.stop()
+        self.modules_patcher.stop()
         self.env_patcher.stop()
 
     def test_forwards_body_and_relevant_headers(self):
@@ -58,6 +51,15 @@ class ForwardTest(unittest.TestCase):
                 "x-github-delivery": {"DataType": "String", "StringValue": "some-uuid"},
             },
         )
+
+    def test_the_intake_label_comes_from_the_environment(self):
+        event = {"body": '{"action": "labeled", "label": {"name": "Fleet"}}',
+                 "headers": {"x-github-event": "issues"}}
+        self.forward.handler(event, None)
+        self.sqs_client.send_message.assert_not_called()
+        with patch.dict(os.environ, {"INTAKE_LABEL": "fleet"}):
+            self.forward.handler(event, None)
+        self.sqs_client.send_message.assert_called_once()
 
     def test_missing_headers_are_simply_omitted_not_an_error(self):
         event = {"body": "{}", "headers": {}}

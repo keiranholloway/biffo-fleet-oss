@@ -24,10 +24,11 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from consumer import config, pool, reads
+from consumer import config, intake, just_filed, pool, reads
 from consumer.credentials import env_for
 from consumer.cross_repo import file_cross_repo_issue
 from consumer.owner_comments import trusted_issues
+from consumer.plan_preamble import without_shared_preamble
 from consumer.reads import COULD_NOT_READ
 
 TEMPLATE_REPO = config.get().template_repo  # [repos] template
@@ -159,16 +160,39 @@ def find_existing_issue(source_repo: str, source_issue_number: int, pr: bool = F
     """The biffo-template issue routed from the source, None when there is none; COULD_NOT_READ when the lookup could
     not be read: never "none", which files a duplicate of one that exists. Callers file nothing on it."""
     items = _list_template_issues("find_existing_issue", f"{source_repo}#{source_issue_number}",
-                                  f'"{source_repo}#{source_issue_number}" in:body', "number,body,state,author")
+                                  f'"{source_repo}#{source_issue_number}" in:body', "number,body,state,author,labels")
     if items is COULD_NOT_READ:
         return COULD_NOT_READ
     mark = marker(source_repo, source_issue_number, pr)
     # Prefer an open issue; otherwise reuse the newest matching closed one (the change already shipped
     # or is being adopted) rather than filing a duplicate every sweep.
-    matches = [i for i in trusted_issues(items) if mark in (i.get("body") or "")]
+    matches = [i for i in trusted_issues(items) if mark in (i.get("body") or "")
+               and (str(i.get("state", "")).upper() != "OPEN"
+                    or intake.may_reuse(TEMPLATE_REPO, int(i["number"]), i.get("labels") or []) is True)]
     open_ones = [i for i in matches if str(i.get("state", "")).upper() == "OPEN"]
     pool = open_ones or matches
     return max(int(i["number"]) for i in pool) if pool else None
+
+
+TEMPLATE_FILING = "template-filing"  # held across every lookup-then-create of a routed biffo-template issue
+
+
+def _paths_key(paths: list[str]) -> str:
+    return "template-paths:" + "\n".join(sorted(paths))
+
+
+def _record_filed(number: int, source_key: str, paths: list[str]) -> None:
+    just_filed.record(source_key, number)
+    just_filed.record(_paths_key(paths), number)
+
+
+def _filed_unlisted(key: str):
+    """The open biffo-template issue filed for `key` that the search does not show yet: number, None, COULD_NOT_READ."""
+    issue = just_filed.still_open(TEMPLATE_REPO, key)
+    if issue is None or issue is COULD_NOT_READ:
+        return issue
+    allowed = intake.may_reuse(TEMPLATE_REPO, issue["number"], issue.get("labels") or [])
+    return issue["number"] if allowed is True else None
 
 
 REUSE_CLOSED_DAYS = 7
@@ -184,11 +208,13 @@ def find_issue_naming_paths(paths: list[str]):
     if not paths:
         return None
     items = _list_template_issues("find_issue_naming_paths", paths[0], f'"{paths[0]}" in:body',
-                                  "number,body,state,closedAt,author")
+                                  "number,body,state,closedAt,author,labels")
     if items is COULD_NOT_READ:
         return COULD_NOT_READ
-    named = [i for i in trusted_issues(items, owners=True) if all(p in (i.get("body") or "") for p in paths)]
-    open_ones = [int(i["number"]) for i in named if str(i.get("state", "")).upper() == "OPEN"]
+    named = [i for i in trusted_issues(items, owners=True)
+             if all(p in without_shared_preamble(i.get("body") or "") for p in paths)]
+    open_ones = [int(i["number"]) for i in named if str(i.get("state", "")).upper() == "OPEN"
+                 and intake.may_reuse(TEMPLATE_REPO, int(i["number"]), i.get("labels") or []) is True]
     if open_ones:
         return max(open_ones)
     cutoff = datetime.now(timezone.utc) - timedelta(days=REUSE_CLOSED_DAYS)
@@ -427,16 +453,23 @@ def route_template_owned(workdir: Path, source_repo: str, source_issue_number: i
         return result
 
     patch = _run(["git", "diff", "--cached", "--no-renames", "HEAD", "--", *template_paths], cwd=workdir, env=env).stdout
-    number = find_existing_issue(source_repo, source_issue_number)
-    if number is COULD_NOT_READ:  # not "none": nothing is filed, a duplicate may be (the step is left for redelivery)
-        pool.defer(f"{source_repo}#{source_issue_number}: the template issues it routed to could not be read",
-                   pool.RecordUnread)
-    if number is None:
-        number = file_cross_repo_issue(
-            source_repo, source_issue_number, TEMPLATE_REPO,
-            f"{issue_title} (template-owned change needed by {source_repo}#{source_issue_number})",
-            format_template_issue_body(source_repo, source_issue_number, template_paths, patch, unchecked=unchecked),
-        )
+    key = f"template-source:{marker(source_repo, source_issue_number)}"
+    with just_filed.hold(TEMPLATE_FILING):
+        number = find_existing_issue(source_repo, source_issue_number)
+        if number is None:
+            number = _filed_unlisted(key)
+        if number is COULD_NOT_READ:  # not "none": nothing is filed, a duplicate may be (left for redelivery)
+            pool.defer(f"{source_repo}#{source_issue_number}: the template issues it routed to could not be read",
+                       pool.RecordUnread)
+        if number is None:
+            number = file_cross_repo_issue(
+                source_repo, source_issue_number, TEMPLATE_REPO,
+                f"{issue_title} (template-owned change needed by {source_repo}#{source_issue_number})",
+                format_template_issue_body(source_repo, source_issue_number, template_paths, patch,
+                                           unchecked=unchecked),
+            )
+            if number is not None:
+                _record_filed(number, key, template_paths)
     if number is None:
         result.error = f"template-owned paths changed ({', '.join(template_paths)}) but filing in {TEMPLATE_REPO} failed"
         result.step_failed = True
@@ -486,19 +519,27 @@ def route_refused_pr(workdir: Path, source_repo: str, pr_number: int, pr_title: 
         template_paths = named or template_paths
         patch = _run(["git", "diff", "--cached", "--no-renames", base, "--", *template_paths],
                      cwd=workdir, env=env).stdout
-        number = find_existing_issue(source_repo, pr_number, pr=True)
-        if number is None:
-            number = find_issue_naming_paths(template_paths)  # the same change is already asked for: link, never duplicate
-        if number is COULD_NOT_READ:  # not "none": nothing is filed, and the caller does not escalate over it
-            pool.defer(f"{source_repo}#{pr_number}: the template issues it routed to could not be read",
-                       pool.RecordUnread)
-        if number is None:
-            number = file_cross_repo_issue(
-                source_repo, pr_number, TEMPLATE_REPO,
-                f"{pr_title} (template-owned change needed by {source_repo}#{pr_number})",
-                format_template_issue_body(source_repo, pr_number, template_paths, patch, pr=True,
-                                           context=f"{refusal.strip()}\n\n{context.strip()}"),
-            )
+        key = f"template-source:{marker(source_repo, pr_number, True)}"
+        with just_filed.hold(TEMPLATE_FILING):
+            number = find_existing_issue(source_repo, pr_number, pr=True)
+            if number is None:
+                number = _filed_unlisted(key)
+            if number is None:
+                number = find_issue_naming_paths(template_paths)  # the same change is already asked for: link it
+            if number is None:
+                number = _filed_unlisted(_paths_key(template_paths))
+            if number is COULD_NOT_READ:  # not "none": nothing is filed, and the caller does not escalate over it
+                pool.defer(f"{source_repo}#{pr_number}: the template issues it routed to could not be read",
+                           pool.RecordUnread)
+            if number is None:
+                number = file_cross_repo_issue(
+                    source_repo, pr_number, TEMPLATE_REPO,
+                    f"{pr_title} (template-owned change needed by {source_repo}#{pr_number})",
+                    format_template_issue_body(source_repo, pr_number, template_paths, patch, pr=True,
+                                               context=f"{refusal.strip()}\n\n{context.strip()}"),
+                )
+                if number is not None:
+                    _record_filed(number, key, template_paths)
         if number is None:
             return None
         from consumer.extensions.biffo import core_upgrade

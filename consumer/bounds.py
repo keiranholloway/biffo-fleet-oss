@@ -39,7 +39,7 @@ _PASS_FN_RE = re.compile(r"^(maybe_)?run_pass$|^run_.*_pass$")
 # Fixed-vocabulary sections whose values are lists of strings; the dict ones are per-agent.
 LIST_SECTIONS = (
     "issue_states", "labels", "state_markers", "dedup_markers",
-    "agent_types", "event_handlers", "triggers", "env_knobs", "check_primitives",
+    "agent_types", "event_handlers", "triggers", "env_knobs", "check_primitives", "fault_severities",
 )
 DICT_SECTIONS = ("verdict_tokens",)
 NUMERIC_SECTIONS = ("max_recheck_attempts", "STALL_ESCALATE_SECONDS", "USAGE_LIMIT_DECISION_DAYS",
@@ -291,6 +291,14 @@ def scan_agent_types(root: str) -> set[str]:
     return {f[:-3] for f in os.listdir(d) if f.endswith(".md")}
 
 
+def scan_fault_severities(root: str) -> set[str]:
+    """The fleet fault severities (ADR-0021): `SEVERITIES` in consumer/capability_gap.py."""
+    tree = _parse(root, os.path.join("consumer", "capability_gap.py"))
+    if tree is None:
+        return set()
+    return {v for name, value in _module_assigns(tree) if name == "SEVERITIES" for v in _str_consts(value)}
+
+
 def scan_check_primitives(root: str) -> set[str]:
     tree = _parse(root, os.path.join("consumer", "checks.py"))
     out: set[str] = set()
@@ -313,6 +321,7 @@ def scan(root: str = REPO_ROOT) -> dict:
     result["triggers"] = scan_triggers(root)
     result["env_knobs"] = scan_env_knobs(root)
     result["check_primitives"] = scan_check_primitives(root)
+    result["fault_severities"] = scan_fault_severities(root)
     return result
 
 
@@ -409,7 +418,7 @@ def is_allowed(section: str, value: str, manifest: dict | None = None) -> bool:
 
 def enforce(section: str, value: str, setter: str, repo: str | None = None, number: int | None = None) -> bool:
     """Runtime gate for the state-writing paths. Returns True if `value` may be written.
-    Otherwise logs an error and files one deduplicated CAPABILITY issue in biffo-fleet (via
+    Otherwise logs an error and files one deduplicated fleet fault issue in biffo-fleet (via
     capability_gap.file_capability_gap); repeat refusals of the same item file nothing more
     in this process, and the helper dedupes across processes by exact title."""
     if is_allowed(section, value):
@@ -422,13 +431,13 @@ def enforce(section: str, value: str, setter: str, repo: str | None = None, numb
         try:
             from consumer.capability_gap import file_capability_gap
 
-            title = f"CAPABILITY: {value!r} is not in fleet-bounds.yml {section}"
-            body = (f"Blocker class: CAPABILITY\n\n`{setter}` was asked to write {value!r} "
+            title = f"FLEET FAULT (Standard): {value!r} is not in fleet-bounds.yml {section}"
+            body = (f"Blocker class: FLEET FAULT\n\n`{setter}` was asked to write {value!r} "
                     f"({section}), which is not in `{MANIFEST_NAME}`, so the write was refused.\n\n"
                     f"Live instance: {where}\n\nTo resolve: {ADVICE}.")
             file_capability_gap(title, body, instance=where, marker=f"<!-- bounds-refusal:{section}:{value} -->")
         except Exception as e:  # noqa: BLE001
-            print(f"bounds: could not file capability gap: {e}", flush=True)
+            print(f"bounds: could not file the fleet fault: {e}", flush=True)
     return False
 
 

@@ -7,6 +7,7 @@ Post-merge live verification of an issue's live done-when items.
 **Description.** Post-merge live verification of an issue's live done-when items against the deployed or merged state, using live test credentials and browsers when available. Produces a structured verification record. NOT for building, NOT for fixing, NOT for closing.
 
 - **Model:** `sonnet`
+- **Effort level:** `high`
 - **Tools:** Read, Grep, Glob, Bash
 - **Brief:** `.claude/agents/verifier.md`
 - **Permissions:** `.claude/settings/verifier.settings.json` (48 denied patterns, 4 allowed)

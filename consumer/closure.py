@@ -21,7 +21,8 @@ import subprocess
 from contextvars import ContextVar
 from pathlib import Path
 
-from consumer import config, no_verdict, run_journal
+from consumer import config, intake, no_verdict, run_journal
+from consumer.plan_preamble import without_shared_preamble
 from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.live_done_when import FAIL, OWN_EVIDENCE_HEADING, RECORD_MARKER, UNJUDGEABLE, UNVERIFIABLE, record_in, unquoted_items
@@ -29,6 +30,7 @@ from consumer.credentials import agent_env_for, env_for
 from consumer.dispatch import AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, checkout_pr, cleanup, install_dependencies, read_result_text, write_dispatch_status
 from consumer.issue_ref import find_referenced_issue
 from consumer.closure_gaps import extract_gaps, format_marker, is_verification_limit
+from consumer.issue_state import current_issue_view
 from consumer.routes import apply_route
 from consumer.labels import apply_label
 from consumer.transition import Item
@@ -607,6 +609,12 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
     confirm then waits, verifies live or re-queues, rather than staying silent or asking the owner
     (a separate cold-check closer would route them to needs-human).
     """
+    try:
+        view = current_issue_view(repo_full_name, issue_number)
+    except RuntimeError:  # no token for the owner: not "closed"; the checkout below needs one and says so
+        view = None
+    if view is not None and view[0]:  # nothing to judge: no agent, no comment
+        return "the issue is closed: closure check not run"
     workdir = checkout_pr(repo_full_name, default_branch)
     write_dispatch_status(workdir, repo_full_name, issue_number, "checking if secretly done" if quiet else "closing")
     try:
@@ -628,7 +636,7 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
                 resume=no_verdict.RESUME_INTAKE if quiet else no_verdict.RESUME_CLOSER, counted_by_caller=caller_cap)
         token, full_text = settled.value
         if settled.waiting:
-            if not quiet:
+            if not quiet and no_verdict.ALREADY_HELD not in settled.waiting:  # said when the wait was recorded
                 post_issue_comment(repo_full_name, issue_number, format_comment(token, f"{full_text}\n\n{settled.waiting}"))
             return settled.waiting
         said = token
@@ -924,7 +932,7 @@ def _covering_milestone(gap: str, milestones: list[tuple[str, str, str]]) -> str
     if not subject:
         return None
     for ref, title, body in milestones:
-        if subject <= _stems(f"{title} {body}"):
+        if subject <= _stems(f"{title} {without_shared_preamble(body)}"):
             return ref
     return None
 
@@ -963,6 +971,7 @@ def _cannot_verify(repo_full_name: str, issue_number: int, issue_title: str, iss
     closer lacks but the live verifier has (a browser, writing on dev) sends the item to the verifier, once per
     closure check. Anything else goes to `needs-human` with `cause` (a stable line) and the closer's text: a missing
     ability no agent has (`### Missing capability`, from the closer or the verifier) is the cause when one is named.
+    An UNVERIFIED check whose closer or verifier named a `### Blocked by` condition waits on it first.
     `verifier_run` is the live verifier's run in this check, if it ran."""
     from consumer.abilities import fault, gap_ability, held_by, parse_missing
     from consumer.escalate import item_cause
@@ -982,6 +991,11 @@ def _cannot_verify(repo_full_name: str, issue_number: int, issue_title: str, iss
         if not verified.startswith("NONE"):
             return f"{token}: dispatched verifier for `{for_verifier.name}` -- {verified}"
         said += [m for m in (parse_missing(verifier_run.get("full_text")),) if m is not None]
+    if token == "UNVERIFIED":
+        waited = _wait_on_named_condition(repo_full_name, issue_number, issue_body, full_text, extra_evidence,
+                                          verifier_run, pending_items)
+        if waited is not None:
+            return waited
     missing = next((m for m in said if gap_ability(m, ("closer", "verifier")) is not None), said[0] if said else None)
     ability = gap_ability(missing, ("closer", "verifier"))
     covered = _wait_on_covering_item(repo_full_name, issue_number, token, missing, full_text) \
@@ -1007,6 +1021,33 @@ def _cannot_verify(repo_full_name: str, issue_number: int, issue_title: str, iss
         detail = f"{full_text}\n\nLive verifier: {verifier_run['outcome']}"
     ok = apply_route("closer", token, repo_full_name, issue_number, cause=cause, detail=detail)
     return f"{token}: {cause}; {'needs-human' if ok else 'label FAILED'}, left open"
+
+
+def _wait_on_named_condition(repo_full_name: str, issue_number: int, issue_body: str, full_text: str,
+                             extra_evidence: str, verifier_run: dict,
+                             pending_items: list[tuple[str, str]] | None) -> str | None:
+    """The issue waits on the `### Blocked by` condition the closer named, else the one the verifier named beside
+    its record (or in this check's run). None when neither named one the fleet can wait on."""
+    from consumer import precondition
+
+    verifier_text = verifier_run.get("full_text") or ""
+    named = (precondition.parse_blocked(full_text),
+             precondition.parse_blocked(verifier_text) or precondition.from_verifier_section(extra_evidence))
+    for cond in dict.fromkeys(c for c in named if c is not None):
+        waited = precondition.wait_for_closer(Item(repo_full_name, issue_number), cond,
+                                              f"{full_text}\n\n{verifier_text}".strip())
+        if waited is None:
+            continue
+        unmet = pending_items or [(i, waited) for i in _unmet_items(issue_body, full_text,
+                                                                    f"{verifier_text}\n{extra_evidence}")]
+        if unmet:
+            comment = format_pending_comment("UNVERIFIED", unmet, full_text)
+        else:
+            comment = format_comment("UNVERIFIED", full_text, note=f"waiting on {waited}, the precondition named for "
+                                     "this check; the closer runs again when it is met.")
+        post_issue_comment(repo_full_name, issue_number, comment)
+        return f"UNVERIFIED: waiting on {waited}"
+    return None
 
 
 _REF_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/(\d+)|((?:[\w.-]+/)?[\w.-]+)?#(\d+)")
@@ -1054,13 +1095,15 @@ def _covering_item(repo_full_name: str, issue_number: int, subject: str) -> str 
     if len(words) < 3:
         return None
     rows = waiting._gh_json(repo_full_name, ["issue", "list", "--repo", repo_full_name, "--state", "open",
-                                             "--limit", "100", "--json", "number,title,body,author"])
+                                             "--limit", "100", "--json",
+                                             "number,title,body,author,labels"])
     if not isinstance(rows, list):
         return COULD_NOT_READ
     for row in trusted_issues(rows, owners=True):
-        if int(row.get("number") or 0) == issue_number:
+        number = int(row.get("number") or 0)
+        if number == issue_number or intake.may_work_issue(repo_full_name, number, row.get("labels") or []) is not True:
             continue
-        shared = words & _stems(f"{row.get('title') or ''} {row.get('body') or ''}")
+        shared = words & _stems(f"{row.get('title') or ''} {without_shared_preamble(row.get('body') or '')}")
         if len(shared) >= 3 and len(shared) >= 0.6 * len(words):
             return f"{repo_full_name}#{row['number']}"
     return None
@@ -1322,7 +1365,9 @@ def _fleet_step_failed(repo_full_name: str, issue_number: int, token: str, cause
     return f"{token}: {cause}; {'needs-human' if ok else 'label FAILED'}, left open"
 
 
-_NOT_AN_ISSUE_RE = re.compile(r"Could not resolve to an Issue|\bHTTP 404\b")
+# gh says "Could not resolve to an Issue with the number of N" or, in newer versions, "...to an issue or pull request
+# with the number of N": both mean there is no such issue (fleet-dashboard#107 was refused on the second).
+_NOT_AN_ISSUE_RE = re.compile(r"Could not resolve to an (?:issue|pull request)|\bHTTP 404\b", re.IGNORECASE)
 
 
 def _issue_answer(result: subprocess.CompletedProcess):
@@ -1355,13 +1400,13 @@ def read_issue(repo_full_name: str, issue_number: int, fields: str):
 
 
 def fetch_issue(repo_full_name: str, issue_number: int, *, strict: bool = False):
-    """{"title", "body"} of the issue, or None when it cannot be fetched (any failure). With `strict`, None is only
-    GitHub's answer that there is no such issue, and COULD_NOT_READ is any other failure (the read is tried
+    """{"title", "body", "state"} of the issue, or None when it cannot be fetched (any failure). With `strict`,
+    None is only GitHub's answer that there is no such issue, and COULD_NOT_READ is any other failure (the read is tried
     reads.TRIES times): a caller that acts on "not an issue" must pass it and defer on COULD_NOT_READ."""
     if strict:
-        return read_issue(repo_full_name, issue_number, "title,body")
+        return read_issue(repo_full_name, issue_number, "title,body,state")
     result = _run(
-        ["gh", "issue", "view", str(issue_number), "--repo", repo_full_name, "--json", "title,body"],
+        ["gh", "issue", "view", str(issue_number), "--repo", repo_full_name, "--json", "title,body,state"],
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
@@ -1370,6 +1415,11 @@ def fetch_issue(repo_full_name: str, issue_number: int, *, strict: bool = False)
         return json.loads(result.stdout)
     except json.JSONDecodeError:
         return None
+
+
+def is_closed(issue: dict) -> bool:
+    """True when the fetched issue says it is closed."""
+    return str(issue.get("state") or "").upper() == "CLOSED"
 
 
 def unverified_at_merge(repo_full_name: str, pr_number: int | None):
@@ -1394,7 +1444,7 @@ def unverified_at_merge(repo_full_name: str, pr_number: int | None):
 
 
 def check_closure_from_merged_pr(repo_full_name: str, pr_body: str | None, base_ref: str, head_ref: str | None = None,
-                                 unverified: str = "") -> str:
+                                 unverified: str = "", issue_number: int | None = None) -> str:
     """The intrinsic trigger this exists for: given a PR that just merged, find the issue
     it names via `Refs #N` (find_referenced_issue -- deliberately refuses to guess when
     ambiguous) and run the full closure check against it, checked out at `base_ref` (the
@@ -1406,7 +1456,8 @@ def check_closure_from_merged_pr(repo_full_name: str, pr_body: str | None, base_
     whole point is that nobody has to remember to trigger this by hand. `unverified` is what the prosecutor
     could not check (unverified_at_merge()).
     """
-    issue_number = find_referenced_issue(pr_body, head_ref)
+    if issue_number is None:  # no waiting item was named: the issue the PR names
+        issue_number = find_referenced_issue(pr_body, head_ref)
     if issue_number is None:
         return "no single Refs #N issue identified in the merged PR's body -- closure check not run"
 
@@ -1418,6 +1469,8 @@ def check_closure_from_merged_pr(repo_full_name: str, pr_body: str | None, base_
                    pool.RecordUnread)
     if issue is None:
         return f"Refs #{issue_number}, but could not fetch it as an issue (may not be one) -- closure check not run"
+    if is_closed(issue):
+        return f"issue #{issue_number} is closed: closure check not run"
 
     outcome = check_issue_closure(repo_full_name, issue_number, issue.get("title", ""), issue.get("body", ""), base_ref,
                                   extra_evidence=unverified)

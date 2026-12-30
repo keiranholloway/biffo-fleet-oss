@@ -1,6 +1,7 @@
-"""`biffo-fleet onboard owner/repo`: create the canonical labels in the repo and enable it.
+"""`biffo-fleet onboard owner/repo`: create the canonical labels (and the `[intake] label`, when set) in the repo and
+enable it.
 
-Labels first, then the enabled list, so the poller never acts on a repo whose labels are missing. The
+A repo the App's installation does not include is refused before anything is written. Labels first, then the enabled list, so the poller never acts on a repo whose labels are missing. The
 labels are the `labels` section of fleet-bounds.yml (consumer.labels.CANONICAL_LABELS, which
 consumer/test_bounds.py keeps equal to it). The enabled list is edited where the config keeps it: the
 file named by `[repos] enabled_file`, else the `[repos] enabled` array in config.toml.
@@ -28,12 +29,34 @@ _STYLE = {  # name -> (colour, description); anything not listed gets the defaul
     "deploy-failure": ("b60205", "A deploy run failed"),
 }
 _DEFAULT_STYLE = ("ededed", "biffo-fleet label")
+_INTAKE_STYLE = ("c5def5", "biffo-fleet: work the issues that carry this")  # the operator's [intake] label
 
 
 def canonical_labels() -> list[str]:
     from consumer.labels import CANONICAL_LABELS
 
     return sorted(CANONICAL_LABELS)
+
+
+def installation_repos(owner: str) -> list[dict]:
+    """Every repo `owner`'s installation of the App includes (`GET /installation/repositories`)."""
+    from consumer import gh_app
+
+    token = gh_app.installation_token(owner)
+    found: list[dict] = []
+    page = 1
+    while True:
+        rows = gh_app._api(f"/installation/repositories?per_page=100&page={page}", token)["repositories"]
+        found.extend(rows)
+        if len(rows) < 100:
+            return found
+        page += 1
+
+
+def app_sees(repo: str) -> bool:
+    """Whether the App's installation includes `repo`: one limited to selected repos does not gain new ones."""
+    rows = installation_repos(repo.split("/", 1)[0])
+    return repo.lower() in {row["full_name"].lower() for row in rows}
 
 
 def _existing_labels(repo: str) -> set[str]:
@@ -74,7 +97,9 @@ def set_toml_key(text: str, section: str, key: str, literal: str) -> str:
         lines.insert(start + 1, f"{key} = {literal}")
     else:
         j = i
-        depth = lines[i].split("#", 1)[0].count("[") - lines[i].split("#", 1)[0].count("]")
+        code = lines[i].split("#", 1)[0]
+        is_array = code.split("=", 1)[1].lstrip().startswith("[")  # a "[" inside a string opens nothing
+        depth = code.count("[") - code.count("]") if is_array else 0
         while depth > 0 and j + 1 < end:
             j += 1
             code = lines[j].split("#", 1)[0]
@@ -119,8 +144,9 @@ def enable_repo(repo: str, cfg_path: Path) -> str:
 
 def create_labels(repo: str, existing: Callable[[str], set] = _existing_labels,
                   create: Callable[[str, str, str, str], None] = _create_label,
-                  say: Callable[[str], None] = print) -> list[str]:
-    """Create whichever canonical labels `repo` lacks. Returns the names created."""
+                  say: Callable[[str], None] = print, intake: str = "") -> list[str]:
+    """Create whichever canonical labels `repo` lacks, and the `intake` label when one is set and missing
+    (GitHub compares label names without case). Returns the names created."""
     have = set(existing(repo))
     created = []
     for name in canonical_labels():
@@ -131,19 +157,30 @@ def create_labels(repo: str, existing: Callable[[str], set] = _existing_labels,
         create(repo, name, color, description)
         say(f"label {name}: created")
         created.append(name)
+    if intake:
+        if intake.casefold() in {name.casefold() for name in have}:
+            say(f"label {intake}: present")
+        else:
+            create(repo, intake, *_INTAKE_STYLE)
+            say(f"label {intake}: created")
+            created.append(intake)
     return created
 
 
 def onboard(repo: str, cfg_path: Path | None = None,
             existing: Callable[[str], set] = _existing_labels,
             create: Callable[[str, str, str, str], None] = _create_label,
-            say: Callable[[str], None] = print) -> int:
+            say: Callable[[str], None] = print,
+            sees: Callable[[str], bool] = app_sees) -> int:
     if not REPO_RE.match(repo):
         print(f"onboard: {repo!r} is not owner/repo", file=sys.stderr)
         return 2
     cfg_path = cfg_path or config.config_path()
     try:
-        create_labels(repo, existing, create, say)
+        if not sees(repo):
+            print(f"onboard: the App cannot see {repo}; add it to the App's installation", file=sys.stderr)
+            return 1
+        create_labels(repo, existing, create, say, config.load(cfg_path).intake_label)
         say(f"{repo}: {enable_repo(repo, cfg_path)}")
     except Exception as e:  # noqa: BLE001
         print(f"onboard: {e}", file=sys.stderr)

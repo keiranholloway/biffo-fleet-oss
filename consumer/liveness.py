@@ -30,7 +30,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from consumer import capability_gap, config, lease
+from consumer import capability_gap, config, intake, lease, usage_limit
 from consumer.credentials import env_for
 from consumer import waiting
 from consumer.issue_state import (
@@ -119,11 +119,13 @@ def _list_items(repo: str, label: str) -> list[dict]:
     out: list[dict] = []
     for kind in ("issue", "pr"):
         rows = _gh_list(repo, [kind, "list", "--repo", repo, "--state", "open", "--label", label, "--limit", "200",
-                               "--json", "number"])
+                               "--json", "number,labels,author" if kind == "pr" else "number,labels"])
         if rows is COULD_NOT_READ:
             _note_unread(repo, f"its `{label}` {kind}s")
             continue
-        read = with_comments(repo, [r for r in rows if isinstance(r, dict)])
+        read = with_comments(repo, [r for r in rows if isinstance(r, dict) and (
+            intake.may_work_pr(repo, int(r["number"]), r.get("author"), r.get("labels") or []) if kind == "pr"
+            else intake.may_work_issue(repo, int(r["number"]), r.get("labels") or [])) is True])
         if any(r["comments"] is None for r in read):
             _note_unread(repo, f"the comments of some `{label}` {kind}s")
         out.extend(r for r in read if r["comments"] is not None)
@@ -231,7 +233,8 @@ def find_stuck(repos, now: float | None = None, unread: list[str] | None = None)
     not be read is appended to `unread` (when given): a scan that read nothing of a repo found nothing stuck in it
     only in the sense that it did not look."""
     now = time.time() if now is None else now
-    lines: list[str] = []
+    logged_out = usage_limit.login_lost_line()
+    lines: list[str] = [logged_out] if logged_out else []
     _local.unread = unread if unread is not None else []
     try:
         return _find_stuck(repos, now, lines)
@@ -318,7 +321,9 @@ def scan(repos=None, now: float | None = None) -> str:
             if not lines:
                 return "nothing stuck in what could be read; the open report could not be looked up"
         for issue in listing or []:
-            if issue.get("title") == TITLE:
+            # an unlabelled issue with this title is someone else's: never taken as the report, so never written to
+            if issue.get("title") == TITLE and intake.may_reuse(
+                    capability_gap.FLEET_REPO, int(issue["number"]), issue.get("labels") or []) is True:
                 existing = int(issue["number"])
         if not lines:
             if unread:  # not "nothing stuck": what could not be read is not known to be clear, so the report stays open

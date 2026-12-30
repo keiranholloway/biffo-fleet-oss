@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 
+from consumer import intake, just_filed
 from consumer.credentials import env_for
 from consumer.decide import (
     base_branch_name,
@@ -54,7 +55,7 @@ def find_open_tracking_issue(repo_full_name: str, check_name: str) -> bool | Non
     None if the issue list couldn't be read."""
     result = _run(
         ["gh", "issue", "list", "--repo", repo_full_name, "--state", "open",
-         "--limit", str(OPEN_ISSUE_LIMIT), "--json", "number,body,author"],
+         "--limit", str(OPEN_ISSUE_LIMIT), "--json", "number,body,author,labels"],
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
@@ -66,7 +67,9 @@ def find_open_tracking_issue(repo_full_name: str, check_name: str) -> bool | Non
     if not isinstance(issues, list):
         return None
     marker = marker_for(repo_full_name, check_name)
-    return any(marker in (i.get("body") or "") for i in trusted_issues(issues))
+    return any(marker in (i.get("body") or "")
+               and intake.may_work_issue(repo_full_name, i.get("number"), i.get("labels") or []) is True
+               for i in trusted_issues(issues))
 
 
 def file_red_check_issue(repo_full_name: str, check: dict, pr_number: int, head_sha: str) -> bool:
@@ -81,8 +84,8 @@ def file_red_check_issue(repo_full_name: str, check: dict, pr_number: int, head_
         "a non-issue, explain why and close this issue."
     )
     result = _run(
-        ["gh", "issue", "create", "--repo", repo_full_name, "--title", title,
-         "--body", body, "--label", STATE_READY],
+        intake.create_args(repo_full_name, ["gh", "issue", "create", "--repo", repo_full_name, "--title", title,
+                                            "--body", body, "--label", STATE_READY]),
         env=env_for(repo_full_name),
     )
     if result.returncode != 0:
@@ -96,6 +99,8 @@ def check_merged_pr(repo_full_name: str, pr_number: int, head_sha: str,
     """Inspects the merged PR's full rollup and files one deduped `ready` issue per
     non-required failed check. A check whose dedup lookup could not be read is not filed. Returns a human-readable
     outcome."""
+    if not intake.require_pr(repo_full_name, pr_number):
+        return "not a pull request the fleet handles, not checked"
     details = failed_check_details(repo_full_name, pr_number)
     if details is COULD_NOT_READ:  # not "no completed failed checks". Not deferred: the handler also ran a deploy.
         return "the check rollup could not be read, not checked"
@@ -116,17 +121,20 @@ def check_merged_pr(repo_full_name: str, pr_number: int, head_sha: str,
         return "only required checks failed (or none non-required)"
     outcomes = []
     for check in offenders:
-        tracked = find_open_tracking_issue(repo_full_name, check["name"])
-        if tracked:
-            outcomes.append(f"{check['name']}: already tracked")
-        elif tracked is None:
-            # The open issues could not be read, so whether one already tracks this check is unknown: nothing is
-            # filed (a duplicate each time the lookup fails). Not deferred: the handler also ran a deploy.
-            log(f"merged_check: {repo_full_name} PR #{pr_number} could not read the open issues, so "
-                f"'{check['name']}' is not filed")
-            outcomes.append(f"{check['name']}: dedup lookup failed, not filed")
-        else:
-            outcomes.append(f"{check['name']}: filed={file_red_check_issue(repo_full_name, check, pr_number, head_sha)}")
+        # Held across the lookup and the create: two merges with the same red check file one issue.
+        with just_filed.hold(marker_for(repo_full_name, check["name"])):
+            tracked = find_open_tracking_issue(repo_full_name, check["name"])
+            if tracked:
+                outcomes.append(f"{check['name']}: already tracked")
+            elif tracked is None:
+                # The open issues could not be read, so whether one already tracks this check is unknown: nothing is
+                # filed (a duplicate each time the lookup fails). Not deferred: the handler also ran a deploy.
+                log(f"merged_check: {repo_full_name} PR #{pr_number} could not read the open issues, so "
+                    f"'{check['name']}' is not filed")
+                outcomes.append(f"{check['name']}: dedup lookup failed, not filed")
+            else:
+                filed = file_red_check_issue(repo_full_name, check, pr_number, head_sha)
+                outcomes.append(f"{check['name']}: filed={filed}")
     return "; ".join(outcomes)
 
 

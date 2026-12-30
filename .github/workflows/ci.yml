@@ -16,7 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        # A pull request runs the oldest supported version only; a push to main runs every supported one.
+        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.13"]') || fromJSON('["3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
       # setup-uv fetches its own CPython, so this works on the EC2 runner image as well
@@ -42,15 +43,23 @@ jobs:
       - name: Every matrix job must have succeeded
         run: |
           test "${{ needs.unit-suite-matrix.result }}" = "success"
-      # In this job because it is a required check. A pull request is checked out as its merge into the
-      # base branch, so HEAD^1 is the base and the difference is the pull request's own.
+      # The checks below are in this job because it is a required check. A pull request is checked out as
+      # its merge into the base branch, so HEAD^1 is the base and the difference is the pull request's own.
       - uses: actions/checkout@v4
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() }}
         with:
           fetch-depth: 2
-      # The script needs Python 3.11+ (tomllib), which the runner's own python3 may not be.
+      # The changelog script needs Python 3.13, which the runner's own python3 may not be.
       - uses: astral-sh/setup-uv@v5
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() }}
+      # The package job runs this too, for its export, but is not a required check: here a finding
+      # blocks the merge. The secret and the variable are as described there.
+      - name: Deny-list guard
+        if: ${{ !cancelled() }}
+        env:
+          BIFFO_FLEET_DENYLIST_CONTENT: ${{ secrets.BIFFO_FLEET_DENYLIST_CONTENT }}
+          DENYLIST_REQUIRED: ${{ vars.DENYLIST_REQUIRED }}
+        run: scripts/ci_denylist.sh
       - name: Only a release edits CHANGELOG.md
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: uv run --no-project --python 3.13 scripts/check_changelog_edit.py HEAD^1
@@ -71,62 +80,6 @@ jobs:
           uv pip install --python .venv boto3 pyyaml
       - name: Bounds guard
         run: scripts/test.sh consumer.test_bounds
-
-  release-build:
-    name: release-build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Build the sdist and wheel
-        run: uv build --out-dir dist
-      - name: The wheel installs into a fresh venv and runs
-        run: |
-          uv venv --python 3.13 "$RUNNER_TEMP/venv"
-          uv pip install --python "$RUNNER_TEMP/venv" dist/*.whl
-          "$RUNNER_TEMP/venv/bin/biffo-fleet" --help
-      - name: The installed wheel imports the poller
-        run: |
-          uv venv --python 3.13 .venv
-          uv pip install --python .venv boto3 pyyaml
-          PATH="$PWD/.venv/bin:$PATH" BIFFO_FLEET_TEST_BUILD=1 scripts/test.sh consumer.test_release.WheelBuildTest
-
-  export:
-    name: export
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install gitleaks
-        run: |
-          v=8.30.1
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${v}/gitleaks_${v}_linux_x64.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP" gitleaks
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      # The deny-list is kept outside the repo, in a secret. A repo that must have it sets the variable
-      # DENYLIST_REQUIRED=true; elsewhere (forks, the public repo) the guard is skipped without it.
-      - name: Deny-list guard
-        env:
-          BIFFO_FLEET_DENYLIST_CONTENT: ${{ secrets.BIFFO_FLEET_DENYLIST_CONTENT }}
-          DENYLIST_REQUIRED: ${{ vars.DENYLIST_REQUIRED }}
-        run: scripts/ci_denylist.sh
-      # The guard step sets $BIFFO_FLEET_DENYLIST when it ran; the export then scans with the same file.
-      - name: Export the public tree, with the secret and deny-list scans, zero findings
-        run: |
-          skip=
-          [ -n "${BIFFO_FLEET_DENYLIST:-}" ] || skip=--skip-denylist
-          python3 scripts/export_public.py "$RUNNER_TEMP/public-tree" $skip
-
-  quickstart:
-    name: quickstart
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Follow the installation guide's non-interactive steps in a fresh container, against fakes
-        run: |
-          docker run --rm -v "$PWD:/src:ro" python:3.13-slim sh /src/scripts/quickstart_ci.sh
 
   container:
     name: container
@@ -157,47 +110,53 @@ jobs:
         if: ${{ always() }}
         run: docker image rm -f "$IMAGE" || true
 
-  terraform:
-    name: terraform
+  # Four short checks in one job: each job starts its own runner, which costs more than the checks.
+  package:
+    name: package
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-      - name: fmt
-        run: terraform -chdir=deploy/terraform fmt -check -recursive
-      - name: validate
-        run: |
-          terraform -chdir=deploy/terraform init -backend=false -input=false
-          terraform -chdir=deploy/terraform validate
-
-  terraform-alarms:
-    name: terraform-alarms
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-      - name: fmt
-        run: terraform -chdir=deploy/alarms fmt -check
-      - name: validate
-        run: |
-          terraform -chdir=deploy/alarms init -backend=false
-          terraform -chdir=deploy/alarms validate
-
-  docs:
-    name: docs
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Python 3.13 venv with mkdocs
+      - name: Build the sdist and wheel
+        run: uv build --out-dir dist
+      - name: The wheel installs into a fresh venv and runs
+        run: |
+          uv venv --python 3.13 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv" dist/*.whl
+          "$RUNNER_TEMP/venv/bin/biffo-fleet" --help
+      - name: The installed wheel imports the poller
         run: |
           uv venv --python 3.13 .venv
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          uv pip install --python .venv mkdocs
+          uv pip install --python .venv boto3 pyyaml
+          PATH="$PWD/.venv/bin:$PATH" BIFFO_FLEET_TEST_BUILD=1 scripts/test.sh consumer.test_release.WheelBuildTest
+      - name: Install gitleaks
+        run: |
+          v=8.30.1
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${v}/gitleaks_${v}_linux_x64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      # The deny-list is kept outside the repo, in a secret. A repo that must have it sets the variable
+      # DENYLIST_REQUIRED=true; elsewhere (forks, the public repo) the guard is skipped without it.
+      - name: Deny-list guard
+        env:
+          BIFFO_FLEET_DENYLIST_CONTENT: ${{ secrets.BIFFO_FLEET_DENYLIST_CONTENT }}
+          DENYLIST_REQUIRED: ${{ vars.DENYLIST_REQUIRED }}
+        run: scripts/ci_denylist.sh
+      # The guard step sets $BIFFO_FLEET_DENYLIST when it ran; the export then scans with the same file.
+      - name: Export the public tree, with the secret and deny-list scans, zero findings
+        run: |
+          skip=
+          [ -n "${BIFFO_FLEET_DENYLIST:-}" ] || skip=--skip-denylist
+          python3 scripts/export_public.py "$RUNNER_TEMP/public-tree" $skip --public-repo example-owner/biffo-fleet
+      - name: Follow the installation guide's non-interactive steps in a fresh container, against fakes
+        run: |
+          docker run --rm -v "$PWD:/src:ro" python:3.13-slim sh /src/scripts/quickstart_ci.sh
+      - name: Python 3.13 venv with mkdocs
+        run: |
+          uv venv --python 3.13 "$RUNNER_TEMP/docs"
+          uv pip install --python "$RUNNER_TEMP/docs" mkdocs
       - name: Reference drift check
-        run: python3 scripts/gen_reference.py --check
+        run: '"$RUNNER_TEMP/docs/bin/python" scripts/gen_reference.py --check'
       - name: Build the site
-        run: mkdocs build --strict
+        run: '"$RUNNER_TEMP/docs/bin/mkdocs" build --strict'

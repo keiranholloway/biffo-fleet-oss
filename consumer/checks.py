@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from consumer.credentials import cloudwatch_credentials_for, env_for
-from consumer import config, event_state
+from consumer import config, event_state, intake
 from consumer.owner_comments import trusted_issues
 from consumer.reads import COULD_NOT_READ
 
@@ -361,11 +361,12 @@ def _resync_forget(plugin_repo: str, sha: str) -> None:
         pass
 
 
-def _open_resync_issue(instance: str, names: list[str], plugin_repo: str | None = None, sha: str | None = None) -> bool:
+def _open_resync_issue(instance: str, names: list[str], plugin_repo: str | None = None, sha: str | None = None):
     """True when `instance` has an open plugin-staleness or resync issue naming one of the plugin's names that can
     deliver `sha`: not waiting or needs-human, and its named commit (if any) is `sha` or contains it. Also True when
     the issues, or the comparison of an issue's commit with `sha`, could not be read: a resync may be open, so none is
-    dispatched (a second one would be a duplicate)."""
+    dispatched (a second one would be a duplicate). An issue without the intake label does not count; COULD_NOT_READ
+    when no other issue counts and one's labels could not be read."""
     out = _gh(["api", f"repos/{instance}/issues?state=open&per_page=100"], instance)
     if out.returncode != 0:
         print(f"checks: could not read {instance}'s open issues: a resync may be open, none is dispatched", flush=True)
@@ -375,6 +376,7 @@ def _open_resync_issue(instance: str, names: list[str], plugin_repo: str | None 
     except ValueError:
         print(f"checks: could not read {instance}'s open issues: a resync may be open, none is dispatched", flush=True)
         return True
+    unread = False
     # The template's staleness workflow files as the fleet's App, and owners file resyncs by hand.
     for issue in trusted_issues(issues if isinstance(issues, list) else [], owners=True):
         if issue.get("pull_request"):
@@ -384,6 +386,11 @@ def _open_resync_issue(instance: str, names: list[str], plugin_repo: str | None 
             continue
         labels = {str(lb.get("name") if isinstance(lb, dict) else lb).lower() for lb in issue.get("labels") or []}
         if labels & {"waiting", "needs-human"}:
+            continue
+        allowed = intake.may_reuse(instance, issue.get("number"), issue.get("labels"))
+        if allowed is COULD_NOT_READ:
+            unread = True
+        if allowed is not True:
             continue
         named = re.search(r"\bat\s+`?([0-9a-f]{7,40})\b", title)
         if named and sha and plugin_repo:
@@ -398,6 +405,9 @@ def _open_resync_issue(instance: str, names: list[str], plugin_repo: str | None 
             if not contained:
                 continue
         return True
+    if unread:
+        print(f"checks: could not read the labels of a resync issue in {instance}: none is dispatched", flush=True)
+        return COULD_NOT_READ
     return False
 
 
@@ -407,8 +417,15 @@ def _start_resync(plugin_repo: str, sha: str, behind_instances: list[str], names
     template = config.get().template_repo
     if not template:
         return "no template repo is configured, so no resync was started"
-    if any(_open_resync_issue(inst, names, plugin_repo, sha) for inst in behind_instances):
-        return "a plugin-staleness or resync issue is already open, so no resync was dispatched"
+    unread = False
+    for inst in behind_instances:
+        found = _open_resync_issue(inst, names, plugin_repo, sha)
+        if found is COULD_NOT_READ:
+            unread = True
+        elif found:
+            return "a plugin-staleness or resync issue is already open, so no resync was dispatched"
+    if unread:  # nothing is recorded, so the next re-check looks again
+        return "whether a resync issue carries the intake label could not be read, so no resync was dispatched yet"
     if not _resync_due(plugin_repo, sha):
         return f"a resync was already dispatched for this commit ({template} {RESYNC_WORKFLOW})"
     try:
@@ -830,12 +847,37 @@ def token_expires_within(file: str, days: float) -> dict:
     return _result(left <= float(days), f"token_expires_within({file}, {days}): expires {raw} ({left:.1f} days left)")
 
 
+TIME_REACHED_MAX_AHEAD_SECONDS = 2 * 24 * 60 * 60  # as far ahead as waiting.MAX_TIMED_RECHECKS reaches
+
+
+@_safe
+def time_reached(when: str) -> dict:
+    """Met once `when` (ISO-8601; UTC when it names no zone) has passed: the wait for something scheduled, such as
+    the next run of a cron job, that no event announces. An agent that would otherwise sleep toward it past its own
+    run deadline names `check(time_reached, <when>)` instead, and the check pass re-checks it (biffo-fleet#1329).
+    A time more than TIME_REACHED_MAX_AHEAD_SECONDS ahead (when the check is made) is `unevaluable`, so the wait is
+    refused (or ends) and the item routes on: no item is held for weeks on a mistyped year."""
+    label = f"time_reached({when})"
+    try:
+        at = _since_epoch(when)
+    except ValueError:
+        return {**_result(False, f"{label}: not an ISO-8601 time"), "unevaluable": True}
+    now = time.time()
+    stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+    if now >= at:
+        return _result(True, f"{label}: passed at {stamp}")
+    if at - now > TIME_REACHED_MAX_AHEAD_SECONDS:
+        return {**_result(False, f"{label}: {stamp} is more than {TIME_REACHED_MAX_AHEAD_SECONDS // 3600}h ahead"),
+                "unevaluable": True}
+    return _result(False, f"{label}: {int(at - now)}s to go, at {stamp}")
+
+
 CHECKS = {
     "file_exists": file_exists, "event_received": event_received, "edge_lambda_matches": edge_lambda_matches,
     "edge_drops": edge_drops, "workflow_succeeded": workflow_succeeded, "tag_exists": tag_exists,
     "release_published": release_published, "issue_closed": issue_closed, "pr_merged": pr_merged,
     "token_expires_within": token_expires_within, "npm_published": npm_published,
-    "delivered": delivered, "agent_ran": agent_ran,
+    "delivered": delivered, "agent_ran": agent_ran, "time_reached": time_reached,
 }
 CHECK_LINE = re.compile(r"^\s*(?:[-*]\s*)?Fleet-Check:\s*(\w+)\((.*)\)\s*$", re.M)
 

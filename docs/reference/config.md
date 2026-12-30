@@ -13,7 +13,7 @@ The operator config is a TOML file: `$BIFFO_FLEET_CONFIG`, default `~/.config/bi
 | `app.id` | Numeric App ID of your GitHub App. |
 | `app.key_path` | Path of the App's private key (PEM, mode 0600). |
 | `app.slug` | The App's slug; the bot acts as `<slug>[bot]`. |
-| `aws.dashboard_bucket` | S3 bucket the poller writes the public usage-limit status (`fleet-status.json`) to; unset, nothing is published. |
+| `aws.dashboard_bucket` | S3 bucket the poller writes the public usage-limit status (`fleet-status.json`) and the hourly `fleet-metrics.json` to; unset, nothing is published (`fleet-metrics.json` is still written to the state directory). |
 | `aws.edge_lambda_name` | Name of the edge webhook-forwarder Lambda. |
 | `aws.edge_log_group` | CloudWatch log group of that Lambda (default `/aws/lambda/<edge_lambda_name>`). |
 | `aws.ingress_url` | Public webhook URL GitHub delivers to; `biffo-fleet doctor` probes it (default unset). |
@@ -26,16 +26,18 @@ The operator config is a TOML file: `$BIFFO_FLEET_CONFIG`, default `~/.config/bi
 | `events.source` | Where events come from: `sqs` (default, the AWS ingress queue) or `delivery-log` (the App's webhook delivery log, no AWS). |
 | `extensions.enabled` | Names of optional extensions to enable (`biffo`). |
 | `installations` | Optional table of `owner = installation id`. Left out, installations are discovered through `GET /app/installations` and cached. |
+| `intake.label` | Work only the issues that carry this label (default empty: every new issue). At most 50 characters, no comma, double quote or line break, not one of the fleet's own labels in any case. `setup` and `onboard` create it in each enabled repo; an issue without it is never acted on. A pull request is worked only if the fleet opened it or it carries the label, and a failed CI or deploy run is diagnosed only if its commit came from such a pull request. With the AWS edge, set the Terraform variable `intake_label` to the same value. |
 | `owners.legacy_fleet_logins` | Logins the fleet wrote as before it was a GitHub App, kept so old history is still recognised. |
 | `owners.logins` | Human logins whose comments count as the owner's. The first is the primary owner. |
 | `paths.browser_dir` | Playwright browser install directory (default `~/.local/share/biffo-fleet/browser`). |
 | `paths.cache_dir` | Cache directory (default `~/.cache/biffo-fleet`). |
 | `paths.heartbeat_path` | Heartbeat file the poller touches (default `~/.biffo-fleet-heartbeat`). |
 | `paths.state_dir` | Where the fleet keeps its state (default `~/.biffo-fleet-state`). |
+| `paths.usage_log` | Usage log: JSON lines, one record per agent run (default `<state_dir>/usage.jsonl`). |
 | `paths.work_dir` | Where agents' checkouts are made (default `<cache_dir>/work`). |
 | `repos.enabled` | List of `owner/repo` the fleet acts on. |
 | `repos.enabled_file` | File with one `owner/repo` per line, read fresh each time. Used when `enabled` is not given. |
-| `repos.fleet` | The repo holding this fleet's own code: self-deploy, capability gaps, edge deploy, temp hygiene. |
+| `repos.fleet` | The repo holding this fleet's own code: self-deploy, fleet faults, edge deploy, temp hygiene. |
 | `repos.template` | Optional upstream template repo that template-owned changes are routed to. Setting it enables the `biffo` extension unless `[extensions] enabled` says otherwise. |
 | `retries.per_item` | Retries a step gets on an item the fleet could not read or write, at the following check passes, before the item waits on a fleet-gap issue (default 3; `0` allows none). |
 | `self_deploy.restart_window_minutes` | Longest a merged fleet release waits for a moment with no agent running before the poller restarts onto it (default 60; `0` restarts after each merge). |

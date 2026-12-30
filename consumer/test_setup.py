@@ -1,5 +1,6 @@
 """`biffo-fleet setup` against fakes: a full run, an interruption after each step, a second run, no browser."""
 import contextlib
+import dataclasses
 import io
 import os
 import socket
@@ -40,7 +41,7 @@ class World:
         self.labels: dict[str, set] = {}
         self.label_writes = []
         self.answers = {"your GitHub login": "acme", "Repos to enable": "1 2", "Enable the public": "yes",
-                        "Install the systemd": "y"}
+                        "Install the systemd": "y", "Only pick up issues": ""}
         self.asked = []
         self.said = []
         self.systemd = True
@@ -107,7 +108,7 @@ class World:
             ask=self.ask, say=self.said.append, headless=lambda: False, flow=self.flow, probes=self.probes,
             visible_repos=self.visible_repos, existing_labels=lambda r: set(self.labels.get(r, set())),
             create_label=self.create_label, systemd_available=lambda: self.systemd, unit_dir=lambda: self.units,
-            sleep=sleep, clock=lambda: self.now)
+            sleep=sleep, clock=lambda: self.now, user_exists=lambda login: login != "typo")
 
 
 class _Case(unittest.TestCase):
@@ -148,6 +149,13 @@ class _Case(unittest.TestCase):
 
 
 class FullRunTest(_Case):
+    def test_a_misspelled_owner_login_is_refused_and_nothing_saved(self):
+        rc, out, err = self.setup_run("--owner", "typo")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("'typo' is not a GitHub login", out + err)
+        self.assertFalse(self.cfg_path.exists())
+        self.assertEqual(self.world.apps, [])
+
     def test_full_run_with_the_default_source(self):
         rc, out, err = self.setup_run()
         self.assertEqual((rc, err), (0, ""), out)
@@ -271,6 +279,26 @@ class FullRunTest(_Case):
 
 
 class ReposAndServiceTest(_Case):
+    def test_empty_repo_answer_asks_again_and_end_of_input_stops(self):
+        replies = iter(["", "1"])
+        orig = self.world.ask
+
+        def ask(prompt):
+            if prompt.startswith("Repos to enable"):
+                self.world.asked.append(prompt)
+                return next(replies)
+            return orig(prompt)
+        self.world.ask = ask
+        rc, _, err = self.setup_run()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sum(p.startswith("Repos to enable") for p in self.world.asked), 2)
+
+    def test_end_of_input_at_repo_prompt_stops(self):
+        self.world.answers["Repos to enable"] = None
+        rc, _, err = self.setup_run()
+        self.assertEqual(rc, 1)
+        self.assertIn("no repo chosen", err)
+
     def test_declined_public_repo_is_not_enabled_or_labelled(self):
         self.world.answers["Enable the public"] = "n"
         rc, _, err = self.setup_run()
@@ -454,3 +482,128 @@ class ImportOrderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IntakeLabelTest(_Case):
+    def asked_intake(self):
+        return [p for p in self.world.asked if p.startswith("Only pick up issues")]
+
+    def intake_writes(self, name):
+        return sorted(repo for repo, label in self.world.label_writes if label == name)
+
+    def test_asks_once_creates_the_label_and_a_second_run_changes_nothing(self):
+        self.world.answers["Only pick up issues"] = "biffo"
+        rc, out, err = self.setup_run()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual(self.asked_intake(), ["Only pick up issues with this label (blank = every new issue): "])
+        self.assertEqual(config.load(self.cfg_path).intake_label, "biffo")
+        self.assertEqual(self.intake_writes("biffo"), ["acme/private", "acme/public"])
+        before, writes = self.snapshot(), list(self.world.label_writes)
+        self.world.asked.clear()
+        rc, out, err = self.setup_run()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual((self.world.asked, self.snapshot(), self.world.label_writes), ([], before, writes))
+
+    def test_a_blank_answer_is_saved_and_creates_no_label(self):
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assertIn('[intake]\nlabel = ""', self.cfg_path.read_text())
+        self.assert_complete()  # only the fleet's own labels
+        self.world.asked.clear()
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assertEqual(self.asked_intake(), [])
+
+    def test_the_flag_skips_the_question_and_can_change_the_answer(self):
+        for label in ("team [a", "bots", ""):
+            rc, out, err = self.setup_run("--intake-label", label)
+            self.assertEqual((rc, err), (0, ""), out)
+            cfg = config.load(self.cfg_path)
+            self.assertEqual((cfg.intake_label, cfg.app_id), (label, "42"))
+        self.assertEqual(self.asked_intake(), [])
+        self.assertEqual(self.intake_writes("bots"), ["acme/private", "acme/public"])
+
+    def test_an_existing_label_in_another_case_is_not_created(self):
+        self.world.labels = {"acme/private": {"Biffo"}}
+        self.assertEqual(self.setup_run("--intake-label", "biffo")[0], 0)
+        self.assertEqual(self.intake_writes("biffo"), ["acme/public"])
+
+    def test_a_refused_flag_creates_nothing_and_a_refused_answer_asks_again(self):
+        rc, _, err = self.setup_run("--intake-label", "Ready")
+        self.assertEqual(rc, 1)
+        self.assertIn("fleet's own labels", err)
+        self.assertEqual((self.world.apps, self.cfg_path.exists()), ([], False))
+        replies = iter(["a,b", "ok"])
+        orig = self.world.ask
+
+        def ask(prompt):
+            if prompt.startswith("Only pick up issues"):
+                return next(replies)
+            return orig(prompt)
+
+        self.world.ask = ask
+        rc, out, err = self.setup_run()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("must not contain a comma", out)
+        self.assertEqual(config.load(self.cfg_path).intake_label, "ok")
+
+    def test_a_quoted_answer_is_refused_and_asked_again(self):
+        replies = iter(['"fleet"', "fleet"])
+        orig = self.world.ask
+
+        def ask(prompt):
+            if prompt.startswith("Only pick up issues"):
+                return next(replies)
+            return orig(prompt)
+
+        self.world.ask = ask
+        rc, out, err = self.setup_run()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("must not contain a double quote", out)
+        self.assertEqual(config.load(self.cfg_path).intake_label, "fleet")
+        self.assertEqual(self.intake_writes('"fleet"'), [])
+
+    def test_without_input_nothing_is_saved(self):
+        self.world.answers["Only pick up issues"] = None
+        rc, _, err = self.setup_run()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("[intake]", self.cfg_path.read_text())
+
+    def onboarded(self, label, have):
+        """The labels `onboard` creates in a repo that already has the canonical ones and `have`."""
+        path, made = self.tmp / "onboard.toml", []
+        path.write_text(f'[intake]\nlabel = "{label}"\n')
+        rc = onboard.onboard("acme/x", path, existing=lambda r: set(onboard.canonical_labels()) | have,
+                             create=lambda repo, name, *a: made.append(name), say=lambda _: None,
+                             sees=lambda r: True)
+        self.assertEqual(rc, 0)
+        return made
+
+    def test_onboard_creates_the_label_only_when_set_and_missing(self):
+        self.assertEqual(self.onboarded("biffo", set()), ["biffo"])
+        self.assertEqual(self.onboarded("biffo", {"BIFFO"}), [])
+        self.assertEqual(self.onboarded("", set()), [])
+
+    def test_doctor_reports_a_missing_intake_label(self):
+        canonical = set(onboard.canonical_labels())
+        cfg = config.from_dict({"intake": {"label": "Biffo"}, "repos": {"enabled": ["acme/x"]}})
+        missing = doctor.check_labels(doctor.Probes(repo_labels=lambda r: canonical), cfg, canonical)[0]
+        self.assertEqual((missing.status, missing.detail, missing.fix),
+                         (doctor.FAIL, "missing Biffo", "run `biffo-fleet onboard acme/x`"))
+        present = doctor.check_labels(doctor.Probes(repo_labels=lambda r: canonical | {"biffo"}), cfg, canonical)[0]
+        self.assertEqual(present.status, doctor.OK)
+
+
+class FirstInstallTest(_Case):
+    """Found in the timed 0.1.0 container install (#921)."""
+
+    def test_the_app_is_named_after_the_account_not_the_taken_default(self):  # #1264
+        rc, out, err = self.setup_run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.world.apps[0]["name"], "biffo-fleet-acme")
+
+    def test_a_login_github_cannot_check_is_accepted(self):  # #1266: offline or rate-limited
+        world = self.world
+        env = world.env
+        world.env = lambda: dataclasses.replace(env(), user_exists=lambda login: None)
+        rc, out, err = self.setup_run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(config.load(self.cfg_path).owner_logins, ("acme",))

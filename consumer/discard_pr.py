@@ -11,6 +11,7 @@ from consumer.branding import PRODUCT_NAME
 
 import re
 
+from consumer import intake
 from consumer.credentials import env_for
 from consumer.reads import COULD_NOT_READ
 from consumer.open_pr_dependency import _run, issue_references_pr, list_open_prs, log, select_linkable_prs
@@ -28,9 +29,11 @@ def option_discards(option_body: str, option_name: str = "") -> bool:
 
 
 def discarded_pr_numbers(repo: str, issue_number: int, issue_title: str, issue_body: str,
-                         option_body: str, option_name: str, decision: str):
-    """Open PRs an owner decision discards: those linked to the issue, or named by the decision. COULD_NOT_READ when
-    the decision discards and the open PRs could not be read: never "none"."""
+                         option_body: str, option_name: str, decision: str, any_author: bool = False):
+    """Open PRs an owner decision discards: those linked to the issue, or named by the decision. Only those the fleet
+    may work (intake.may_work_pr()), so this is the list it may close; `any_author` keeps the rest too, for a caller
+    that only avoids waiting on them. COULD_NOT_READ when the decision discards and the open PRs, or whether the fleet
+    handles one, could not be read: never "none"."""
     if not option_discards(option_body, option_name):
         return []
     prs = list_open_prs(repo)
@@ -42,7 +45,21 @@ def discarded_pr_numbers(repo: str, issue_number: int, issue_title: str, issue_b
         n = pr.get("number")
         if n != issue_number and re.search(rf"(?<![\w/])#{n}(?!\d)", text):
             nums.add(n)
-    return sorted(nums)
+    if any_author:
+        return sorted(nums)
+    mine = []
+    for pr in prs:
+        n = pr.get("number")
+        if n not in nums:
+            continue
+        allowed = intake.may_work_pr(repo, n, pr.get("author"), pr.get("labels"))
+        if allowed is COULD_NOT_READ:
+            return COULD_NOT_READ
+        if allowed:
+            mine.append(n)
+        else:
+            log(f"discard_pr: {repo}#{n} is not the fleet's and lacks the intake label: left open")
+    return sorted(mine)
 
 
 def resolved_discards(repo: str, issue_number: int, issue_title: str, issue_body: str):
@@ -61,7 +78,8 @@ def resolved_discards(repo: str, issue_number: int, issue_title: str, issue_body
         if not resolved:
             return []
         option, decision = resolved
-        return discarded_pr_numbers(repo, issue_number, issue_title, issue_body, option.body, option.name, decision)
+        return discarded_pr_numbers(repo, issue_number, issue_title, issue_body, option.body, option.name, decision,
+                                    any_author=True)
     except Exception as e:  # noqa: BLE001 -- not "no decision": the caller leaves the step for redelivery
         log(f"discard_pr: could not read: the decision on {repo}#{issue_number}: {e!r}")
         return COULD_NOT_READ

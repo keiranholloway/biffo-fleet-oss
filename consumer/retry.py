@@ -10,6 +10,11 @@ A fault in the fleet's own bookkeeping that running the step again cannot change
 state, a budget spent on attempts that all succeeded) goes straight to the end of this path (fault()): it waits on
 its own reused gap. It is the fleet's to fix, so it is never the owner's decision either.
 
+While a GitHub rate-limit pause holds (usage_limit.github_holds()) a failure is the quota's, not the item's: it is
+noted but not counted, and a fault is not filed (no gap can be listed or filed then either). The item's step runs
+again after the pause: a PR from the resume, an issue (sent into the flow again if it has no state) and every
+noted step from the check pass.
+
 The entries are held in memory: after a restart the startup re-check finds the `waiting` items again. No listing
 finds an issue whose pending triage an author check held up (`intake`): those entries are also saved in the state
 directory and read back after a restart.
@@ -26,15 +31,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
-from consumer import config, lease
+from consumer import config, lease, usage_limit
 from consumer.transition import Item
 
-GAP_TITLE = "CAPABILITY: the fleet cannot read or write an item after its retries"
-FAULT_GAP_TITLE = "CAPABILITY: the fleet's own bookkeeping left an item with no next step"
+GAP_TITLE = "FLEET FAULT (High): the fleet cannot read or write an item after its retries"
+FAULT_GAP_TITLE = "FLEET FAULT (Standard): the fleet's own bookkeeping left an item with no next step"
 _BODIES = {
     GAP_TITLE: "The fleet could not read or write an item, and its retries are used up.",
     FAULT_GAP_TITLE: "The fleet's own bookkeeping left an item with no next step (a wait it could not record, a PR "
@@ -164,7 +170,14 @@ def pending(repo: str) -> list[tuple[Item, Retry]]:
 
 
 def _merged(old: dict | None, new: dict | None) -> dict | None:
-    """Two body edits waiting for their author check: either editor's write access re-triages."""
+    """Two body edits waiting for their author check: either editor's write access re-triages. An `opened` and a
+    `labeled` one of one issue: either the author or whoever added the intake label may be the one trusted."""
+    if old and new and old["event"] == new["event"] == OPENED:
+        editors = list(dict.fromkeys([*old.get("editors", []), *new.get("editors", [])]))
+        if not editors:
+            return new
+        author = any(e.get("author") or not e.get("editors") for e in (old, new))
+        return {"event": OPENED, "editors": editors, **({"author": True} if author else {})}
     if old and new and old["event"] == new["event"] == EDITED:
         return {"event": EDITED, "editors": list(dict.fromkeys([*old["editors"], *new["editors"]]))}
     return new or old
@@ -203,6 +216,10 @@ def _count(item: Item, entry: Retry, why: str) -> Retry:
     """One more failure of the entry's item; past the cap it moves to the gap wait."""
     if entry.spent:
         return entry  # already at its gap: filed once
+    if usage_limit.github_holds():
+        log(f"retry: {item.repo}#{item.number} {why}: not counted, a GitHub rate-limit pause holds: "
+            "run again at a later check pass")
+        return entry
     entry.failures += 1
     if entry.failures > cap():
         entry.spent = True
@@ -300,7 +317,15 @@ def flush_repo(repo: str) -> None:
 def fault(item: Item, why: str) -> bool:
     """A fault in the fleet's own bookkeeping that a retry cannot change: the item waits on the reused fault gap
     now, keeping its other conditions and its next step; no decider runs and nothing is put to the owner. True when
-    that wait is recorded; otherwise the item is left as it is and the check pass files or records it later."""
+    that wait is recorded; otherwise the item is left as it is and the check pass files or records it later. During
+    a GitHub rate-limit pause nothing is filed: the step runs again after it (False)."""
+    if usage_limit.github_holds():
+        schedule(item, why, stateless=item.kind == "issue")
+        if item.kind == "pr":
+            usage_limit.remember_pr(item.repo, item.number)
+        log(f"retry: {item.repo}#{item.number} {why}: no fault filed, a GitHub rate-limit pause holds: "
+            "run again after it")
+        return False
     entry = schedule(item, why)
     if entry.gap is None:
         entry.title = FAULT_GAP_TITLE
@@ -345,7 +370,7 @@ def _file(title: str, item: Item, why: str) -> int | None:
 
     ref = f"{item.repo}#{item.number}"
     body = (
-        f"{capability_gap.CAPABILITY_MARKER}\n\n{_BODIES.get(title.split(' (')[0], _BODIES[GAP_TITLE])} "
+        f"{capability_gap.CAPABILITY_MARKER}\n\n{_BODIES.get(re.sub(r" \([^()]*\)$", "", title), _BODIES[GAP_TITLE])} "
         "This is a gap in the fleet, not a choice for the owner. Items that can be written wait on this issue and "
         "are released when it closes; one that cannot is named here and left as it is.\n\n"
         f"First seen on {ref}: {why}.\n\n"

@@ -19,6 +19,7 @@ from consumer.branding import PRODUCT_NAME
 import subprocess
 from typing import Callable, NamedTuple
 
+from consumer import fleet_events
 from consumer.credentials import env_for
 from consumer.decide import current_labels
 from consumer.epic_state import log
@@ -241,6 +242,8 @@ def transition(item: Item, state: str | None, record: Callable[[dict], None] | N
     }
     if state is None and item.kind == KIND_EPIC:
         ok = _clear_epic_state(item.repo, item.number)
+        if ok:
+            fleet_events.state(item.repo, item.number, item.kind, None)
         if record is not None:
             record({"repo": item.repo, "number": item.number, "kind": item.kind, "state": None, "ok": ok})
         return ok
@@ -263,6 +266,8 @@ def transition(item: Item, state: str | None, record: Callable[[dict], None] | N
         if state == STATE_NEEDS_HUMAN and item.kind != KIND_PR:
             _supersede_stall(item)  # before the label, so no check pass sees the new `needs-human` with an old marker
         ok = (_close_issue if state == CLOSED else writer or _write_issue)(item, state)
+    if ok:
+        fleet_events.state(item.repo, item.number, item.kind, state)  # for fleet-metrics.json; never raises
     if record is not None:
         record({"repo": item.repo, "number": item.number, "kind": item.kind, "state": state, "ok": ok})
     if ok and handoff and item.kind == KIND_ISSUE and state == "ready" and not was_ready:

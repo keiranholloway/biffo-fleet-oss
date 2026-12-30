@@ -37,8 +37,8 @@ class FakeIssue:
         return waiting.find_record(ITEM)[1]
 
     def gh(self, repo, args):
-        if "--jq" in args:
-            return done("\n".join(json.dumps(c) for c in self.comments))
+        if "--paginate" in args:  # the comments read
+            return done(json.dumps(self.comments))
         body = args[-1].removeprefix("body=")
         if "PATCH" in args:
             cid = int(args[3].rsplit("/", 1)[1])

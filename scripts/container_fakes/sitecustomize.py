@@ -52,6 +52,8 @@ def answer(method: str, path: str, body: dict):
         return {"id": 42, "slug": SLUG, "pem": throwaway_key(), "webhook_secret": "fake-webhook-secret"}
     if (method, path) == ("GET", f"/users/{SLUG}%5Bbot%5D"):
         return {"id": 777}
+    if (method, path) == ("GET", f"/users/{OWNER}"):
+        return {"id": 1, "login": OWNER}
     if (method, path) == ("GET", "/app/installations"):
         if not state["installed"]:  # not yet on the first look; the operator installs the App right after it
             save({**state, "installed": True})

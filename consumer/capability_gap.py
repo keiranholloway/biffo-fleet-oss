@@ -1,4 +1,4 @@
-"""The single door for every fleet gap / CAPABILITY filing.
+"""The single door for every fleet fault filing (ADR-0021).
 
 One gap was once filed four times in three seconds, in four
 different repos (each then triaged to needs-human). A fleet capability gap belongs in
@@ -7,9 +7,11 @@ the liveness issue) goes through file_capability_gap():
 
 * always files into FLEET_REPO, whatever repo hit the gap;
 * dedupes against OPEN issues by exact title (the fleet's or an owner's) or marker (the fleet's
-  only) via the REST list (search lags): anyone else's issue is ignored;
+  only) via the REST list (search lags): anyone else's issue is ignored, as is one without the intake label;
 * serialises list+create under a host-wide file lock so concurrent workers cannot race;
-* a second hit adds a "live instance" comment to the existing issue instead.
+* a second hit adds a "live instance" comment to the existing issue instead;
+* nothing is filed while a GitHub rate-limit pause holds (usage_limit.github_holds()): the open issues cannot be
+  listed, and a fault noted then is the quota's. A list refused for the rate limit sets that pause.
 """
 from __future__ import annotations
 
@@ -17,13 +19,23 @@ import json
 import re
 import subprocess
 
-from consumer import config, lease
+from consumer import config, intake, lease, usage_limit
 from consumer.credentials import env_for
 from consumer.owner_comments import trusted_issues
 
 FLEET_REPO = config.get().fleet_repo  # [repos] fleet
 LOCK_NAME = "capability-gap"
-CAPABILITY_MARKER = "Blocker class: CAPABILITY"
+CAPABILITY_MARKER = "Blocker class: FLEET FAULT"
+# The owner's severities (ADR-0021), a bounded vocabulary (fleet-bounds.yml `fault_severities`). A fault's
+# title is `FLEET FAULT (<severity>): <what is wrong>`; the filing site chooses the severity.
+SEVERITIES = ("Critical", "High", "Standard", "Low")
+FAULT_TITLE_RE = re.compile(r"^FLEET FAULT \((?:" + "|".join(SEVERITIES) + r")\): ")
+
+
+def fault_text(title: str) -> str:
+    """The title without its `FLEET FAULT (<severity>): ` prefix: what a repeat of the same fault is matched on,
+    so an owner's re-grade of an open fault holds (ADR-0021 §4). Any other title is returned unchanged."""
+    return FAULT_TITLE_RE.sub("", title or "", count=1)
 
 
 def _log(msg: str) -> None:
@@ -35,10 +47,10 @@ def _run(args: list[str], env: dict | None = None) -> subprocess.CompletedProces
 
 
 def is_fleet_capability_issue(repo_full_name: str, title: str, body: str) -> bool:
-    """True for a CAPABILITY issue filed in the fleet repo: already specified, skips triage."""
+    """True for a fleet fault issue filed in the fleet repo: already specified, skips triage."""
     lines = (x.strip() for x in (body or "").splitlines())
     first = next((x for x in lines if x and not (x.startswith("<!--") and x.endswith("-->"))), "")
-    return repo_full_name == FLEET_REPO and ((title or "").startswith("CAPABILITY:") or first == CAPABILITY_MARKER)
+    return repo_full_name == FLEET_REPO and (bool(FAULT_TITLE_RE.match(title or "")) or first == CAPABILITY_MARKER)
 
 
 def held_for_owner(repo_full_name: str, number: int, title: str, body: str, context: str) -> str | None:
@@ -46,7 +58,7 @@ def held_for_owner(repo_full_name: str, number: int, title: str, body: str, cont
     outcome to hand back, writing nothing (the items waiting on it, and the owner closing it, work as before)."""
     if not is_fleet_capability_issue(repo_full_name, title, body):
         return None
-    outcome = "SKIPPED: a fleet CAPABILITY gap issue is the owner's to decide, never triaged, planned or implemented"
+    outcome = "SKIPPED: a fleet fault issue is the owner's to decide, never triaged, planned or implemented"
     _log(f"{context} -- {repo_full_name}#{number} -- {outcome}")
     return outcome
 
@@ -54,11 +66,12 @@ def held_for_owner(repo_full_name: str, number: int, title: str, body: str, cont
 def _list_open(env: dict) -> list[dict] | None:
     result = _run(
         ["gh", "api", f"repos/{FLEET_REPO}/issues?state=open&per_page=100", "--paginate", "--jq",
-         ('.[] | select(.pull_request | not) | {number, title, body, author_association, '
+         ('.[] | select(.pull_request | not) | {number, title, body, author_association, labels: [.labels[].name], '
           'user: {login: .user.login, type: .user.type, id: .user.id}}')],
         env=env,
     )
     if result.returncode != 0:
+        usage_limit.github_limited(result.stderr)
         _log(f"capability-gap: could not list issues, not filing: {(result.stderr or '').strip()[-200:]}")
         return None
     items = []
@@ -98,6 +111,9 @@ def file_capability_gap(title: str, body: str, instance: str | None = None, mark
     (so the caller can tell a new gap from a found one). `comment_existing=False` finds an open issue
     without adding the instance comment (a report the caller edits in place). Never raises."""
     try:
+        if usage_limit.github_holds():
+            _log(f"capability-gap: not filing {title!r}: a GitHub rate-limit pause holds")
+            return None
         env = env_for(FLEET_REPO)
         with lease.hold(LOCK_NAME, wait=True):
             items = _list_open(env)
@@ -105,8 +121,9 @@ def file_capability_gap(title: str, body: str, instance: str | None = None, mark
                 return None
             existing = next(
                 (int(i["number"]) for i in items
-                 if i.get("title") == title
-                 or (marker and marker in (i.get("body") or "") and trusted_issues([i]))),
+                 if (fault_text(i.get("title")) == fault_text(title)
+                     or (marker and marker in (i.get("body") or "") and trusted_issues([i])))
+                 and intake.may_reuse(FLEET_REPO, int(i["number"]), i.get("labels") or []) is True),
                 None,
             )
             if existing is not None and not comment_existing:
@@ -118,8 +135,8 @@ def file_capability_gap(title: str, body: str, instance: str | None = None, mark
                 _run(["gh", "issue", "comment", str(existing), "--repo", FLEET_REPO, "--body", note], env=env)
                 return existing
             created = _run(
-                ["gh", "issue", "create", "--repo", FLEET_REPO, "--title", title, "--body",
-                 _with_live_instance(body, instance, prediction)],
+                intake.create_args(FLEET_REPO, ["gh", "issue", "create", "--repo", FLEET_REPO, "--title", title, "--body",
+                                                _with_live_instance(body, instance, prediction)]),
                 env=env,
             )
             m = re.search(r"/issues/(\d+)", created.stdout or "")

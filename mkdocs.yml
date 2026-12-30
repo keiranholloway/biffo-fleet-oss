@@ -40,3 +40,4 @@ nav:
   - Architecture:
       - Overview: architecture/index.md
       - "ADR-0020: bounded state model": architecture/adr-0020.md
+      - "ADR-0021: fleet faults and severity": architecture/adr-0021.md

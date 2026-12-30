@@ -65,7 +65,8 @@ class ReleaseApprovedBoundsPrsTest(unittest.TestCase):
         with patch("consumer.poll.time.sleep", side_effect=[None, Stop()]), \
                 patch("consumer.waiting.check_pass", return_value=[]), \
                 patch("consumer.liveness.scan", return_value="ok"), \
-                patch("consumer.usage_limit.publish_status"), self.assertRaises(Stop):
+                patch("consumer.usage_limit.publish_status"), \
+                patch("consumer.fleet_metrics.start_publish_if_due"), self.assertRaises(Stop):
             poll._check_pass_loop()
         self.dispatch.assert_called_once()
 

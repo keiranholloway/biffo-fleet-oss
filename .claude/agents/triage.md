@@ -247,7 +247,7 @@ was unusable -- do not guess. Write no `VERDICT:` line at all, and say what stop
 
 That is not a quiet way to leave the issue alone: the fleet counts the run as unfinished. It runs
 you once more, and after a second run without a verdict the issue is put at `waiting` on the
-fleet-gap issue "CAPABILITY: an agent run ends without a verdict twice" until that one closes.
+fleet-gap issue "FLEET FAULT (High): an agent run ends without a verdict twice" until that one closes.
 
 A run that did finish ends with a verdict, even when doubts remain. `NOT_READY` needs a real,
 specific, confirmed problem; if you checked for every failure class above and confirmed none, that

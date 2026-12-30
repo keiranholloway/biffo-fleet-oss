@@ -173,13 +173,13 @@ def _log(msg: str) -> None:
 
 
 def _file_missing_readonly_issue(repo_full_name: str, reason: str) -> None:
-    """One deduplicated CAPABILITY issue (in biffo-fleet) naming the failed read-only token mint. Never raises."""
+    """One deduplicated fleet fault issue (in biffo-fleet) naming the failed read-only token mint. Never raises."""
     from consumer.capability_gap import file_capability_gap  # noqa: PLC0415
 
-    title = "CAPABILITY: read-only GitHub App token could not be minted"
+    title = "FLEET FAULT (Critical): read-only GitHub App token could not be minted"
     file_capability_gap(
         title,
-        "Blocker class: CAPABILITY\n\nAgents are dispatched with a read-only GH_TOKEN minted as a "
+        "Blocker class: FLEET FAULT\n\nAgents are dispatched with a read-only GH_TOKEN minted as a "
         f"read-only GitHub App installation token, but minting failed ({reason}). Agents run with NO "
         "GH_TOKEN until it works (the full token is never used as a fallback).",
         instance=f"{repo_full_name} dispatch ({reason})",
@@ -188,7 +188,7 @@ def _file_missing_readonly_issue(repo_full_name: str, reason: str) -> None:
 
 def readonly_gh_token_for(repo_full_name: str, file_issue: bool = True) -> str | None:
     """A read-only (target-repo-scoped) installation token, or None (after filing a
-    deduplicated CAPABILITY issue) if minting fails. Never the full token."""
+    deduplicated fleet fault issue) if minting fails. Never the full token."""
     try:
         return gh_app.readonly_installation_token(repo_full_name)
     except gh_app.AppAuthError as e:

@@ -70,7 +70,7 @@ class DeployOutcomeTest(unittest.TestCase):
 
     def test_deploy_success_runs_verifier_once(self):
         out, ver, gap, _ = self.recheck(True, False)
-        ver.assert_called_once_with("o/r", 9, "Refs #5", "dev", "fix", "")
+        ver.assert_called_once_with("o/r", 9, "Refs #5", "dev", "fix", "", 5)
         gap.assert_not_called()
         self.assertIn("verified", out)
         self.moved.assert_not_called()  # the issue stays `waiting` while the verifier runs

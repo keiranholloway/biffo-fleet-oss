@@ -12,6 +12,63 @@ They are gathered here at release.
 
 ## [Unreleased]
 
+## [0.2.0]
+
+### Added
+
+- `fleet-metrics.json` buckets carry `item_usage`: for each issue or PR, the runs of each agent by outcome (verdict, no verdict, interrupted, retried) and their cost, so the dashboard can show the costliest issues and the spend on runs that produced nothing. The fleet tags each agent run with its item and a run id when it starts it (`BIFFO_RUN_REPO`, `BIFFO_RUN_NUMBER`, `BIFFO_RUN_ID`), and the usage record and the `run` event carry them; a run with no item, or one recorded before this, is left out of `item_usage` and still counts in `usage`. Only repo names, numbers and costs are published; no titles.
+- With `[aws] dashboard_bucket` set, the poller publishes `fleet-metrics.json` to that bucket once an hour: hourly buckets over the last 30 days of agent runs by agent and outcome (verdict, no verdict, interrupted, retried), Claude usage-limit and GitHub rate-limit pauses, the stages items passed (triaged, waiting started and ended, claimed, PR opened, merged, closed) and cost and tokens by agent and model. It reads nothing from GitHub, holds only repo names and issue and PR numbers, and a failed upload or unreadable record never stops the poller or the next hour's file. The Terraform grant covers the new key.
+- The install, container, working-with-the-fleet and security pages document label-only intake, and the config reference states the pull request and failed-run rule.
+- With `[intake] label` set, every issue the fleet files itself in an enabled repo carries that label.
+- `[intake] label`: `setup` asks for it (or takes `--intake-label`), `setup` and `onboard` create it in each enabled repo, and `doctor` reports it when missing.
+- Every agent run appends one JSON line (UTC time, agent, models, cost, tokens, turns, duration, error) to a usage log under the fleet's state directory (`[paths] usage_log` overrides it). A run with no output or non-JSON output gets a record marked `has_usage: false`. Recording never fails or delays the run.
+
+### Changed
+
+- Re-reading an issue or its comments that has not changed no longer uses the GitHub App's hourly rate limit: the read is sent with the ETag of the last answer and GitHub's 304 reply hands back the stored answer, so an item is read in full once per change instead of once per step.
+- biffo-fleet needs Python 3.13 or later (was 3.11), matching the container image; CI tests 3.13 and 3.14 only.
+- CI runs one Python version on pull requests (3.13), and both 3.13 and 3.14 on pushes to main. The Terraform checks run only when `deploy/` changes, and the build, export, quickstart and docs checks run in one `package` job, so each CI run starts fewer runners.
+- A fault in the fleet itself is filed as `FLEET FAULT (<severity>): ...` instead of `CAPABILITY: ...`, graded Critical, High, Standard or Low (ADR-0021). A repeat of the same fault lands on the open issue whatever severity the owner has given it.
+- With `[intake] label` set, the fleet works a pull request only if it opened it or the pull request carries the label: a person's unlabelled pull request is never reviewed, pushed to, rebased, commented on, labelled or merged, its merge closes and files nothing, and it holds up nobody in the merge order. A failed CI or deploy run is diagnosed only when its commit came from a pull request the fleet handles.
+- With `[intake] label` set, the fleet works only issues that carry it: an unlabelled issue is never acted on, `ready` alone no longer starts work, and adding the label (by someone with write access) triages the issue. With the AWS edge, set the new Terraform variable `intake_label` and re-apply.
+- The poller writes `fleet-metrics.json` to its state directory every hour whether or not `[aws] dashboard_bucket` is set; it is uploaded only when one is.
+
+### Fixed
+
+- A verifier run that ends with an extra line after its verification record (such as `VERDICT: fail`) is no longer counted as a run without a verdict: the record is read up to its last result line.
+- A `### Blocked by` condition the verifier names beside its verification record is no longer dropped: it is posted with the record and given to the closer, and when the closer cannot verify the issue, the issue waits on it (a `gap:` is filed) and the closer runs again once it is met. The same now applies to a condition the closer names with `UNVERIFIED`, which a timed re-check used to take the place of.
+- An issue reference that names no existing issue no longer stops an approved epic from filing its milestones: the newer wording of GitHub's not-found reply ("Could not resolve to an issue or pull request") is now read as "no such issue", not as a failed read.
+- A GitHub rate limit now pauses the fleet until GitHub's reset time, the way a Claude usage limit already does. Before, the fleet treated each rate-limited `gh` call as an ordinary failed read. It used up item retries, left items with no state and filed fleet faults that only the reset could clear. While the pause holds, the fleet tries no reads, handles no messages, starts no agents and skips the check pass. It counts no retries and files no faults. After the reset, the work that was cut short runs again.
+- A decider run that writes a complete proposal (option blocks, a `No proposal:` line or an owner checklist) but leaves off its final `VERDICT: OPTIONS` line is no longer discarded as a run without a verdict.
+- Two approvals of an epic plan handled at the same moment no longer file its milestones twice: the approval now runs under one lease per epic.
+- The intake route table test now fails when the intake-label check is removed from any route, including a body edit and the re-triage of a parked issue. It did not before.
+- An agent is less likely to be OOM-killed at its 4G memory cap by running Node installs or test suites side by side. Every agent is told the cap and to run at most two heavy jobs at a time; every agent run caps vitest at 2 workers (a lower value is kept); and `bin/tmp_guard.py` refuses a loop that backgrounds heavy jobs with no limit, or more than two backgrounded side by side.
+- The post-merge step of a waiting issue runs on that issue, not on the one its PR names, so duplicate issues waiting on one PR are each judged and cleared.
+- No closer or verifier starts on a closed issue.
+- A post-merge step that leaves the wait unchanged is charged to the recheck budget.
+- An item already waiting on a no-verdict gap no longer comments on the gap or itself on each pass.
+- A lost Claude login (expired, missing or a rejected API key) is now a fleet-wide pause, not a run with no verdict: no attempt is charged, the owner gets one issue naming `claude auth login`, the status, the liveness report and `biffo-fleet doctor` show it, and the work runs again once Claude authenticates.
+- Items of one instance that need a core release, checked at once, now file one core-staleness issue and all wait on it, also while the issue search does not show it yet. Routed biffo-template issues and red-check issues are no longer filed twice by concurrent runs.
+- A deny-listed identifier now fails the `unit-suite` CI job, not only `package`, so where `unit-suite` is a
+  required check it blocks the merge.
+- A plan's shared preamble no longer counts as a milestone's own text when the fleet looks for an open item that covers a missing input, carries a release, or already names a set of template paths. So an item is no longer made to wait on a milestone only because of the instructions every milestone carries.
+- The last milestone issue of a fleet-posted plan no longer includes the planner's `VERDICT:` line and footer.
+- Milestone issues now carry what the epic's plan says above its first milestone, quoted and apart from the
+  milestone's own text, so an instruction written once for all milestones reaches each of them.
+- `biffo-fleet onboard` now refuses a repository the GitHub App's installation does not include, and the
+  `onboard_repo` skill checks for this. The webhook commands in that skill and in `webhook/README.md` now
+  subscribe `push` and no longer drop other events from an existing hook.
+- An agent can no longer start more pytest-xdist workers than its 4G memory cap fits. The PreToolUse hook every agent runs (`bin/tmp_guard.py`) now refuses a Bash command running pytest with `-n`/`--numprocesses` set to `auto`, `logical` or more than 4, however it is wrapped (`env -i`, `timeout`, `uv run`, `bash -c`, `PYTEST_ADDOPTS`), and tells the agent to use `-n 4` or fewer. #1333's environment cap only covered `-n auto` while the environment survived.
+- An agent running a repo's tests with `pytest -n auto` is no longer OOM-killed at its 4G memory cap. Every agent run (and every repo hook run the poller starts) now has `PYTEST_XDIST_AUTO_NUM_WORKERS=4`, so `-n auto` starts 4 xdist workers instead of one per core; a lower value already set is kept.
+- An agent no longer sleeps past its own kill time waiting for a scheduled run. Every agent run is told its deadline (the moment its timeout kills it) and to keep any wait at least two minutes clear of it. A verifier waiting on something not due yet names `check(time_reached, <ISO-8601 time>)` in its `### Blocked by` block, and the check pass runs it again once that time has passed (at most two days ahead).
+- A verifier run no longer ends without a record because it started a background watcher and ended its turn to wait for it. Every agent now runs with Claude Code's background commands switched off and is told its run is a single turn; the verifier records something that is not due yet as `unverifiable`.
+- An agent run killed at its wall-clock or memory cap now leaves a usage record (no usage data, no verdict), so `python -m consumer.usage_report` counts it. The runner appends the record before it starts `claude` and completes it afterwards.
+- `python -m consumer.usage_report` rejects a `--since` or `--until` value that is not a `YYYY-MM-DD` date, instead of printing wrong output with exit 0.
+- Every agent run's usage record now carries its verdict token, or `no verdict`, including decider, verifier and deploy diagnosis runs and runs that produced no output.
+- `setup` goes on without the owner-login check when GitHub cannot be reached, instead of stopping; the guide shows a command that corrects the saved login (the image has no text editor).
+- `setup` names the new App `biffo-fleet-<login or org>` by default: `biffo-fleet` is taken on GitHub, so every install had to rename it by hand.
+- The public export names its own image in the container install guide (`--public-repo`), so the first command can be pasted; the private tree keeps a `keiranholloway/biffo-fleet-oss` marker, because the owner's login may be deny-listed.
+
 ## [0.1.0]
 
 First public release: the issue -> triage -> implement -> PR -> review -> merge -> verify -> close loop,

@@ -29,6 +29,35 @@ because an earlier onboarding silently half-worked without it.
 
   If this isn't `true`, stop -- do not attempt the webhook with a lesser token.
 
+**The App installation must include this repo, not just its owner.** An installation with
+`repository_selection: selected` does not pick up a new repo. Print each installation's
+selection mode and settings page:
+
+```
+cd <fleet checkout>
+python3 -c "
+from consumer import gh_app
+for i in gh_app._api_list('/app/installations', gh_app.mint_jwt()):
+    print(i['account']['login'], i['repository_selection'], i['html_url'])
+"
+```
+
+If the owner's installation says `selected`, the **owner** adds the repo on that settings
+page (Repository access). The API refuses this to a user token (403), so it cannot be
+scripted here. Then, whatever the mode, check that the repo appears in the installation's
+`GET /installation/repositories`:
+
+```
+cd <fleet checkout>
+python3 -c "
+from consumer.onboard import app_sees
+print(app_sees('<owner>/<repo>'))
+"
+```
+
+This must print `True`. If it does not, stop and ask the owner to add the repo -- do not
+allow-list it or carry on to the later steps.
+
 ## 1. Allow-list the repo
 
 Add `owner/repo` to the allow-list the operator's config names (`[repos] enabled` or
@@ -56,6 +85,7 @@ gh api repos/<owner>/<repo>/hooks -X POST \
   -f 'events[]=workflow_run' \
   -f 'events[]=check_suite' \
   -f 'events[]=issue_comment' \
+  -f 'events[]=push' \
   -f 'config[url]=<[aws] ingress_url from the operator config>' \
   -f 'config[content_type]=json' \
   -f "config[secret]=$SECRET"
@@ -67,8 +97,8 @@ time and was stale.
 
 **Whenever a NEW event type is added to `route_message()`**, that code change is itself
 the trigger to backfill every ALREADY-onboarded repo's webhook with the new event (a
-one-time `gh api .../hooks/{id} -X PATCH -f events[]=...` per repo, adding to its existing
-events, not replacing them) -- do this then, not via a periodic audit later. Update this
+one-time `gh api .../hooks/{id} -X PATCH -f 'add_events[]=...'` per repo, which adds to its
+existing events; PATCHing `events[]` instead replaces the whole list) -- do this then, not via a periodic audit later. Update this
 skill's own event list in the same change, so every future onboarding gets the new event
 automatically and never needs a backfill at all.
 

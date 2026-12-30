@@ -33,6 +33,8 @@ class VerifierFailNotUnverifiableTest(unittest.TestCase):
         brief = verify.build_verifier_brief("t", "b", ["on dev, end to end as a founder"], Path("/w"))
         self.assertIn("system under test errors or fails", brief)
         self.assertIn("`unverifiable` is only for when YOU lack access", brief)
+        self.assertIn("not due yet", brief)
+        self.assertIn("never end your run to wait for it", brief)
 
     def test_the_closer_brief_treats_a_verifier_fail_as_a_gap(self):
         record = f"{RECORD_MARKER}\n### Verification record\n\n- [fail] scout on dev\n  - evidence: run ended failed\n"

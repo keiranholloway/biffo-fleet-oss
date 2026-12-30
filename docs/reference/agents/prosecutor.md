@@ -7,6 +7,7 @@ Tries to prove a PR is not done. Its verdict decides merge or rework.
 **Description.** Independent adversarial verification of a pull request someone else claims is done. Given only the checked-out repository -- never the diff, never the author's own reasoning -- it tries to prove the claim is false. Used as the gate before this repo's automation merges anything. NOT for building, NOT for fixing what it finds.
 
 - **Model:** `sonnet`
+- **Effort level:** `high`
 - **Tools:** Read, Grep, Glob, Bash
 - **Brief:** `.claude/agents/prosecutor.md`
 - **Permissions:** `.claude/settings/prosecutor.settings.json` (39 denied patterns, 0 allowed)

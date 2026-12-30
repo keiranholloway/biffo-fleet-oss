@@ -401,6 +401,7 @@ class FailedReadTable(unittest.TestCase):
                  patch("consumer.extensions.biffo.template_routing._run", return_value=done("diff")), \
                  patch("consumer.extensions.biffo.template_routing.find_existing_issue", return_value=found), \
                  patch("consumer.extensions.biffo.template_routing.file_cross_repo_issue", return_value=9) as file, \
+                 patch("consumer.just_filed.record"), \
                  patch("consumer.extensions.biffo.template_routing.link_dependency") as linked, \
                  patch("consumer.extensions.biffo.template_routing._revert_paths") as revert:
                 try:
@@ -423,6 +424,7 @@ class FailedReadTable(unittest.TestCase):
                  patch.object(tp, "find_existing_issue", return_value=existing), \
                  patch.object(tp, "find_issue_naming_paths", return_value=naming), \
                  patch.object(tp, "file_cross_repo_issue", return_value=9) as file, \
+                 patch("consumer.just_filed.record"), \
                  patch.object(tp, "link_dependency", return_value=True) as linked:
                 try:
                     out = tp.route_refused_pr(Path("."), REPO, 5, "t", "builder", "refused: template-owned t/x", head_ref)

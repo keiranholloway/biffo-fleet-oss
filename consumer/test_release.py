@@ -119,6 +119,23 @@ class CiDenylistTest(unittest.TestCase):
         self.assertIn("secrets.BIFFO_FLEET_DENYLIST_CONTENT", wf)
         self.assertIn("vars.DENYLIST_REQUIRED", wf)
         self.assertIn('[ -n "${BIFFO_FLEET_DENYLIST:-}" ] || skip=--skip-denylist', wf)
+        self.assertIn("--public-repo", wf)  # the guide's image name is filled in, or the export fails
+
+    def test_ci_runs_the_step_in_the_required_unit_suite_check(self):
+        """`package` is not a required check, so a finding there alone does not block a merge."""
+        workflow = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())
+        steps = workflow["jobs"]["unit-suite"]["steps"]
+        runs = [s.get("run") for s in steps]
+        self.assertIn("scripts/ci_denylist.sh", runs)
+        index = runs.index("scripts/ci_denylist.sh")
+        self.assertEqual(steps[index]["env"], {
+            "BIFFO_FLEET_DENYLIST_CONTENT": "${{ secrets.BIFFO_FLEET_DENYLIST_CONTENT }}",
+            "DENYLIST_REQUIRED": "${{ vars.DENYLIST_REQUIRED }}",
+        })
+        # Neither the checkout nor the guard is limited to pull requests: it also runs on a push to main.
+        checkout = next(s for s in steps[:index] if "checkout" in s.get("uses", ""))
+        for step in (checkout, steps[index]):
+            self.assertEqual(step["if"], "${{ !cancelled() }}")
 
 
 class ExportTest(unittest.TestCase):
@@ -145,6 +162,27 @@ class ExportTest(unittest.TestCase):
         self.assertTrue((self.out / "docs" / "index.md").is_file())
         self.assertTrue((self.out / "link.py").is_symlink())
 
+    def test_the_public_repo_is_named_in_the_docs_after_the_denylist_scan(self):  # #1263
+        (self.src / "docs" / "index.md").write_text("docker pull ghcr.io/PUBLIC_OWNER/PUBLIC_REPO:latest\n")
+        subprocess.run(["git", "commit", "-qam", "y"], cwd=self.src, check=True, env={
+            **os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+        (self.tmp / "deny.txt").write_text("hush-owner\n")  # the owner's login may be deny-listed
+        findings, _ = export_public.export(self.src, self.out, self.tmp / "deny.txt", skip_gitleaks=True,
+                                           public_repo="Hush-Owner/Fleet")
+        self.assertEqual(findings, [])
+        self.assertEqual((self.out / "docs" / "index.md").read_text(), "docker pull ghcr.io/hush-owner/fleet:latest\n")
+        self.assertIn("PUBLIC_OWNER/PUBLIC_REPO", (self.src / "docs" / "index.md").read_text())
+
+    def test_docs_naming_the_image_without_a_public_repo_are_a_finding(self):  # #1263
+        (self.src / "docs" / "index.md").write_text("ghcr.io/PUBLIC_OWNER/PUBLIC_REPO\n")
+        subprocess.run(["git", "commit", "-qam", "y"], cwd=self.src, check=True, env={
+            **os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+        findings, _ = export_public.export(self.src, self.out, None, skip_gitleaks=True, skip_denylist=True)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("pass --public-repo", findings[0])
+
     def test_denylist_hit_is_a_finding_without_the_matched_text(self):
         (self.tmp / "deny.txt").write_text("# names\nPUBLIC\n")
         findings, notes = export_public.export(self.src, self.out, self.tmp / "deny.txt", skip_gitleaks=True)
@@ -170,6 +208,7 @@ class ExportTest(unittest.TestCase):
 
     def test_command_exits_non_zero_without_a_denylist_unless_opted_out(self):
         env = {k: v for k, v in os.environ.items() if k != export_public.ENV_DENYLIST}
+        env["BIFFO_FLEET_PUBLIC_REPO"] = "example-owner/biffo-fleet"  # the repo's own docs name the image
         script = str(REPO / "scripts" / "export_public.py")
         for n, (extra, code) in enumerate((([], 1), (["--skip-denylist"], 0))):
             with self.subTest(extra=extra):
@@ -241,7 +280,7 @@ class CurrentTreeExportTest(unittest.TestCase):
         cls.out = Path(tmp.name) / "out"
         cls.live_list = (REPO / "enabled-repos.txt").read_bytes()
         cls.findings, _ = export_public.export(REPO, cls.out, None, skip_gitleaks=not shutil.which("gitleaks"),
-                                               skip_denylist=True)
+                                               skip_denylist=True, public_repo="example-owner/biffo-fleet")
 
     def test_current_tree_exports_with_zero_findings(self):
         self.assertEqual(self.findings, [])

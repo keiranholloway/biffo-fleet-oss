@@ -65,12 +65,13 @@ events, not just `pull_request`, and is planned but not built.
 
 ## Required events: `push`
 
-Every enabled repo's webhook must subscribe to `push` in addition to `issues`,
-`pull_request` and `workflow_run`. PATCH replaces the whole list, so all four go in:
+Every enabled repo's webhook must subscribe to `push` in addition to its other events (the
+full list is in `.claude/skills/onboard_repo/SKILL.md`). PATCHing `events[]` replaces the
+whole list, so add to an existing hook with `add_events[]`:
 
 ```
 gh api repos/OWNER/REPO/hooks/ID -X PATCH \
-  -f 'events[]=issues' -f 'events[]=pull_request' -f 'events[]=workflow_run' -f 'events[]=push'
+  -f 'add_events[]=push'
 ```
 
 Find `ID` with `gh api repos/OWNER/REPO/hooks --jq '.[] | {id, url: .config.url, events}'`.

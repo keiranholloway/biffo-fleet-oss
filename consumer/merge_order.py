@@ -15,7 +15,7 @@ import functools
 import json
 import subprocess
 
-from consumer import budget, config, lease, pool, retry, waiting
+from consumer import budget, config, intake, lease, pool, retry, waiting
 from consumer.credentials import env_for
 from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_WAITING
 from consumer.owner_comments import with_comments
@@ -42,7 +42,7 @@ def _open_prs(repo: str):
     try:
         result = subprocess.run(
             ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json",
-             "number,createdAt,headRefOid,mergeStateStatus,mergeable,labels"],
+             "number,createdAt,headRefOid,mergeStateStatus,mergeable,labels,author"],
             env=env_for(repo), capture_output=True, text=True,
         )
     except RuntimeError:  # no token for the repo
@@ -76,6 +76,11 @@ def queue(repo: str, prs: list[dict] | None = None):
         number = pr.get("number")
         labels = {l.get("name") for l in pr.get("labels") or []}
         if STATE_NEEDS_HUMAN in labels:
+            continue
+        allowed = intake.may_work_pr(repo, number, pr.get("author"), pr.get("labels") or [])
+        if allowed is COULD_NOT_READ:  # not "not ours": the order is unknown
+            return COULD_NOT_READ
+        if not allowed:  # skipped: it takes no turn, so it holds nobody up
             continue
         if pr.get("mergeStateStatus") == "DIRTY" or pr.get("mergeable") == "CONFLICTING":
             continue

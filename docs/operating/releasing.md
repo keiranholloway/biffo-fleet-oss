@@ -20,7 +20,7 @@ own `project.version`, as the release pull request below does (`scripts/check_ch
 The `Release` workflow then checks the tag against `pyproject.toml` and the changelog
 (`scripts/check_release.py`), builds the sdist and wheel, installs the wheel into a fresh virtualenv
 and runs `biffo-fleet --help`, and attaches both files to a GitHub release. Tags containing a `-`
-are marked as pre-releases. CI's `release-build` job runs the same build on every pull request.
+are marked as pre-releases. CI's `package` job runs the same build on every pull request.
 
 With [publishing enabled](#one-time-setup-for-publishing), the same tag also publishes:
 
@@ -118,19 +118,23 @@ If there is no good version yet, deleting the bad one leaves no `latest`.
 
 ## The public export
 
-`python3 scripts/export_public.py OUT_DIR` writes the tree for the fresh-history public repository:
+`python3 scripts/export_public.py OUT_DIR --public-repo OWNER/REPO` writes the tree for the fresh-history
+public repository (`OWNER/REPO` is that repository, also read from `$BIFFO_FLEET_PUBLIC_REPO`):
 every tracked file except the private-only paths (`docs/implementation/`, `design/implementation/`,
 `implementer-transcripts/`, `.local/`). In the exported tree `enabled-repos.txt` is replaced by a
 neutral example that enables nothing, and the workflows run on GitHub-hosted runners only; this
 repo's own files are not changed. It then runs a gitleaks secret scan and the deny-list guard
 (`--denylist FILE` or `$BIFFO_FLEET_DENYLIST`, kept outside the repo) and exits non-zero on any
 finding. A missing deny-list is an error: `--skip-denylist` opts out explicitly, as `--skip-gitleaks`
-does for the secret scan.
+does for the secret scan. After the scans it writes `OWNER/REPO`, in lower case, in place of
+`keiranholloway/biffo-fleet-oss` in the exported docs, so the public install guide names its own image; it is
+filled in after the deny-list scan because the owner's login may be deny-listed.
 
-CI's `export` job runs the deny-list guard (`consumer/test_denylist_guard.py`) and then the export on
-every pull request and every push to `main`. The deny-list comes from the Actions secret
-`BIFFO_FLEET_DENYLIST_CONTENT`. In a repository that must have it, set the repository variable
-`DENYLIST_REQUIRED=true`; the job then fails if the secret is empty:
+CI runs the deny-list guard (`consumer/test_denylist_guard.py`) on every pull request and every push to
+`main`, in the `unit-suite` job, so that a finding blocks the merge where `unit-suite` is a required
+check. The `package` job runs the guard again and then the export. The deny-list comes from the Actions
+secret `BIFFO_FLEET_DENYLIST_CONTENT`. In a repository that must have it, set the repository variable
+`DENYLIST_REQUIRED=true`; both jobs then fail if the secret is empty:
 
 ```sh
 gh secret set BIFFO_FLEET_DENYLIST_CONTENT --repo OWNER/REPO < ~/.config/biffo-fleet/denylist.txt

@@ -45,14 +45,19 @@ def _version(tool: str) -> str:
 
 
 def _claude_logged_in() -> bool:
-    if os.environ.get("ANTHROPIC_API_KEY"):
+    """A real run answers: a stored credential or a set key can be expired or rejected. When the run cannot tell
+    (offline, say), `claude auth status` does."""
+    from consumer import usage_limit  # lazy: it imports consumer.gh_app, which reads the config at import
+
+    works, _ = usage_limit.probe_login()
+    if works is not None:
+        return works
+    if os.environ.get("ANTHROPIC_API_KEY"):  # `auth status` says nothing about a key the run could not try
         return True
     try:
-        if subprocess.run(["claude", "auth", "status"], capture_output=True, timeout=30).returncode == 0:
-            return True
+        return subprocess.run(["claude", "auth", "status"], capture_output=True, timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
-        pass
-    return Path("~/.claude/.credentials.json").expanduser().is_file()
+        return False
 
 
 def _installation_permissions() -> dict[str, dict]:
@@ -125,7 +130,10 @@ def check_claude_login(p: Probes) -> Result:
         return Result("claude-login", FAIL, "claude is not installed", TOOL_FIXES["claude"])
     if p.claude_logged_in():
         return Result("claude-login", OK, "logged in")
-    return Result("claude-login", FAIL, "not logged in", "run `claude` once interactively and sign in (or set ANTHROPIC_API_KEY)")
+    from consumer import usage_limit  # lazy, as in _claude_logged_in()
+
+    return Result("claude-login", FAIL, "the login is missing, expired or rejected",
+                  f"run `{usage_limit.AUTH_COMMAND}` on this machine (or set a valid ANTHROPIC_API_KEY)")
 
 
 def check_config(path: Path) -> tuple[Result, config.Config | None]:
@@ -214,7 +222,11 @@ def check_labels(p: Probes, cfg: config.Config | None, wanted: set[str]) -> list
     out = []
     for repo in sorted(cfg.enabled_repo_list()):
         try:
-            missing = sorted(wanted - set(p.repo_labels(repo)))
+            have = set(p.repo_labels(repo))
+            missing = sorted(wanted - have)
+            # GitHub compares label names without case, and the operator types the intake label's.
+            if cfg.intake_label and cfg.intake_label.casefold() not in {name.casefold() for name in have}:
+                missing.append(cfg.intake_label)
         except Exception as e:  # noqa: BLE001
             out.append(Result(f"labels:{repo}", FAIL, f"could not list labels: {e}",
                               "check the App is installed on the repo with issues permission"))
@@ -223,7 +235,8 @@ def check_labels(p: Probes, cfg: config.Config | None, wanted: set[str]) -> list
             out.append(Result(f"labels:{repo}", FAIL, "missing " + ", ".join(missing),
                               f"run `biffo-fleet onboard {repo}`"))
         else:
-            out.append(Result(f"labels:{repo}", OK, "all canonical labels present"))
+            out.append(Result(f"labels:{repo}", OK, "all canonical labels present"
+                              + (f", and the intake label {cfg.intake_label}" if cfg.intake_label else "")))
     return out
 
 

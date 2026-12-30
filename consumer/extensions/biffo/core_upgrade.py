@@ -8,7 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from consumer import no_verdict, reads, rebase
+from consumer import intake, just_filed, no_verdict, reads, rebase
 from consumer.credentials import env_for
 from consumer.dispatch import GIT_STEP_FAILED, cleanup, commit_failure_detail, install_dependencies, run_bounded
 from consumer.open_pr_dependency import depend_on_open_pr, list_open_prs
@@ -32,7 +32,7 @@ def open_staleness_issue(repo: str):
         except RuntimeError:  # no token for the owner
             return None
         return run_bounded(["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "100", "--search",
-                            "core staleness in:title", "--json", "number,title,author"], env=env)
+                            "core staleness in:title", "--json", "number,title,author,labels"], env=env)
 
     def answer(r: subprocess.CompletedProcess):
         if r.returncode != 0:
@@ -48,7 +48,23 @@ def open_staleness_issue(repo: str):
         return COULD_NOT_READ
     # The template's staleness workflow files as the fleet's App; a stranger's issue with the title never counts.
     rows = trusted_issues(listed, owners=True)
-    return min((int(i["number"]) for i in rows if is_staleness_issue(repo, i.get("title") or "")), default=None)
+    found = min((int(i["number"]) for i in rows if is_staleness_issue(repo, i.get("title") or "")
+                 and intake.may_work_issue(repo, int(i["number"]), i.get("labels") or []) is True), default=None)
+    return found if found is not None else _filed_but_unlisted(repo)
+
+
+def staleness_key(repo: str) -> str:
+    return f"core-staleness:{repo}"
+
+
+def _filed_but_unlisted(repo: str):
+    """The staleness issue the fleet filed that the listing does not show yet: its number, None, or COULD_NOT_READ."""
+    issue = just_filed.still_open(repo, staleness_key(repo))
+    if issue is None or issue is COULD_NOT_READ:
+        return issue
+    if not is_staleness_issue(repo, issue.get("title") or ""):
+        return None
+    return issue["number"] if intake.may_work_issue(repo, issue["number"], issue.get("labels") or []) is True else None
 
 
 UPGRADE_BRANCH_PREFIX = "biffo/core-upgrade-"
@@ -111,7 +127,9 @@ def supersede_stuck_upgrade(repo: str, only: set[int] | None = None) -> int | No
             print(f"core_upgrade: could not read the open PRs of {repo}: no upgrade PR superseded", flush=True)
             return None
         prs = [p for p in listing if is_upgrade_branch(p.get("headRefName"))
-               and (only is None or int(p["number"]) in only)]
+               and (only is None or int(p["number"]) in only)
+               # a person's PR, or one whose author and labels could not be read, is never closed
+               and intake.may_work_pr(repo, int(p["number"]), p.get("author"), p.get("labels") or []) is True]
         if not prs:
             return None
         latest = latest_core_release()
@@ -150,7 +168,7 @@ def _ensure_staleness_issue(repo: str) -> None:
               "upgrade PR (the next staleness run files it)", flush=True)
     elif stale is None:
         stale = core_wait._file_staleness_issue(repo)
-        print(f"core_upgrade: {repo} opened core-staleness issue #{stale} after superseding its upgrade PR", flush=True)
+        print(f"core_upgrade: {repo} core-staleness issue after superseding its upgrade PR: {stale}", flush=True)
     else:
         waiting.recheck(Item(repo, stale))  # releases it if it waited on the PR just closed
 
@@ -186,6 +204,8 @@ def wait_staleness_on_template_fix(repo: str, template_issue: int) -> int | None
         return COULD_NOT_READ
     if stale is None:
         stale = core_wait._file_staleness_issue(repo)
+    if stale is COULD_NOT_READ:
+        return COULD_NOT_READ
     if stale is None:
         return None
     ok = waiting.wait_or_keep(Item(repo, stale), [f"{TEMPLATE_REPO}#{template_issue}"], CORE_FIX_REASON)

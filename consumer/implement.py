@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from consumer import no_verdict
+from consumer import fleet_events, no_verdict
 from consumer import pool
 from consumer.reads import COULD_NOT_READ
 from consumer import config
@@ -835,6 +835,8 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                     waiting.wait_for_merge(Item(repo_full_name, issue_number), int(pr_url.rstrip("/").rsplit("/", 1)[-1]))
                     refused_work.delete(repo_full_name, issue_number)
                     apply_route("implementer", "PR_OPENED", repo_full_name, issue_number)
+                    fleet_events.stage(repo_full_name, issue_number, fleet_events.PR_OPENED,
+                                       pr=int(pr_url.rstrip("/").rsplit("/", 1)[-1]))
                     suffix = " (after self-correcting once)" if attempt > 1 else ""
                     if gap_routing:
                         suffix += _file_followups_alongside(repo_full_name, issue_number, full_text)

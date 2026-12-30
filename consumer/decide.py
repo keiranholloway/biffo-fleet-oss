@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 from consumer import owner_comments
 from consumer.approval_trailers import collect_trailers, format_trailers
-from consumer import pool, reads
+from consumer import fleet_events, pool, reads
 from consumer.credentials import env_for
 from consumer import reads
 from consumer.reads import COULD_NOT_READ
@@ -1515,6 +1515,7 @@ UNKNOWN_MERGE_FAILED = "could not merge (GitHub reports mergeStateStatus=UNKNOWN
 
 def _merged(repo_full_name: str, pr_number: int, label_token: str, fork_links: list[str] | None) -> Decision:
     """After a successful merge: clear the state, link forked scope."""
+    fleet_events.stage(repo_full_name, pr_number, fleet_events.MERGED, item_kind="pr")
     # A merged PR keeps no state label (state labels left on merged PRs are stale).
     from consumer.transition import Item, transition
     try:

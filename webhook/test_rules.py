@@ -78,6 +78,13 @@ class RulesTest(unittest.TestCase):
                 self.assertEqual(forward, expected, reason)
                 self.assertTrue(reason)
 
+    def test_the_intake_label_is_let_through_in_any_case(self):
+        payload = issue("labeled", "Biffo-Fleet")
+        self.assertTrue(should_forward("issues", payload, BOTS, "biffo-fleet")[0])
+        self.assertTrue(should_forward("issues", issue("labeled", "ready"), BOTS, "biffo-fleet")[0])
+        self.assertFalse(should_forward("issues", issue("labeled", "bug"), BOTS, "biffo-fleet")[0])
+        self.assertFalse(should_forward("issues", payload, BOTS)[0])
+
     def test_reason_format(self):
         self.assertEqual(should_forward("workflow_run", wf("in_progress", None))[1], "workflow_run/in_progress")
 
@@ -114,11 +121,11 @@ class ForwardFilterTest(unittest.TestCase):
         import os
         import sys
         with patch.dict(os.environ, {"QUEUE_URL": "q", "FLEET_BOT_LOGINS": "fleet-bot"}):
-            try:
-                import boto3  # noqa: F401
-            except ImportError:
-                sys.modules["boto3"] = MagicMock()
-            with patch("boto3.client", return_value=MagicMock()) as c:
+            # Stub boto3 outright: the real module can be half imported (no `client` yet) while a
+            # background thread is importing it.
+            fake_boto3 = MagicMock()
+            fake_boto3.client.return_value = MagicMock()
+            with patch.dict(sys.modules, {"boto3": fake_boto3}):
                 import webhook.forward as forward
                 importlib.reload(forward)
                 return forward, forward._sqs
