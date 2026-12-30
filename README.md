@@ -35,6 +35,9 @@ service it installed, or run `biffo-fleet run` under a supervisor.
 Full steps, including over SSH, in a container and the manual route with the separate commands:
 [docs/operating/install.md](docs/operating/install.md).
 
+To install on a VM for a repo in a GitHub organisation, or to have a coding agent do the install, follow
+[docs/operating/organisation.md](docs/operating/organisation.md).
+
 ## Documentation
 
 The documentation is an MkDocs site in `docs/`:

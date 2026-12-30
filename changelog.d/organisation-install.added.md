@@ -1,0 +1,1 @@
+- A guide to installing the fleet for a repo in a GitHub organisation, which a person or a coding agent can follow (`docs/operating/organisation.md`).

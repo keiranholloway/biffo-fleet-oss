@@ -31,6 +31,7 @@ is a Terraform module (`deploy/terraform`) that you apply; the fleet never appli
 | understand the vocabulary | [Concepts](concepts/index.md) |
 | use the fleet on my repos | [Working with the fleet](working/index.md) |
 | install and run it | [Operating](operating/install.md) |
+| install it for an organisation, or have an agent do it | [Installing for an organisation](operating/organisation.md) |
 | look up a setting, label or route | [Reference](reference/index.md) |
 | know what it can do to my machine | [Security model](security/index.md) |
 | add behaviour of my own | [Extending](extending/index.md) |

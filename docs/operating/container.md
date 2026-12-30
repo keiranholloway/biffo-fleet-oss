@@ -5,6 +5,8 @@ The image runs the fleet with the no-AWS event source
 Python, `git`, `gh`, `openssl` and Claude Code at pinned versions and runs as a non-root user (uid
 10001). Read [the security model](../security/index.md#the-container-image) first.
 
+For a repo in a GitHub organisation, follow [Installing for an organisation](organisation.md) instead.
+
 You need Docker on a Linux host you can give to the fleet, a GitHub account or organisation, and a
 Claude login or Anthropic API key. The container needs neither the Docker socket nor privileged mode.
 
