@@ -1204,7 +1204,7 @@ class OwnerDecisionTest(StateDir):
         self.decider = self.patched("consumer.decision.post_decision_proposal")
         self.patched("consumer.usage_limit._gh", side_effect=self.gh)
 
-    def gh(self, args):
+    def gh(self, args, repo=None):
         self.calls.append(args)
         return subprocess.CompletedProcess(args, 0, json.dumps(self.state), "")
 

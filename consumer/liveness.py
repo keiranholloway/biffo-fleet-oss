@@ -17,6 +17,9 @@ Findings go into ONE issue in biffo-fleet titled "Fleet liveness", found or file
 capability_gap.file_capability_gap() (so it is never duplicated) and edited in place: one line per
 stuck item with the reason. It is a report, not work: it is never set to `ready` or dispatched
 (is_liveness_issue() is how dispatch recognises it), and it closes itself when a scan finds nothing.
+With no `[repos] fleet`, there is one such issue per enabled repo, listing only that repo's items (another
+repo's name is redacted: one may be public and another private); install-wide lines (the queue, a lost
+login) go in reports.install_repo()'s.
 A `needs-human` item that is a DECISION is never reported (it waits on the owner). The interval and the thresholds are
 constants, not knobs.
 """
@@ -30,7 +33,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from consumer import capability_gap, config, intake, lease, usage_limit
+from consumer import capability_gap, config, intake, lease, reports, usage_limit
 from consumer.credentials import env_for
 from consumer import waiting
 from consumer.issue_state import (
@@ -49,6 +52,7 @@ PR_NO_STATE_SECONDS = 2 * 60 * 60
 QUEUE_AGE_SECONDS = 5 * 60
 TITLE = "Fleet liveness"
 _LEASE_RE = re.compile(r"^issue-(.+?)__(.+)#(\d+)$")
+_REF_RE = re.compile(r"(?<![\w./-])([\w.-]+/[\w.-]+)#\d+")
 _local = threading.local()  # the scan in progress on this thread: what it could not read
 
 
@@ -57,7 +61,7 @@ def log(msg: str) -> None:
 
 
 def is_liveness_issue(repo_full_name: str, title: str | None) -> bool:
-    return repo_full_name == capability_gap.FLEET_REPO and (title or "").strip() == TITLE
+    return reports.holds_reports(repo_full_name) and (title or "").strip() == TITLE
 
 
 def _age(value, now: float) -> float | None:
@@ -301,21 +305,17 @@ def format_report(lines: list[str], unread: list[str] | None = None) -> str:
             + "\n".join(lines) + not_scanned + f"\n\n(via {PRODUCT_NAME})")
 
 
-def _edit(number: int, args: list[str]) -> bool:
-    repo = capability_gap.FLEET_REPO
+def _edit(repo: str, number: int, args: list[str]) -> bool:
     return subprocess.run(["gh", "issue", *args, str(number), "--repo", repo], env=env_for(repo),
                           capture_output=True, text=True).returncode == 0
 
 
-def scan(repos=None, now: float | None = None) -> str:
-    """One liveness scan: files or edits the one "Fleet liveness" issue, or closes it when nothing is
-    stuck. Returns an outcome string; never raises."""
+def _report(repo: str, lines: list[str], unread: list[str]) -> str:
+    """Files, edits or closes the one report in `repo`. Lines that cannot be written are logged."""
+    written = False
     try:
-        repos = sorted(load_enabled_repos()) if repos is None else list(repos)
-        unread: list[str] = []
-        lines = find_stuck(repos, now, unread)
         existing = None
-        listing = capability_gap.list_open_issues()
+        listing = capability_gap.list_open_issues(repo)
         if listing is None:  # not "no report open"
             log("liveness: could not read the open issues: whether a report is open is unknown")
             if not lines:
@@ -323,7 +323,7 @@ def scan(repos=None, now: float | None = None) -> str:
         for issue in listing or []:
             # an unlabelled issue with this title is someone else's: never taken as the report, so never written to
             if issue.get("title") == TITLE and intake.may_reuse(
-                    capability_gap.FLEET_REPO, int(issue["number"]), issue.get("labels") or []) is True:
+                    repo, int(issue["number"]), issue.get("labels") or []) is True:
                 existing = int(issue["number"])
         if not lines:
             if unread:  # not "nothing stuck": what could not be read is not known to be clear, so the report stays open
@@ -332,15 +332,54 @@ def scan(repos=None, now: float | None = None) -> str:
                         f"nothing stuck in what could be read ({'; '.join(unread)} could not be scanned)")
             if existing is None:
                 return "nothing stuck"
-            _edit(existing, ["close", "--comment", f"A liveness scan found nothing stuck.\n\n(via {PRODUCT_NAME})"])
+            _edit(repo, existing,
+                  ["close", "--comment", f"A liveness scan found nothing stuck.\n\n(via {PRODUCT_NAME})"])
             return f"nothing stuck, closed #{existing}"
         body = format_report(lines, unread)
-        number = capability_gap.file_capability_gap(TITLE, body, comment_existing=False)
+        number = capability_gap.file_capability_gap(TITLE, body, comment_existing=False, repo=repo)
         if number is None:
             return "could not file the liveness report"
-        if existing is not None or listing is None:
-            _edit(number, ["edit", "--body", body])
+        written = not (existing is not None or listing is None) or _edit(repo, number, ["edit", "--body", body])
         return f"{len(lines)} stuck, reported in #{number}"
+    finally:
+        if lines and not written:
+            log("liveness: the report could not be written; stuck:\n" + "\n".join(lines))
+
+
+def _only(repo: str, text: str) -> str:
+    """`text` without the name of any other repo."""
+    return _REF_RE.sub(lambda m: m.group(0) if m.group(1).lower() == repo.lower() else "another repo's item", text)
+
+
+def _scan_per_repo(repos: list[str], now: float | None) -> str:
+    """With no fleet repo: each enabled repo gets the report of its own items."""
+    install = reports.install_repo()
+    outcomes: list[str] = []
+    for repo in repos:
+        try:
+            unread: list[str] = []
+            found = find_stuck([repo], now, unread)
+            lines = [_only(repo, line) for line in found if line.startswith(f"- {repo}#")
+                     or (repo == install and not _REF_RE.match(line, 2))]
+            mine = [_only(repo, u) if u.startswith(f"{repo} (") else "something this repo's items wait on"
+                    for u in unread]
+            outcomes.append(f"{repo}: {_report(repo, lines, mine)}")
+        except Exception as e:  # noqa: BLE001 -- one repo's failure never costs another its report
+            log(f"liveness: scan of {repo} failed: {e!r}")
+            outcomes.append(f"{repo}: scan failed: {e!r}")
+    return "; ".join(outcomes) or "no repo is enabled"
+
+
+def scan(repos=None, now: float | None = None) -> str:
+    """One liveness scan: files or edits the "Fleet liveness" issue (one in the fleet repo; with none set, one
+    per enabled repo), or closes it when nothing is stuck. Returns an outcome string; never raises."""
+    try:
+        repos = sorted(load_enabled_repos()) if repos is None else list(repos)
+        if not capability_gap.FLEET_REPO:
+            return _scan_per_repo(repos, now)
+        unread: list[str] = []
+        lines = find_stuck(repos, now, unread)
+        return _report(capability_gap.FLEET_REPO, lines, unread)
     except Exception as e:  # noqa: BLE001
         log(f"liveness: scan failed: {e!r}")
         return f"scan failed: {e!r}"

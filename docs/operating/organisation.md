@@ -174,7 +174,8 @@ An agent reports this to the owner; a person can use it as a checklist:
   the diagnosis of a failed CI or deploy run can repeat without limit, which uses your Claude allowance. Read
   `docker logs --since 24h biffo-fleet`, run `docker exec biffo-fleet biffo-fleet doctor`, and stop the container if the
   same run keeps repeating. `liveness: scan failed ... no installation for owner ''` in the log is this problem. Later
-  versions report these on GitHub.
+  versions report stuck items, a lost login and an issue or pull request that hits a fleet fault on GitHub. A failed CI
+  or deploy diagnosis that twice ends without a verdict is finished instead of repeated, and is noted only in the log.
 - **More repos:** add the repo to the App's installation, then
   `docker exec biffo-fleet biffo-fleet onboard acme/gadgets` and `docker restart biffo-fleet`.
 - **Pause and resume:** `docker stop biffo-fleet`, then `docker start biffo-fleet`.

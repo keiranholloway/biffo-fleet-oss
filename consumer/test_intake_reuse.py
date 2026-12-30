@@ -306,7 +306,7 @@ class LivenessReportTest(Base):
     def test_the_labelled_report_is_closed_and_the_unlabelled_one_left_alone(self):
         self.listing.return_value = [self.report(20, ["Fleet"]), self.report(7, ["bug"])]  # newest first
         self.assertEqual(liveness.scan([REPO]), "nothing stuck, closed #20")
-        self.assertEqual([c.args[0] for c in self.edit.call_args_list], [20])
+        self.assertEqual([c.args[1] for c in self.edit.call_args_list], [20])
 
     def test_only_an_unlabelled_one_is_neither_closed_nor_commented_on(self):
         self.listing.return_value = [self.report(7, [])]
@@ -350,7 +350,7 @@ class UsageLimitIssueTest(Base):
         self.assertEqual(usage_limit._file_or_reuse(self.record, self.now), {"number": 42, "asked": True})
         usage_limit._close_notice(7)
         self.assertEqual(self.verbs(), ["view"])  # the decision's state is read; nothing is written
-        self.ask.assert_called_once_with(42)
+        self.ask.assert_called_once_with(42, capability_gap.FLEET_REPO)
 
     def test_unreadable_labels_write_nothing(self):
         self.labels.return_value = None

@@ -281,6 +281,10 @@ def wait_for_closer(item: Item, cond: Condition, detail: str = "") -> str | None
             from consumer.capability_gap import FAULT_TITLE_RE, FLEET_REPO
 
             title = cond.value if FAULT_TITLE_RE.match(cond.value) else f"FLEET FAULT (Standard): {cond.value}"
+            if not FLEET_REPO:
+                from consumer import reports
+
+                return reports.PARKED if reports.park_without_fleet_repo(item, title, detail) else None
             gap = _file_gap(item, title, detail)
             if gap is not None and (FLEET_REPO, gap) != (item.repo, item.number) \
                     and _wait(item, reason, targets=[(FLEET_REPO, gap)], until_closed=True):
@@ -433,7 +437,11 @@ def _resolve(item: Item, agent: str, outcome: str, cause: str, detail: str, repe
     if gap_title_ is None and (repeated or _repeats_recorded(item, agent, outcome, detail)):
         gap_title_ = gap_title(agent, outcome, detail)
     if gap_title_:
+        from consumer import reports
         from consumer.capability_gap import FAULT_TITLE_RE  # lazy, as the module's other capability_gap imports
+
+        if not reports.fleet_repo():
+            return reports.PARKED if reports.park_without_fleet_repo(item, gap_title_, detail) else None
 
         gap = _file_gap(item, gap_title_ if FAULT_TITLE_RE.match(gap_title_) else f"FLEET FAULT (Standard): {gap_title_}",
                         detail)
@@ -825,6 +833,11 @@ def reroute_item(item: Item, comments=None) -> str:
         return "record unreadable: left alone"
     rec = found or {}
     failure = rec.get("failure") or {}
+    if failure.get("no_fleet_repo"):
+        from consumer import reports
+
+        if not reports.fleet_repo():
+            return "parked on a fleet fault with no fleet repo set: left alone"
     sha = _deployed_sha()
     if rec.get("rerouted") or rec.get("rerouted_at_sha"):
         if not reroute_due(rec, sha):

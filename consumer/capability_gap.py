@@ -5,7 +5,8 @@ different repos (each then triaged to needs-human). A fleet capability gap belon
 the fleet repo only, and once. Every gap filing (missing token, /tmp headroom,
 the liveness issue) goes through file_capability_gap():
 
-* always files into FLEET_REPO, whatever repo hit the gap;
+* always files into FLEET_REPO, whatever repo hit the gap; with none set a fault is logged, not filed
+  (consumer/reports.py says where the owner-facing reports go instead);
 * dedupes against OPEN issues by exact title (the fleet's or an owner's) or marker (the fleet's
   only) via the REST list (search lags): anyone else's issue is ignored, as is one without the intake label;
 * serialises list+create under a host-wide file lock so concurrent workers cannot race;
@@ -19,7 +20,7 @@ import json
 import re
 import subprocess
 
-from consumer import config, intake, lease, usage_limit
+from consumer import config, intake, lease, reports, usage_limit
 from consumer.credentials import env_for
 from consumer.owner_comments import trusted_issues
 
@@ -63,9 +64,9 @@ def held_for_owner(repo_full_name: str, number: int, title: str, body: str, cont
     return outcome
 
 
-def _list_open(env: dict) -> list[dict] | None:
+def _list_open(env: dict, repo: str) -> list[dict] | None:
     result = _run(
-        ["gh", "api", f"repos/{FLEET_REPO}/issues?state=open&per_page=100", "--paginate", "--jq",
+        ["gh", "api", f"repos/{repo}/issues?state=open&per_page=100", "--paginate", "--jq",
          ('.[] | select(.pull_request | not) | {number, title, body, author_association, labels: [.labels[].name], '
           'user: {login: .user.login, type: .user.type, id: .user.id}}')],
         env=env,
@@ -85,10 +86,13 @@ def _list_open(env: dict) -> list[dict] | None:
     return trusted_issues(items, owners=True)
 
 
-def list_open_issues() -> list[dict] | None:
-    """Open issues of the fleet repo filed by the fleet or an owner ({number, title, body, user,
+def list_open_issues(repo: str | None = None) -> list[dict] | None:
+    """Open issues of `repo` (default: the fleet repo) filed by the fleet or an owner ({number, title, body, user,
     author_association}), or None when unreadable."""
-    return _list_open(env_for(FLEET_REPO))
+    repo = repo or FLEET_REPO
+    if not reports.named(repo, "listing the open reports"):
+        return None
+    return _list_open(env_for(repo), repo)
 
 
 _INSTANCE_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+#\d+")
@@ -104,26 +108,31 @@ def _with_live_instance(body: str, instance: str | None, prediction: str) -> str
 
 def file_capability_gap(title: str, body: str, instance: str | None = None, marker: str | None = None,
                         prediction: str = LEAVES_NEEDS_HUMAN, filed: list | None = None,
-                        comment_existing: bool = True) -> int | None:
+                        comment_existing: bool = True, repo: str | None = None) -> int | None:
     """File (once) or find the gap issue in biffo-fleet; a repeat hit adds an instance comment.
     `instance` names the live occurrence (e.g. "<owner>/<repo>#<n>"). Returns the issue number, or
     None on failure. `filed`, if given, receives the number when this call filed a new issue
     (so the caller can tell a new gap from a found one). `comment_existing=False` finds an open issue
-    without adding the instance comment (a report the caller edits in place). Never raises."""
+    without adding the instance comment (a report the caller edits in place). `repo` is for a report or notice
+    that goes elsewhere when no fleet repo is set. Never raises."""
     try:
         if usage_limit.github_holds():
             _log(f"capability-gap: not filing {title!r}: a GitHub rate-limit pause holds")
             return None
-        env = env_for(FLEET_REPO)
+        repo = repo or FLEET_REPO
+        if not reports.named(repo, f"filing {title!r}"):
+            _log(f"capability-gap: not filed: {title!r}\n{_with_live_instance(body, instance, prediction)}")
+            return None
+        env = env_for(repo)
         with lease.hold(LOCK_NAME, wait=True):
-            items = _list_open(env)
+            items = _list_open(env, repo)
             if items is None:
                 return None
             existing = next(
                 (int(i["number"]) for i in items
                  if (fault_text(i.get("title")) == fault_text(title)
                      or (marker and marker in (i.get("body") or "") and trusted_issues([i])))
-                 and intake.may_reuse(FLEET_REPO, int(i["number"]), i.get("labels") or []) is True),
+                 and intake.may_reuse(repo, int(i["number"]), i.get("labels") or []) is True),
                 None,
             )
             if existing is not None and not comment_existing:
@@ -132,10 +141,10 @@ def file_capability_gap(title: str, body: str, instance: str | None = None, mark
                 note = f"Live instance: {instance}" if instance else "Live instance: gap hit again"
                 if instance and _INSTANCE_RE.fullmatch(instance.strip()):
                     note = f"### Live instances\n- {instance.strip()}: {prediction}"
-                _run(["gh", "issue", "comment", str(existing), "--repo", FLEET_REPO, "--body", note], env=env)
+                _run(["gh", "issue", "comment", str(existing), "--repo", repo, "--body", note], env=env)
                 return existing
             created = _run(
-                intake.create_args(FLEET_REPO, ["gh", "issue", "create", "--repo", FLEET_REPO, "--title", title, "--body",
+                intake.create_args(repo, ["gh", "issue", "create", "--repo", repo, "--title", title, "--body",
                                                 _with_live_instance(body, instance, prediction)]),
                 env=env,
             )

@@ -444,9 +444,9 @@ def login_lost_line() -> str | None:
 
 def is_login_issue(repo: str, title: str | None) -> bool:
     """True for the lost-login notice itself: it is the owner's, never triaged."""
-    from consumer.capability_gap import FLEET_REPO
+    from consumer import reports
 
-    return repo == FLEET_REPO and (title or "").strip() == AUTH_TITLE
+    return reports.holds_reports(repo) and (title or "").strip() == AUTH_TITLE
 
 
 def _mentions() -> str:
@@ -469,21 +469,23 @@ def _write_notice(record: dict) -> int | None:
     """Files the one notice, or reopens it. Returns its number, or None when GitHub could not be read or written."""
     from consumer import capability_gap
 
+    repo = record["auth_issue_repo"] = _notice_repo(record.get("auth_issue_repo"))
     number = record.get("auth_issue")
-    allowed = _may_reuse(number) if number else False
+    allowed = _may_reuse(number, repo) if number else False
     if allowed is COULD_NOT_READ:
         return None
     if allowed:  # one without the intake label is left alone, and the notice filed afresh
-        view = _gh(["issue", "view", str(number), "--json", "state"])
+        view = _gh(["issue", "view", str(number), "--json", "state"], repo=repo)
         if view.returncode != 0:
             return None
         closed = str(json.loads(view.stdout).get("state")).upper() == "CLOSED"
-        if closed and _gh(["issue", "reopen", str(number)]).returncode != 0:
+        if closed and _gh(["issue", "reopen", str(number)], repo=repo).returncode != 0:
             return None
-        if _gh(["issue", "comment", str(number), "--body", _login_body(record)]).returncode != 0:
+        if _gh(["issue", "comment", str(number), "--body", _login_body(record)], repo=repo).returncode != 0:
             return None
         return number
-    return capability_gap.file_capability_gap(AUTH_TITLE, _login_body(record), comment_existing=False)
+    return capability_gap.file_capability_gap(AUTH_TITLE, _login_body(record), comment_existing=False,
+                                             repo=repo or None)
 
 
 def tell_owner(now: datetime | None = None) -> None:
@@ -504,9 +506,12 @@ def tell_owner(now: datetime | None = None) -> None:
                 latest["auth_notice_pending"] = None if number else _iso(now)
                 if number:
                     latest["auth_issue"] = number
+                    latest["auth_issue_repo"] = record.get("auth_issue_repo")
                 _save(latest)
             if number:
-                log(f"usage-limit: the owner is told of the lost login in the fleet repo: #{number}")
+                log(f"usage-limit: the owner is told of the lost login in {record.get('auth_issue_repo')}: #{number}")
+            else:
+                log(f"usage-limit: the lost-login notice is not written:\n{_login_body(record)}")
     except Exception as e:  # noqa: BLE001 -- telling must never break the deferral or the poller
         log(f"usage-limit: could not tell the owner of the lost login: {e!r}")
 
@@ -514,16 +519,16 @@ def tell_owner(now: datetime | None = None) -> None:
 def _close_notice(number: int) -> None:
     """The login is back: the notice is closed. Never raises; one left open is reused by the next loss."""
     try:
-        from consumer.capability_gap import FLEET_REPO
         from consumer.routes import CLOSED
         from consumer.transition import Item, transition
 
-        if _may_reuse(number) is not True:  # no intake label, or unreadable
+        repo = _notice_repo(load().get("auth_issue_repo"))
+        if _may_reuse(number, repo) is not True:  # no intake label, or unreadable
             log(f"usage-limit: the lost-login notice #{number} is left alone: not known to carry the intake label")
             return
         said = _gh(["issue", "comment", str(number), "--body",
-                    f"Claude authenticates again; the deferred work is running.\n\n(via {PRODUCT_NAME})"])
-        if said.returncode != 0 or not transition(Item(FLEET_REPO, number), CLOSED):
+                    f"Claude authenticates again; the deferred work is running.\n\n(via {PRODUCT_NAME})"], repo=repo)
+        if said.returncode != 0 or not transition(Item(repo, number), CLOSED):
             log(f"usage-limit: the lost-login notice #{number} could not be closed")
     except Exception as e:  # noqa: BLE001
         log(f"usage-limit: the lost-login notice #{number} could not be closed: {e!r}")
@@ -566,13 +571,16 @@ def github_holds(now: datetime | None = None) -> bool:
 
 def _github_reset() -> datetime | None:
     """When the exhausted GitHub quota resets: the latest reset of the `gh api rate_limit` resources with nothing
-    remaining. None when none is exhausted (a secondary limit) or it cannot be read. The fleet repo's installation
+    remaining. None when none is exhausted (a secondary limit) or it cannot be read. The install-wide notices' repo
     stands for every repo's."""
-    from consumer.capability_gap import FLEET_REPO
+    from consumer import reports
     from consumer.credentials import env_for
 
     try:
-        result = subprocess.run(["gh", "api", "rate_limit", "--jq", ".resources"], env=env_for(FLEET_REPO),
+        repo = reports.install_repo()
+        if not reports.named(repo, "reading the GitHub rate limit's reset"):
+            return None
+        result = subprocess.run(["gh", "api", "rate_limit", "--jq", ".resources"], env=env_for(repo),
                                 capture_output=True, text=True, timeout=30)
         resources = json.loads(result.stdout) if result.returncode == 0 else {}
         resets = [int(r["reset"]) for r in resources.values() if isinstance(r, dict) and r.get("remaining") == 0]
@@ -747,21 +755,21 @@ def ask_reasons(record: dict, now: datetime, after: datetime | None = None) -> l
 
 def is_decision_issue(repo: str, title: str | None) -> bool:
     """True for the usage-limit decision issue itself: it is the owner's, never triaged."""
-    from consumer.capability_gap import FLEET_REPO
+    from consumer import reports
 
-    return repo == FLEET_REPO and (title or "").strip() == DECISION_TITLE
+    return reports.holds_reports(repo) and (title or "").strip() == DECISION_TITLE
 
 
 def close_answered(number: int, option: str) -> bool:
     """The owner chose `option` on the decision issue: there is nothing for an agent to build, so it is closed."""
-    from consumer.capability_gap import FLEET_REPO
     from consumer.routes import CLOSED
     from consumer.transition import Item, transition
 
+    repo = _notice_repo((load().get("decision") or {}).get("repo"))
     said = _gh(["issue", "comment", str(number), "--body",
                 f"Recorded: **{option}**. Closing this; it is reopened if the limit keeps being hit after this.\n\n"
-                f"(via {PRODUCT_NAME})"])
-    return said.returncode == 0 and transition(Item(FLEET_REPO, number), CLOSED)
+                f"(via {PRODUCT_NAME})"], repo=repo)
+    return said.returncode == 0 and transition(Item(repo, number), CLOSED)
 
 
 def _issue_body(record: dict, now: datetime, reasons: list[str]) -> str:
@@ -798,30 +806,39 @@ def _decision_comment() -> str:
         ]))
 
 
-def _gh(args: list[str]) -> subprocess.CompletedProcess:
-    from consumer.capability_gap import FLEET_REPO
+def _notice_repo(recorded: str | None = None) -> str:
+    """The repo of an install-wide notice: where it is recorded as filed while that can still hold one, else
+    reports.install_repo()."""
+    from consumer import reports
+
+    return recorded if recorded and reports.holds_reports(recorded) else reports.install_repo()
+
+
+def _gh(args: list[str], repo: str | None = None) -> subprocess.CompletedProcess:
+    from consumer import reports
     from consumer.credentials import env_for
 
-    return subprocess.run(["gh", *args, "--repo", FLEET_REPO], check=False, env=env_for(FLEET_REPO), capture_output=True,
+    repo = repo or _notice_repo()
+    if not reports.named(repo, f"gh {' '.join(args[:2])}"):
+        return subprocess.CompletedProcess(["gh", *args], 1, "", "no repo to write to")
+    return subprocess.run(["gh", *args, "--repo", repo], check=False, env=env_for(repo), capture_output=True,
                           text=True, timeout=120)
 
 
-def _may_reuse(number: int):
-    """intake.may_reuse() for an issue this module recorded in the fleet repo: True, False or COULD_NOT_READ."""
+def _may_reuse(number: int, repo: str | None = None):
+    """intake.may_reuse() for an issue this module recorded: True, False or COULD_NOT_READ."""
     from consumer import intake
-    from consumer.capability_gap import FLEET_REPO
 
-    return intake.may_reuse(FLEET_REPO, number)
+    return intake.may_reuse(repo or _notice_repo(), number)
 
 
-def _ask(number: int) -> bool:
+def _ask(number: int, repo: str | None = None) -> bool:
     """Posts the question, with its fixed options, on the issue and puts it at `needs-human`. No decider runs: the
     options are set, and no agent may start now."""
-    from consumer.capability_gap import FLEET_REPO
     from consumer.escalate import decide
     from consumer.transition import Item
 
-    return bool(decide(Item(FLEET_REPO, number), reserved=DECISION_TITLE, fallback_comment=_decision_comment(),
+    return bool(decide(Item(repo or _notice_repo(), number), reserved=DECISION_TITLE, fallback_comment=_decision_comment(),
                        propose=False))
 
 
@@ -832,9 +849,12 @@ def _file_or_reuse(record: dict, now: datetime) -> dict | None:
 
     known = record.get("decision") or {}
     number, asked = known.get("number"), bool(known.get("asked"))
+    repo = _notice_repo(known.get("repo"))
+    if known.get("repo") and known["repo"] != repo:  # filed in a repo that can no longer hold it
+        number, asked = None, False
     reasons = ask_reasons(record, now)
     if number:
-        view = _gh(["issue", "view", str(number), "--json", "state,closedAt"])
+        view = _gh(["issue", "view", str(number), "--json", "state,closedAt"], repo=repo)
         if view.returncode != 0:
             return None
         data = json.loads(view.stdout)
@@ -843,27 +863,33 @@ def _file_or_reuse(record: dict, now: datetime) -> dict | None:
             reasons = ask_reasons(record, now, after=_time(data.get("closedAt")) or now)
             if not reasons:
                 return known  # the owner closed it, and what has happened since does not reach the numbers again
-        allowed = _may_reuse(number)
+        allowed = _may_reuse(number, repo)
         if allowed is COULD_NOT_READ:
             return None
         if not allowed:  # no intake label: left alone, and the question filed afresh
             number, asked = None, False
         else:
             if closed:
-                if _gh(["issue", "reopen", str(number)]).returncode != 0:
+                if _gh(["issue", "reopen", str(number)], repo=repo).returncode != 0:
                     return None
                 asked = False
-            if _gh(["issue", "edit", str(number), "--body", _issue_body(record, now, reasons)]).returncode != 0:
+            if _gh(["issue", "edit", str(number), "--body", _issue_body(record, now, reasons)], repo=repo).returncode != 0:
                 return None
     if not number:
         created: list[int] = []
         number = capability_gap.file_capability_gap(
-            DECISION_TITLE, _issue_body(record, now, reasons), comment_existing=False, filed=created)
+            DECISION_TITLE, _issue_body(record, now, reasons), comment_existing=False, filed=created, repo=repo or None)
         if number is None:
+            log(f"usage-limit: not written: {DECISION_TITLE}: {' '.join(reasons)}")
             return None
     if not asked:
-        asked = _ask(number)
-    return {"number": number, "asked": True} if asked else None
+        asked = _ask(number, repo)
+    if not asked:
+        return None
+    from consumer import reports
+
+    # The repo is recorded only with no fleet repo set: a fleet repo's record is as it was.
+    return {"number": number, "asked": True, **({} if reports.fleet_repo() else {"repo": repo})}
 
 
 def ask_owner_if_due(now: datetime | None = None) -> None:

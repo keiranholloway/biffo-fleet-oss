@@ -20,7 +20,7 @@ class FleetIssues:
     def __init__(self):
         self.issues, self.edits = [], []
 
-    def list_open(self):
+    def list_open(self, repo=None):
         return [dict(i) for i in self.issues]
 
     def file(self, title, body, **kw):
@@ -31,7 +31,7 @@ class FleetIssues:
         self.issues.append({"number": 99, "title": title, "body": body})
         return 99
 
-    def edit(self, number, args):
+    def edit(self, repo, number, args):
         self.edits.append((number, args))
         if args[0] == "edit":
             self.issues[0]["body"] = args[2]

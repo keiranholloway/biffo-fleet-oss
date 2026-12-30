@@ -98,7 +98,7 @@ class PauseAndResumeTest(StateDir):
         pool.set_dispatcher(self.dispatcher)
         self.addCleanup(pool.set_dispatcher, previous)
 
-    def gh(self, args):
+    def gh(self, args, repo=None):
         self.gh_calls.append(args[1])
         return completed(json.dumps({"state": self.issue_state}))
 

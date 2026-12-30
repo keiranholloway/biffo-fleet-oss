@@ -482,7 +482,7 @@ class LivenessTest(unittest.TestCase):
                 patch("consumer.liveness.queue_oldest_age_seconds", return_value=None), \
                 patch("consumer.liveness.capability_gap.list_open_issues",
                       return_value=[{"number": existing, "title": liveness.TITLE}] if existing else []), \
-                patch("consumer.liveness._edit", side_effect=lambda n, a: edits.append((n, a)) or True), \
+                patch("consumer.liveness._edit", side_effect=lambda r, n, a: edits.append((n, a)) or True), \
                 patch("consumer.liveness.capability_gap.file_capability_gap", return_value=existing or 1):
             outcome = liveness.scan([REPO], now=1000.0)
         return outcome, edits

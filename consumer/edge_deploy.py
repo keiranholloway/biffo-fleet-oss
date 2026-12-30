@@ -16,7 +16,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-from consumer import config, intake
+from consumer import config, intake, reports
 from consumer.credentials import env_for
 
 FUNCTION_NAME = config.get().edge_lambda_name  # [aws] edge_lambda_name
@@ -50,6 +50,9 @@ def zip_sha256(data: bytes) -> str:
 
 def _file_issue_once(error: str) -> None:
     """Dedupe on the REST list (no search-index lag), serialized by a file lock."""
+    if not reports.named(FLEET_REPO, f"filing {ISSUE_TITLE!r}"):
+        log(f"edge: not filed: {ISSUE_TITLE}: {error}")
+        return
     try:
         from consumer import lease  # noqa: PLC0415
         from consumer.owner_comments import trusted_issues

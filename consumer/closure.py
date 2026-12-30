@@ -21,7 +21,7 @@ import subprocess
 from contextvars import ContextVar
 from pathlib import Path
 
-from consumer import config, intake, no_verdict, run_journal
+from consumer import config, intake, no_verdict, reports, run_journal
 from consumer.plan_preamble import without_shared_preamble
 from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
@@ -1038,6 +1038,8 @@ def _wait_on_named_condition(repo_full_name: str, issue_number: int, issue_body:
                                               f"{full_text}\n\n{verifier_text}".strip())
         if waited is None:
             continue
+        if waited == reports.PARKED:  # its comment and label are written
+            return f"UNVERIFIED: {waited}"
         unmet = pending_items or [(i, waited) for i in _unmet_items(issue_body, full_text,
                                                                     f"{verifier_text}\n{extra_evidence}")]
         if unmet:

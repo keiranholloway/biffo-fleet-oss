@@ -949,6 +949,11 @@ def dispatch_issue(
         outcome = "SKIPPED: the fleet liveness report is a report, never claimed or implemented"
         log(f"poll: {context} -- issue #{issue_number} -- {outcome}")
         return outcome
+    if usage_limit.is_login_issue(repo_full_name, issue_title) \
+            or usage_limit.is_decision_issue(repo_full_name, issue_title):
+        outcome = "SKIPPED: an install-wide notice is the owner's, never claimed or implemented"
+        log(f"poll: {context} -- issue #{issue_number} -- {outcome}")
+        return outcome
     # An owner-only item (nothing to build, by its own body) is never claimed or implemented: it is the owner's.
     from consumer.owner_only import hold, is_owner_only
     if is_owner_only(issue_body):

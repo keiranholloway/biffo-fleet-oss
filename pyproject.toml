@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "biffo-fleet"
-version = "0.2.0"
+version = "0.2.1"
 description = "Event-driven fleet of Claude agents that works GitHub issues and pull requests."
 requires-python = ">=3.13"
 license = "MIT"

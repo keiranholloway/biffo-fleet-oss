@@ -2701,5 +2701,42 @@ class ReleasedGapIsNotAnOpenWaitTest(unittest.TestCase):
             self.assertEqual(closure._open_milestones(REPO, PR), [])
 
 
+class UnattachedWithNoFleetRepoTest(unittest.TestCase):
+    """With `[repos] fleet` empty no gap can ever be filed, so a deferred diagnosis would be re-run without limit."""
+
+    def setUp(self):
+        pool.clear_deferred()
+        self.addCleanup(pool.clear_deferred)
+        # As capability_gap.file_capability_gap() answers with no fleet repo.
+        for p in (
+            patch.object(capability_gap, "FLEET_REPO", ""),
+            patch.object(capability_gap, "file_capability_gap", return_value=None),
+            patch("consumer.fleet_events.run"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_fault_is_logged_and_each_message_finishes_after_one_retry(self):
+        runs: list = []
+
+        def launch(timeout, result):
+            runs.append(timeout)
+            result["cause"] = no_verdict.TIMEOUT
+
+        with patch.object(no_verdict, "log") as log:
+            for delivery in (1, 2, 3):
+                settled = no_verdict.settle_unattached(
+                    REPO, "closer", "http://run", launch, missing=lambda v: v is None
+                )
+                self.assertTrue(no_verdict.waited(settled.waiting))
+                self.assertIn("no `[repos] fleet` is set", settled.waiting)
+                self.assertEqual(len(runs), 2 * delivery)
+                line = log.call_args.args[0]
+                for part in ("http://run", no_verdict.GAP_TITLE, no_verdict.TIMEOUT):
+                    self.assertIn(part, line)
+        self.assertFalse(pool.deferred_on_this_thread())
+        capability_gap.file_capability_gap.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

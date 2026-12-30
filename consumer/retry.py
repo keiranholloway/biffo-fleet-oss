@@ -387,12 +387,18 @@ def _file(title: str, item: Item, why: str) -> int | None:
 def _wait_on_gap(item: Item, entry: Retry) -> bool:
     """Files the gap (once per entry) and records the item as waiting on it, which ends the entry (writes still kept
     for it are tried once more, and stay if they fail). True when that wait is recorded. Never raises."""
-    from consumer import waiting
+    from consumer import reports, waiting
     from consumer.capability_gap import FLEET_REPO
 
     ref = f"{item.repo}#{item.number}"
     me = (item.repo, item.number)
     try:
+        if not FLEET_REPO:
+            if not reports.park_without_fleet_repo(item, entry.why):
+                return False
+            flush(item)
+            done(item)
+            return True
         if entry.gap is None:
             gap = _file(entry.title, item, entry.why)
             # The item is the shared gap, or the shared gap waits on it: it gets its own, so neither waits on the other.

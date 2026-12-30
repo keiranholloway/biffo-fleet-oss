@@ -37,7 +37,7 @@ The operator config is a TOML file: `$BIFFO_FLEET_CONFIG`, default `~/.config/bi
 | `paths.work_dir` | Where agents' checkouts are made (default `<cache_dir>/work`). |
 | `repos.enabled` | List of `owner/repo` the fleet acts on. |
 | `repos.enabled_file` | File with one `owner/repo` per line, read fresh each time. Used when `enabled` is not given. |
-| `repos.fleet` | The repo holding this fleet's own code: self-deploy, fleet faults, edge deploy, temp hygiene. |
+| `repos.fleet` | The repo holding this fleet's own code: self-deploy, fleet faults, edge deploy, temp hygiene. Empty (the default, and what `setup` leaves): the liveness report is one "Fleet liveness" issue per enabled repo, listing only that repo's stuck items; the lost-login notice and other install-wide notices are one issue in the first enabled private repo (else the first enabled one), in name order; a fleet fault is filed nowhere, and the item goes to `needs-human` with its cause in a comment; self-deploy, the edge-deploy issue and the `agent_ran` check do not run. A report that cannot be written is logged. |
 | `repos.template` | Optional upstream template repo that template-owned changes are routed to. Setting it enables the `biffo` extension unless `[extensions] enabled` says otherwise. |
 | `retries.per_item` | Retries a step gets on an item the fleet could not read or write, at the following check passes, before the item waits on a fleet-gap issue (default 3; `0` allows none). |
 | `self_deploy.restart_window_minutes` | Longest a merged fleet release waits for a moment with no agent running before the poller restarts onto it (default 60; `0` restarts after each merge). |

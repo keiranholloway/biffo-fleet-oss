@@ -35,7 +35,7 @@ CONFIG_DESCRIPTIONS = {
     "app.key_path": "Path of the App's private key (PEM, mode 0600).",
     "owners.logins": "Human logins whose comments count as the owner's. The first is the primary owner.",
     "owners.legacy_fleet_logins": "Logins the fleet wrote as before it was a GitHub App, kept so old history is still recognised.",
-    "repos.fleet": "The repo holding this fleet's own code: self-deploy, fleet faults, edge deploy, temp hygiene.",
+    "repos.fleet": "The repo holding this fleet's own code: self-deploy, fleet faults, edge deploy, temp hygiene. Empty (the default, and what `setup` leaves): the liveness report is one \"Fleet liveness\" issue per enabled repo, listing only that repo's stuck items; the lost-login notice and other install-wide notices are one issue in the first enabled private repo (else the first enabled one), in name order; a fleet fault is filed nowhere, and the item goes to `needs-human` with its cause in a comment; self-deploy, the edge-deploy issue and the `agent_ran` check do not run. A report that cannot be written is logged.",
     "repos.template": "Optional upstream template repo that template-owned changes are routed to. Setting it enables the `biffo` extension unless `[extensions] enabled` says otherwise.",
     "repos.enabled": "List of `owner/repo` the fleet acts on.",
     "repos.enabled_file": "File with one `owner/repo` per line, read fresh each time. Used when `enabled` is not given.",

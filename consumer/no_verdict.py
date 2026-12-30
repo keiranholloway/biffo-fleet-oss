@@ -434,7 +434,10 @@ def held_without_a_run(
     entries[agent] = _SEEN[key] = entry
     cause = _CAUSE.get(key, NO_VERDICT_LINE)
     gap_ref = _wait_on_gap(item, agent, cause, entries)
-    return f"{WAITING_PREFIX} the {agent} ended without a verdict twice ({cause}), waiting on fleet gap {gap_ref}"
+    from consumer import reports
+
+    on = gap_ref if gap_ref == reports.PARKED else f"waiting on fleet gap {gap_ref}"
+    return f"{WAITING_PREFIX} the {agent} ended without a verdict twice ({cause}), {on}"
 
 
 def entry_of(record: dict | None, agent: str) -> tuple[dict, Target | None]:
@@ -578,7 +581,9 @@ def after_no_verdict(
         retry()
         return Routed(RETRY, RETRIED)
     gap = _wait_on_gap(item, agent, cause, entries)
-    return Routed(WAIT, f"waiting on fleet gap {gap}")
+    from consumer import reports
+
+    return Routed(WAIT, gap if gap == reports.PARKED else f"waiting on fleet gap {gap}")
 
 
 def settle(
@@ -635,7 +640,10 @@ def settle_unattached(
     missing: Callable[[object], bool],
 ) -> Settled:
     """settle() for a run on no issue or PR (a deploy diagnosis, named by `subject`): one retry, then the same
-    fleet gap is filed (or found). There is no item to wait on it."""
+    fleet gap is filed (or found). There is no item to wait on it. With no `[repos] fleet` there is nowhere to
+    file it: the fault is logged and the message finished, since a redelivery would only run the agent again."""
+    from consumer.capability_gap import FLEET_REPO
+
     timeout = agent_timeout_for(repo)
     for attempt in (1, 2):
         result: dict = {}
@@ -649,6 +657,13 @@ def settle_unattached(
             )
             fleet_events.run(agent, fleet_events.RETRIED)
             timeout = max(timeout, AGENT_TIMEOUT_CEILING_SECONDS)
+    if not FLEET_REPO:
+        detail = "no `[repos] fleet` is set to file the fault in"
+        log(f"no_verdict: {subject}: {GAP_TITLE}: the {agent} ({cause}), {detail}")
+        return Settled(
+            value,
+            f"{WAITING_PREFIX} the {agent} ended without a verdict twice ({cause}), {detail}",
+        )
     gap = _file_gap(GAP_TITLE, subject, agent, cause, instance=None)
     if gap is None:
         pool.defer("no-verdict gap not filed")
@@ -882,11 +897,15 @@ def _wait_on_gap(item: Item, agent: str, cause: str, entries: dict) -> str:
     """Puts the item at `waiting` on the gap issue and returns its `owner/repo#N`. When the shared gap itself
     waits on this item (the item is the PR that fixes it), the item gets a gap of its own, so neither waits on
     the other."""
-    from consumer import waiting
+    from consumer import reports, waiting
     from consumer.capability_gap import FLEET_REPO
 
     me = (item.repo, item.number)
     where = f"{item.repo}#{item.number}"
+    if not FLEET_REPO:
+        if reports.park_without_fleet_repo(item, f"the {agent} ended without a verdict twice ({cause})"):
+            return reports.PARKED
+        pool.defer("no-verdict fault not recorded on the item")
     gap = _file_gap(GAP_TITLE, where, agent, cause, where)
     # The item is the shared gap itself, or the shared gap waits on it.
     if gap is not None and (

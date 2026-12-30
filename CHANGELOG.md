@@ -12,6 +12,19 @@ They are gathered here at release.
 
 ## [Unreleased]
 
+## [0.2.1]
+
+### Added
+
+- A guide to installing the fleet for a repo in a GitHub organisation, which a person or a coding agent can follow (`docs/operating/organisation.md`).
+
+### Fixed
+
+- The organisation install guide says what version 0.2.0 cannot report when no fleet repo is set.
+- With no `repos.fleet` set, a deploy or CI failure diagnosis that ends twice without a verdict is logged and finished,
+  no longer deferred and run again on every redelivery.
+- With no `[repos] fleet` set, the liveness scan no longer fails: each enabled repo gets a report of its own stuck items, the lost-login and other install-wide notices go to one enabled repo (a private one first), and an item that hits a fleet fault goes to `needs-human` with its cause.
+
 ## [0.2.0]
 
 ### Added

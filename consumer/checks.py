@@ -682,13 +682,15 @@ def delivered(repo: str, sha: str) -> dict:
 def agent_ran(agent: str, sha: str) -> dict:
     """Met when the run journal (consumer/run_journal.py) holds a run of `agent` (an agent type, or `epic_closer`) on
     fleet code at or after `sha`, a commit of the fleet's repo. An unreadable journal is an error, never met."""
-    from consumer import run_journal, self_deploy
+    from consumer import reports, run_journal, self_deploy
 
     label = f"agent_ran({agent}, {sha[:10]})"
     if agent not in run_journal.KINDS:
         return {**_result(False, f"{label}: no such agent (one of {', '.join(run_journal.KINDS)})"), "unevaluable": True}
     if self_deploy._git("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:  # not in the clone (yet)
         repo = config.get().fleet_repo
+        if not reports.named(repo, f"reading commit {sha[:10]}"):
+            return {**_result(False, f"error: {label}: no `[repos] fleet` is set"), "unevaluable": True}
         full = full_sha(repo, sha)
         if full is None:
             return _result(False, f"error: {label}: the commit could not be read")

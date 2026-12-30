@@ -26,7 +26,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
-from consumer import config, intake
+from consumer import config, intake, reports
 from consumer.credentials import env_for, git_identity_env
 from consumer.reads import COULD_NOT_READ, error_line
 
@@ -103,6 +103,8 @@ def _log(msg: str) -> None:
 def _git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
     env = {**os.environ, **git_identity_env()}
     if args and args[0] in ("fetch", "pull", "push"):  # network calls: App token, fail closed
+        if not reports.named(FLEET_REPO, f"git {args[0]}"):
+            return subprocess.CompletedProcess(["git", *args], 1, "", "self-deploy: no `[repos] fleet` is set")
         try:
             env = env_for(FLEET_REPO)
         except RuntimeError as e:
@@ -171,6 +173,9 @@ def is_fleet_merge(payload: dict) -> bool:
 
 
 def _file_issue(title: str, body: str) -> None:
+    if not reports.named(FLEET_REPO, f"filing {title!r}"):
+        _log(f"self-deploy: not filed: {title}\n{body}")
+        return
     try:
         subprocess.run(
             intake.create_args(FLEET_REPO, ["gh", "issue", "create", "--repo", FLEET_REPO, "--title", title,
