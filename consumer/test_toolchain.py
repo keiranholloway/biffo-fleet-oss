@@ -111,7 +111,9 @@ class StartupCheckTest(unittest.TestCase):
 
     def test_the_title_of_the_longest_enabled_repo_keeps_the_outcome_and_the_missing_name(self):
         listed = (Path(__file__).parent.parent / "enabled-repos.txt").read_text().splitlines()
-        repo = max((line.strip() for line in listed if not line.startswith("#")), key=len)
+        # The public export ships this list with no repo enabled: use a name as long as the longest seen there.
+        placeholder = "example-owner/plugin-with-a-long-title"
+        repo = max((line.strip() for line in listed if not line.startswith("#")), key=len, default=placeholder)
         self.cfg = config.from_dict({"smoke": {"commands": {repo: "make smoke"}}})
         failed = "smoke command failed (exit 1): "
         install = "dependency install: `pnpm install --frozen-lockfile` timed out after 300s"
