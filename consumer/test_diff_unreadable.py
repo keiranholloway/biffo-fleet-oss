@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 from consumer import decide as decide_module
 from consumer import poll, waiting
+from consumer._testing import no_review_open_module
 from consumer.decide import ACTION_WAIT, decide
 from consumer.transition import Item
 
@@ -20,6 +21,10 @@ STDERR = "HTTP 502: Bad Gateway (https://api.github.com/graphql)"
 
 def _proc(rc=0, out="", err=""):
     return MagicMock(returncode=rc, stdout=out, stderr=err)
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class DiffUnreadableTest(unittest.TestCase):

@@ -89,8 +89,20 @@ App's permissions allow; grant the least you need. Pushes go to `fleet/` branche
 a deterministic step opens PRs, comments and writes labels, after validating agent output.
 Merges follow the prosecutor's verdict and your repo's own branch protection.
 
+Agents are given a read-only token: contents, issues, pull requests, actions, metadata, checks and statuses.
+`[agents.readonly_extra_permissions]` adds further read permissions for an owner or repo, for example
+`vulnerability_alerts` so an agent can check that Dependabot alerts closed. It is off by default, because such data
+(the list of unpatched vulnerabilities, say) is sensitive, and agents read untrusted issue text. A token covers every
+repo of the owner's installation, so a repo entry limits which agents get the permission, not which repos they can
+read with it. `biffo-fleet doctor` lists the extra permissions in use and fails on one the installation does not
+grant; until that is fixed no read-only token is minted and the agents run without one.
+
 Mutating commands the agents themselves run go through the `gh` wrapper (`bin/agent-gh`), which
 refuses the verbs an agent must not use.
+
+To check a wait on a public repo whose owner has no installation (an upstream dependency's release, issue
+or PR), the fleet reads it with a read-only installation token of one of your installations. That token
+reaches public repos only there, and nothing is ever written to such a repo.
 
 ## Secrets
 

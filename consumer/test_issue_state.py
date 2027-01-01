@@ -49,11 +49,13 @@ class SetIssueStateTest(unittest.TestCase):
 
 
 class SetIssueStatePartialFailureTest(unittest.TestCase):
+    @patch("consumer.owner_comments.fetch_raw_comments", return_value=[])
     @patch("consumer.transition._repo_has_label", return_value=False)
     @patch("consumer.issue_state.current_issue_labels")
     @patch("consumer.transition.env_for")
     @patch("consumer.issue_state._run")
-    def test_label_missing_after_edit_posts_loud_comment_and_returns_false(self, mock_run, mock_env, mock_current, _has):
+    def test_label_missing_after_edit_posts_loud_comment_and_returns_false(self, mock_run, mock_env, mock_current, _has,
+                                                                           _comments):
         # Label doesn't exist on the repo: remove half applied, add half silently dropped.
         mock_env.return_value = FAKE_ENV
         mock_current.side_effect = [{issue_state.STATE_READY}, set()]

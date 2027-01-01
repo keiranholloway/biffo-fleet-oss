@@ -786,7 +786,7 @@ class ProsecutePrTest(unittest.TestCase):
 
         self.assertEqual(token, "BROKEN")
         mock_defects.assert_called_once_with(
-            "owner/repo", 5, "the claim fails, and separately:\n\n### Unrelated defect found\nx\ny"
+            "owner/repo", 5, "the claim fails, and separately:\n\n### Unrelated defect found\nx\ny", ()
         )
 
     @patch("consumer.dispatch.verify_broken_verdict_independently")

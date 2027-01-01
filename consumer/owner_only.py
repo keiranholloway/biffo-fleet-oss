@@ -12,7 +12,16 @@ from __future__ import annotations
 
 import re
 
-from consumer import intake, lease, no_verdict, owner_steps, pool, waiting
+from consumer import run_item
+from consumer import (
+    capability_gap,
+    intake,
+    lease,
+    no_verdict,
+    owner_steps,
+    pool,
+    waiting,
+)
 from consumer.branding import PRODUCT_NAME
 from consumer.closure import check_issue_closure
 from consumer.decision import DECISION_COMMENT_MARKER, format_decision_comment
@@ -191,7 +200,8 @@ def hold(repo_full_name: str, issue_number: int, issue_title: str, issue_body: s
     if deferred:
         return f"OWNER_ONLY: {deferred}"
     try:
-        closed = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, default_branch, quiet=True)
+        closed = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, default_branch, quiet=True,
+                                     trigger=run_item.OWNER_ONLY)
     except AgentDeferred:
         raise
     except Exception as e:  # noqa: BLE001 -- an unchecked item is still the owner's, never the implementer's
@@ -232,7 +242,9 @@ def _ask(item: Item, title: str, body: str, default_branch: str, deps: list[tupl
     # Labelled first: only a comment at or after the label counts as its question (precondition._has_options()).
     ok = apply_route("triage", "NOT_READY", repo, number)
     labelled = "labelled needs-human" if ok else "label FAILED"
-    if not post_issue_comment(repo, number, format_ask(checklist)):
+    if not ok:  # a failed write is retried, and must not add a checklist each time
+        log(f"owner_only: {repo}#{number} the label write failed, the ask is not posted")
+    elif not post_issue_comment(repo, number, format_ask(checklist)):
         log(f"owner_only: {repo}#{number} the ask could not be posted, retried on the next check pass")
         labelled += ", the checklist could NOT be posted"
     return f"OWNER_ONLY: no implementer dispatched, {labelled}"
@@ -241,7 +253,8 @@ def _ask(item: Item, title: str, body: str, default_branch: str, deps: list[tupl
 def post_missing_checklists(repos) -> list[str]:
     """Part of the check pass: every open owner-only issue at `needs-human` without a checklist, whose dependencies
     have all closed, goes through hold(). One with an open dependency, or unreadable comments, is left as it is
-    until a later pass. Returns one line per item run. Never raises."""
+    until a later pass. A fleet fault is never run, whatever its body says: it is held, so no agent writes it a
+    checklist. Returns one line per item run. Never raises."""
     outcomes = []
     for repo in repos:
         try:
@@ -251,7 +264,7 @@ def post_missing_checklists(repos) -> list[str]:
             log(f"owner_only: could not list the needs-human issues of {repo}: {e!r}")
             continue
         for row in rows if isinstance(rows, list) else []:
-            if not is_owner_only(row.get("body")) \
+            if not is_owner_only(row.get("body")) or capability_gap.is_fault_row(repo, row) \
                     or intake.may_work_issue(repo, int(row["number"]), row.get("labels") or []) is not True:
                 continue
             try:

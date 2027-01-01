@@ -101,6 +101,9 @@ def _unmeasured_record(agent: str, output_path: str | Path, now: datetime | None
         record["run_id"] = run_id
     if item:
         record["repo"], record["number"] = item
+    trigger = run_item.valid_trigger(os.environ.get(run_item.ENV_TRIGGER))
+    if trigger:
+        record["trigger"] = trigger
     return record
 
 

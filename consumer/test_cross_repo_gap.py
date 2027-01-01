@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer._testing import no_decider
 from consumer import closure, cross_repo, issue_state, waiting
 from consumer.owner_comments import OwnerInput
@@ -22,6 +23,7 @@ _PATCHES = [patch("consumer.transition._labels_of", return_value=set()),
             patch("consumer.budget.allow", return_value=True),
             # the closer reads the owner's comments and the item's labels; unreadable now defers, so say "none"
             patch("consumer.closure.owner_blocks_close", return_value=None),
+            patch("consumer.closure.unanswered_owner_scope", return_value=[]),
             patch("consumer.epic_state.current_issue_labels", return_value=set())]
 
 
@@ -166,7 +168,7 @@ class FiledIssueClosingRerunsTheCloserTest(unittest.TestCase):
              patch("consumer.waiting.transition", return_value=True), \
              patch("consumer.closure.recheck_closure", return_value="CLOSE: closed") as rerun:
             waiting.recheck(Item("o/r", 126))
-        rerun.assert_called_once_with("o/r", 126)
+        rerun.assert_called_once_with("o/r", 126, trigger=run_item.MET_WAIT)
 
 
 if __name__ == "__main__":

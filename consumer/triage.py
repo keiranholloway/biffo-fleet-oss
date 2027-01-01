@@ -13,6 +13,7 @@ state reads) -- no point spending an LLM judgement call on something a
 label/state read would already have excluded or resolved for free.
 """
 from __future__ import annotations
+from consumer import run_item
 from consumer.branding import PRODUCT_NAME
 
 import sys
@@ -20,7 +21,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from consumer import fleet_events, no_verdict, pool
+from consumer import fences, fleet_events, no_verdict, pool
 from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.ci_evidence import default_branch_ci_evidence
@@ -82,30 +83,30 @@ def find_bare_repo_mentions(text: str, enabled_repos) -> list[str]:
     return sorted(found)
 
 
-ASK_BLOCK = re.compile(r"^###\s*Ask\b[^\n]*\n(.*?)(?=^###\s|^VERDICT:|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE)
+ASK_HEADER = re.compile(r"^###\s*Ask\b[^\n]*\n", re.MULTILINE | re.IGNORECASE)
+_BLOCK_END = re.compile(r"^(?:###\s|VERDICT:)", re.MULTILINE | re.IGNORECASE)
 
 
 def extract_ask(full_text: str) -> str | None:
     """The `### Ask` block a NOT_READY verdict must carry: the exact question for the human,
     plus options where there are any. None if absent or empty.
     """
-    matches = ASK_BLOCK.findall(full_text)
-    for body in reversed(matches):
+    for header in reversed(list(ASK_HEADER.finditer(full_text))):
+        body = fences.block_after(header, _BLOCK_END)
         if body.strip():
             return body.strip()
     return None
 
 
-RESERVED_DECISION_BLOCK = re.compile(
-    r"^###\s*Reserved decision\b[^\n]*\n(.*?)(?=^###\s|^VERDICT:|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE
-)
+RESERVED_DECISION_HEADER = re.compile(r"^###\s*Reserved decision\b[^\n]*\n", re.MULTILINE | re.IGNORECASE)
 
 
 def extract_reserved_decision(full_text: str) -> str | None:
     """The `### Reserved decision` block triage writes only when NOT_READY criterion 1
     (the issue's own text reserves a decision for a human) fired: the quoted text. None if
     absent or empty -- the other NOT_READY reasons never carry it. No second LLM call."""
-    for body in reversed(RESERVED_DECISION_BLOCK.findall(full_text)):
+    for header in reversed(list(RESERVED_DECISION_HEADER.finditer(full_text))):
+        body = fences.block_after(header, _BLOCK_END)
         if body.strip():
             return body.strip()
     return None
@@ -520,10 +521,10 @@ def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title:
             return f"NOT_READY: {labelled.describe()}"
 
         if token == "EPIC":
-            post_issue_comment(repo_full_name, issue_number, format_epic_comment(full_text))
             marked = mark_as_epic(repo_full_name, issue_number)
             if not marked:
                 return "EPIC: label FAILED, planner not dispatched"
+            post_issue_comment(repo_full_name, issue_number, format_epic_comment(full_text))
             plan_outcome = dispatch_planner(
                 repo_full_name, issue_number, issue_title, issue_body, default_branch,
                 target_repos=resolve_target_repos(repo_full_name, f"{issue_title}\n{issue_body}\n{full_text}"),
@@ -549,8 +550,11 @@ def _check_ready_for_triage(repo_full_name: str, issue_number: int, issue_title:
             # missing (a deploy, an issue), runs the live verifier, or re-queues real gaps -- and asks the owner
             # only when nothing is observable. The cold check stayed silent and triage turned every "could not
             # confirm" into a decision (a real, repeated case).
-            closure_outcome = check_issue_closure(
-                repo_full_name, issue_number, issue_title, issue_body, default_branch, extra_evidence=full_text
+            from consumer import close_by_code  # lazy: it imports the wait engine
+
+            closure_outcome = close_by_code.close_if_met(repo_full_name, issue_number) or check_issue_closure(
+                repo_full_name, issue_number, issue_title, issue_body, default_branch, extra_evidence=full_text,
+                trigger=run_item.LOOKS_DONE,
             )
             return f"LOOKS_DONE: {closure_outcome}"
 

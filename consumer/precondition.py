@@ -26,7 +26,7 @@ import hashlib
 import re
 from typing import NamedTuple
 
-from consumer import pool
+from consumer import fences, pool
 from consumer.branding import PRODUCT_NAME
 from consumer.owner_comments import trusted_comments, with_comments
 from consumer.reads import COULD_NOT_READ
@@ -82,9 +82,7 @@ def parse_blocked(text: str | None) -> Condition | None:
     text = text or ""
     blocks = list(_BLOCK.finditer(text))
     for header in reversed(blocks):
-        rest = text[header.end():]
-        nxt = _NEXT_HEADING.search(rest)
-        body = rest[:nxt.start()] if nxt else rest
+        body = fences.block_after(header, _NEXT_HEADING)
         if m := _CONDITION_LINE.search(body):
             cond = parse_condition_text(m.group(1))
             if cond:
@@ -230,21 +228,15 @@ def gap_title(agent: str, outcome: str, detail: str) -> str:
 
 def _file_gap(item: Item, title: str, detail: str) -> int | None:
     from consumer import capability_gap
-    from consumer.capability_gap import CAPABILITY_MARKER, FLEET_REPO
-    from consumer.issue_state import STATE_READY
-    from consumer.transition import transition
+    from consumer.capability_gap import CAPABILITY_MARKER
 
     body = (f"{CAPABILITY_MARKER}\n\nThe fleet cannot take this step and the same evidence came back twice, so "
             "running it again changes nothing. This is a gap in the fleet, not a choice for the owner; items "
             "hitting it wait on this issue and are released when it closes.\n\n"
             f"### Evidence\n```\n{(detail or '').strip()[:4000] or '(none)'}\n```\n\n"
             "### Done-when\n- [ ] The step that failed completes on the evidence above")
-    created: list[int] = []
-    gap = capability_gap.file_capability_gap(
-        title, body, instance=f"{item.repo}#{item.number}", prediction="waits on this until it closes", filed=created)
-    if gap is not None and created:
-        transition(Item(FLEET_REPO, gap), STATE_READY)
-    return gap
+    return capability_gap.file_capability_gap(
+        title, body, instance=f"{item.repo}#{item.number}", prediction="waits on this until it closes")
 
 
 def _wait(item: Item, reason: str, **kw) -> bool:
@@ -786,7 +778,7 @@ def _carries_decision(comments, key: str, options: bool = True) -> bool:
 
 
 def _keep_approval_ask(item: Item, key: str, detail: str, comments=None) -> str:
-    """The re-route of an approval ask (escalate.APPROVAL_ASKS): only the owner's approving review answers it, so it
+    """The re-route of an approval ask (escalate.APPROVAL_ASKS): only the owner's action on the PR's review answers it, so it
     is never resolved into a wait or put to the decider. It is posted again only when the item's newest "Needs a
     person:" comment is not this ask (an older one offering options in its place)."""
     from consumer import escalate
@@ -936,13 +928,14 @@ def _reroute_failure(item: Item, failure: dict, comments=None, attempts=None) ->
         from consumer.transition import transition
 
         ids = ", ".join(failing_identifiers(detail))
-        if any(_NO_CAUSE in (c.get("body") or "") or "### Option:" in (c.get("body") or "")
-               for c in trusted_comments(comments)):
-            escalate._post(item, "The earlier decision on this item is withdrawn: it was written without the real "
-                           "failure, or offered work only the fleet can do. The failure was the implementer's push refused by "
-                           f"the pre-push gate ({ids}). The implementer runs again carrying those failing tests as new "
-                           f"evidence.\n\n(via {PRODUCT_NAME})")
         if transition(item, STATE_READY):
+            # Said only once written: a failing write is retried, and must not add this comment each time.
+            if any(_NO_CAUSE in (c.get("body") or "") or "### Option:" in (c.get("body") or "")
+                   for c in trusted_comments(comments)):
+                escalate._post(item, "The earlier decision on this item is withdrawn: it was written without the real "
+                               "failure, or offered work only the fleet can do. The failure was the implementer's push "
+                               f"refused by the pre-push gate ({ids}). The implementer runs again carrying those "
+                               f"failing tests as new evidence.\n\n(via {PRODUCT_NAME})")
             return f"retry with the failing tests as evidence: {ids}"
     key = escalate._entry_key(failure) or f"{agent} {outcome}: parked without a recorded cause"
     fault = bool(failure.get("fault"))  # escalate.fail_on_fault(): no decider, no options
@@ -1027,6 +1020,7 @@ def reroute_needs_human(repos) -> dict[str, list[str]]:
     per routing revision: the record's `rerouted_at_sha`. One parked on a fleet fault is re-routed even with options:
     it waits on the fleet's fault gap. Never raises."""
     from consumer import waiting
+    from consumer.capability_gap import is_fault_row
     from consumer.issue_state import STATE_NEEDS_HUMAN
 
     out: dict[str, list[str]] = {}
@@ -1034,9 +1028,11 @@ def reroute_needs_human(repos) -> dict[str, list[str]]:
         for kind, sub in (("issue", "issue"), ("pr", "pr")):
             rows = waiting._gh_json(repo, [sub, "list", "--repo", repo, "--state", "open", "--label",
                                            STATE_NEEDS_HUMAN, "--limit", "200", "--json",
-                                           "number,labels,author" if kind == "pr" else "number,labels"])
+                                           "number,labels,author" if kind == "pr" else "number,labels,title,body"])
             if isinstance(rows, list):
                 rows = (waiting._intake_pr_rows if kind == "pr" else waiting._intake_rows)(repo, rows)
+            if kind == "issue" and isinstance(rows, list):  # a fleet fault is held for the owner: never re-routed
+                rows = [r for r in rows if not is_fault_row(repo, r)]
             for row in with_comments(repo, rows):
                 if row["comments"] is None:
                     continue  # unreadable: never re-routed on comments that were not seen

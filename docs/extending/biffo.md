@@ -6,7 +6,7 @@ It is off unless enabled (`[extensions] enabled = ["biffo"]`) and is turned on b
 
 | Module | Hook(s) it serves | What it does |
 |---|---|---|
-| `core_upgrade.py` | `classify_issue`, `wait_before_implement`, `run_classified`, `after_classified_run` | Runs the template's core upgrade for a repo's core-staleness issue. |
+| `core_upgrade.py` | `classify_issue`, `wait_before_implement`, `run_classified`, `after_classified_run`, `close_condition` | Runs the template's core upgrade for a repo's core-staleness issue, and closes the issue by code once the default branch has the release it names. |
 | `template_routing.py` | `route_owned_paths`, `route_refused_pr`, `triage_bounce` | Files template-owned changes upstream and waits on them; bounces unusable routed issues back. |
 | `core_wait.py` | `wait_reason`, `post_merge_met`, `filter_unmet`, `wait_note`, `on_upstream_wait_met` | A closed template change is not "met" for an instance until its core contains it. |
 | `pg_test_dsn.py` | `push_env` | Provides the Postgres test lane's DSN for pushes. |

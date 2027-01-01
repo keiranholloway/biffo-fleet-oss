@@ -2,6 +2,7 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
+from consumer._testing import no_review_open_module
 from consumer.approval_trailers import MAX_LINE, extract_trailers, format_trailers
 from consumer.decide import decide, merge, squash_body_with_trailers
 from consumer.owner_comments import filter_owner_comments
@@ -22,6 +23,10 @@ def fake_run_factory(captured):
         out = COMMITS if "commits" in args else ""
         return MagicMock(returncode=0, stdout=out, stderr="")
     return fake_run
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 @patch("consumer.decide.env_for", return_value={})

@@ -22,7 +22,7 @@ import subprocess
 from collections.abc import Callable
 
 from consumer import intake, reads
-from consumer.credentials import env_for
+from consumer.credentials import env_for, gh_env
 from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_WAITING
 from consumer.owner_comments import trusted_issues
 from consumer.plan_preamble import without_shared_preamble
@@ -376,9 +376,9 @@ def _view_issue(slug: str, number: int):
     """The issue's number, title and state; None when it does not exist (gh's "Could not resolve to an Issue").
     COULD_NOT_READ when it could not be read: never "no such issue"."""
     def run():
+        args = ["issue", "view", str(number), "--repo", slug, "--json", "number,title,state,labels"]
         try:
-            return _run(["gh", "issue", "view", str(number), "--repo", slug, "--json", "number,title,state,labels"],
-                        env=env_for(slug))
+            return _run(["gh", *args], env=gh_env(slug, args, env_for))
         except RuntimeError as e:  # no token for the repo
             run.why = f"{type(e).__name__}: {e}"
             return None

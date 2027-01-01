@@ -35,6 +35,8 @@ KEY_PATH = _cfg.key_path
 OWNER_LOGIN = _cfg.owner_login  # the human owner of the estate (the first of the configured owner logins)
 # Static owner -> installation id seed from the config; any other owner is discovered (see installations()).
 INSTALLATIONS = dict(_cfg.installations)
+# The operator's opt-in additions to the read-only token, "owner" or "owner/repo" -> names ([agents] config).
+READONLY_EXTRA_PERMISSIONS = dict(_cfg.readonly_extra_permissions)
 # How long a discovered installation list is trusted before GET /app/installations is asked again.
 DISCOVERY_TTL = 3600
 # checks/administration read: without them decide() could not read check results or branch
@@ -57,6 +59,10 @@ EXPIRY_MARGIN = 1200
 
 class AppAuthError(RuntimeError):
     """Minting or verifying App credentials failed. Callers must refuse the write."""
+
+
+class NoInstallationError(AppAuthError):
+    """The App's installations were listed and `owner` has none: the one failure a public read can work around."""
 
 
 _cache: dict = {}
@@ -154,7 +160,7 @@ def _installation_id(owner: str) -> int:
     try:
         return discover_installations()[owner]
     except KeyError:
-        raise AppAuthError(f"the GitHub App has no installation for owner '{owner}'") from None
+        raise NoInstallationError(f"the GitHub App has no installation for owner '{owner}'") from None
 
 
 def _expiry_epoch(expires_at: str) -> float:
@@ -181,21 +187,42 @@ def installation_token(owner: str) -> str:
         return token
 
 
-def readonly_request_body(repo_full_name: str) -> dict:
+def readonly_extra_permissions(name: str) -> list[str]:
+    """The opted-in extra permissions for `name`: for "owner/repo" the owner's entry plus the repo's, for "owner" the
+    owner's entry only. GitHub names are compared without case. Nothing configured: nothing."""
+    wanted = {name.casefold(), name.split("/", 1)[0].casefold()}
+    return sorted({p for key, names in READONLY_EXTRA_PERMISSIONS.items() if key.casefold() in wanted for p in names})
+
+
+def readonly_request_body(repo_full_name: str, permissions_for: str | None = None) -> dict:
+    """`permissions_for` names whose opted-in extras apply (default: the repo's; "" for none)."""
+    extras = readonly_extra_permissions(repo_full_name if permissions_for is None else permissions_for)
     # No "repositories" key: org-wide read across the installation; writes are 403.
-    return {"permissions": dict(READONLY_PERMISSIONS)}
+    # A permission the installation lacks makes GitHub refuse the whole mint: never dropped silently.
+    return {"permissions": {**READONLY_PERMISSIONS, **dict.fromkeys(extras, "read")}}
 
 
-def readonly_installation_token(repo_full_name: str) -> str:
-    """An installation token downscoped to read-only permissions, covering every repo of the org's installation. Cached per repo."""
+def readonly_installation_token(repo_full_name: str, permissions_for: str | None = None) -> str:
+    """An installation token downscoped to read-only permissions, covering every repo of the org's installation.
+    Cached per repo and permission set. `permissions_for`: see readonly_request_body."""
     iid = _installation_id(repo_full_name.split("/", 1)[0])
+    body = readonly_request_body(repo_full_name, permissions_for)
+    key = ("ro", repo_full_name, tuple(sorted(body["permissions"])))
     with _lock:
-        hit = _cache.get(("ro", repo_full_name))
+        hit = _cache.get(key)
         if hit and hit[1] - time.time() > EXPIRY_MARGIN:
             return hit[0]
-        token, expiry = _mint(iid, readonly_request_body(repo_full_name))
-        _cache[("ro", repo_full_name)] = (token, expiry)
+        token, expiry = _mint(iid, body)
+        _cache[key] = (token, expiry)
         return token
+
+
+def public_read_token() -> str:
+    """A read-only token for a public repo of an owner with no installation: any installation token reads public repos."""
+    owners = sorted(installations())
+    if not owners:
+        raise AppAuthError("the GitHub App has no installations")
+    return readonly_installation_token(f"{owners[0]}/public-read", permissions_for="")
 
 
 def missing_permissions(granted: dict) -> list[str]:

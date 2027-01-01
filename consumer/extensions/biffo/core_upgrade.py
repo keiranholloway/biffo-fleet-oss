@@ -10,6 +10,7 @@ from pathlib import Path
 
 from consumer import intake, just_filed, no_verdict, reads, rebase
 from consumer.credentials import env_for
+from consumer import missing_tool
 from consumer.dispatch import GIT_STEP_FAILED, cleanup, commit_failure_detail, install_dependencies, run_bounded
 from consumer.open_pr_dependency import depend_on_open_pr, list_open_prs
 from consumer.reads import COULD_NOT_READ
@@ -20,6 +21,29 @@ from consumer.tmp_hygiene import agent_tmp_env, is_npx_rename_fault, make_fleet_
 
 def is_staleness_issue(repo: str, title: str) -> bool:
     return title == f"core staleness: {repo.split('/')[-1]} is behind biffo-template"
+
+
+# The template's workflow names the release it wants this way; the fleet's own STALENESS_BODY names none.
+_NEWEST_TAG_RE = re.compile(r"Newest tag:\s*`core-v\d+\.\d+\.\d+`")
+_NAMED_RELEASE_RE = re.compile(r"\bcore-v(\d+)\.(\d+)\.(\d+)\b")
+
+
+def staleness_met(repo: str, title: str, body: str) -> str | None:
+    """What was read, when `repo`'s core-staleness issue is done: biffo.core.json on the default branch is at least the
+    newest release the issue names. None when it is not, names no `Newest tag:`, or the version cannot be read."""
+    # Lazy: core_wait imports the wait engine.
+    from consumer.extensions.biffo import core_wait
+
+    if not is_staleness_issue(repo, title) or not _NEWEST_TAG_RE.search(body or ""):
+        return None
+    wanted = max(tuple(int(x) for x in m) for m in _NAMED_RELEASE_RE.findall(body))
+    version = core_wait._core_version(repo)
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return None
+    if tuple(int(x) for x in version.split(".")) < wanted:
+        return None
+    return (f"`{core_wait.BIFFO_CORE_FILE}` on the default branch of {repo} is at version `{version}`; the newest "
+            f"release this issue names is `core-v{'.'.join(map(str, wanted))}`.")
 
 
 def open_staleness_issue(repo: str):
@@ -274,10 +298,15 @@ def run_upgrade(workdir: Path, repo: str, default_branch: str, to: str = "latest
             return None, f"cloning {TEMPLATE_REPO} failed: {clone.stderr}", ""
         try:
             with agent_tmp_env(env_for(repo)) as cli_env:  # its own npx directory: never shared with another run
+                command = ["npx", "--yes", f"@biffo/cli@{to}", "core", "upgrade", "--template-repo", str(template),
+                           "--apply", "--allow-conflicts", "--no-push", "--base", default_branch]
                 for attempt in (1, 2):
-                    cli = run_bounded(["npx", "--yes", f"@biffo/cli@{to}", "core", "upgrade", "--template-repo", str(template),
-                                       "--apply", "--allow-conflicts", "--no-push", "--base", default_branch],
-                                      cwd=workdir, env=cli_env, timeout=900)
+                    try:
+                        cli = run_bounded(command, cwd=workdir, env=cli_env, timeout=900)
+                    except FileNotFoundError as e:
+                        if not missing_tool.is_missing(e, command):
+                            raise
+                        missing_tool.stop(command, repo, None)  # the item is the one this run is working on
                     # ENOTEMPTY/EEXIST renaming inside _npx is an infrastructure fault: retried once, never a decision.
                     if cli.returncode == 0 or attempt == 2 or not is_npx_rename_fault(f"{cli.stdout}\n{cli.stderr}"):
                         break

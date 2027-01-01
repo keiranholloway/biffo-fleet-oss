@@ -34,6 +34,7 @@ ALLOWED_LABEL_WRITERS = frozenset({
     ("escalate.py", "fail"),  # a failure with no condition to wait on: failure_decision()
     ("decision.py", "post_decision_proposal"),  # posts the proposal, then labels
     ("waiting.py", "_park"),  # posts failure_decision() with the reason: a wait the item's own targets can never meet
+    ("capability_gap.py", "hold_fault"),  # a fleet fault is held for the owner (#1524): no question, no agent
 })
 
 

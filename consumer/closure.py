@@ -27,6 +27,7 @@ from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.live_done_when import FAIL, OWN_EVIDENCE_HEADING, RECORD_MARKER, UNJUDGEABLE, UNVERIFIABLE, record_in, unquoted_items
 from consumer.credentials import agent_env_for, env_for
+from consumer import run_item
 from consumer.dispatch import AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, checkout_pr, cleanup, install_dependencies, read_result_text, write_dispatch_status
 from consumer.issue_ref import find_referenced_issue
 from consumer.closure_gaps import extract_gaps, format_marker, is_verification_limit
@@ -37,7 +38,7 @@ from consumer.transition import Item
 from consumer.owner_comments import fetch_raw_comments, owner_input, trusted_comments, trusted_issues
 
 from consumer.live_instances import CLOSES
-from verdict.closure_tokens import extract_in_repo_work, extract_owner_choices, extract_pending, extract_pending_unparsed, pending_issue_target
+from verdict.closure_tokens import BASIS_HEADING, basis_item, extract_in_repo_work, extract_owner_choices, extract_pending, extract_pending_unparsed, extract_unproven, has_basis, item_key, pending_issue_target
 
 
 from consumer.ci_evidence import default_branch_ci_evidence  # noqa: E402
@@ -128,6 +129,9 @@ def build_closure_brief(
         "Check every item this issue asks for against the current checkout. A gap the "
         "delivering PR itself admitted was never verified is still a real gap unless you "
         "personally verify it yourself now.\n\n"
+        f"Record how each item was checked under `{BASIS_HEADING}`, one line each: `- <item> -- verified: <citation>`, "
+        "`- <item> -- pr-claim: <claim>` or `- <item> -- unobserved: <cause>`. Only an all-`verified` list can CLOSE; "
+        "state you could not read (e.g. a 403) is `unobserved` and the verdict is UNVERIFIED.\n\n"
         "If the ONLY unmet items are waiting on an external event or a post-merge/live run "
         "(a named issue or PR closing or merging, a release, a deploy, or the fleet's own "
         "next real dispatch) and there is no real defect, add a block listing each one as "
@@ -264,7 +268,10 @@ def run_closure_check(workdir: Path, brief: str, repo_full_name: str, timeout: i
         if extract.returncode != 0:
             watched.cause = result["cause"] = no_verdict.NO_VERDICT_LINE
             return None, full_text
-        return extract.stdout.strip(), full_text
+        token = extract.stdout.strip()
+        if token == "CLOSE" and not has_basis(full_text):  # refused by basis_gate(): nothing says what was observed
+            full_text = f"{full_text}\n\n{BASIS_HEADING}\n- {NO_BASIS}"
+        return token, full_text
     finally:
         cleanup(output_path.parent)
 
@@ -300,12 +307,14 @@ def _details(full_text: str) -> str:
 def format_requeue_comment(gaps: list[str], full_text: str, marker: str) -> str:
     items = "\n".join(f"- {g}" for g in gaps)
     return (
-        f"Closure check: **NOT_CLOSE** -- confirmed gap(s), re-queued as work (`ready`). The gap list below is "
+        f"Closure check: **NOT_CLOSE** -- confirmed gap(s), to be re-queued as work (`ready`). The gap list below is "
         f"handed to the implementer with its brief:\n\n{items}\n\n{marker}\n\n{_details(full_text)}"
     )
 
 
 PENDING_COMMENT_MARKER = "no defect found; only waiting on:"
+PENDING_WAIT_NOTE = ("This issue waits on them. Once they are met the closer runs again, or code closes it if nothing "
+                     "else has changed.")
 
 
 def format_pending_comment(token: str, pending: list[tuple[str, str]], full_text: str) -> str:
@@ -316,7 +325,7 @@ def format_pending_comment(token: str, pending: list[tuple[str, str]], full_text
                   + "\n".join(f"> {u}" for u in unparsed))
     return (
         f"Closure check: **{token}** -- {PENDING_COMMENT_MARKER}\n\n{items}\n\n"
-        "This issue waits on them, and the closer runs again once they are met.\n\n"
+        f"{PENDING_WAIT_NOTE}\n\n"
         f"<details><summary>Full reasoning</summary>\n\n{full_text}\n\n</details>"
     )
 
@@ -465,7 +474,7 @@ def _split_delegated(repo_full_name: str, issue_number: int, pending: list[tuple
 CLOSURE_NOT_READ = "could not read the issue or its default branch -- closure check not run"
 
 
-def recheck_closure(repo_full_name: str, issue_number: int) -> str:
+def recheck_closure(repo_full_name: str, issue_number: int, *, trigger: str | None = None) -> str:
     """Runs the closure check again against the issue as it is now (a released closer wait, an owner reply)."""
     from consumer.escalate import _default_branch
 
@@ -473,7 +482,8 @@ def recheck_closure(repo_full_name: str, issue_number: int) -> str:
     branch = _default_branch(repo_full_name)
     if issue is None or not branch:
         return CLOSURE_NOT_READ
-    return check_issue_closure(repo_full_name, issue_number, issue.get("title", ""), issue.get("body", ""), branch)
+    return check_issue_closure(repo_full_name, issue_number, issue.get("title", ""), issue.get("body", ""), branch,
+                               trigger=trigger)
 
 
 def live_instance_gate(issue_body: str, repo_full_name: str) -> list | None:
@@ -541,6 +551,63 @@ def record_gate(token: str | None, full_text: str, extra_evidence: str) -> tuple
                           f"`{OWN_EVIDENCE_HEADING}`.\n\n" + "\n".join(unmet) + f"\n\n{full_text}")
 
 
+NO_BASIS = "every item -- unobserved: the closer recorded no basis"
+
+
+def basis_gate(token: str | None, full_text: str, delegated: list[str] | None = None) -> tuple[str | None, str]:
+    """A CLOSE whose `### Verification basis` lists an item that was not verified (read from the PR's own claims, or
+    not observed) is UNVERIFIED. Any other verdict is returned as it is.
+
+    `delegated` is given for the CLOSE made of Pending items left to other items: only those items are settled, and a
+    block is required whatever the closer's own verdict was."""
+    if token != "CLOSE":
+        return token, full_text
+    unproven = extract_unproven(full_text)
+    if delegated is not None:
+        settled = {item_key(i) for i in delegated}
+        unproven = [u for u in unproven if basis_item(u) not in settled] if has_basis(full_text) else [NO_BASIS]
+    if not unproven:
+        return token, full_text
+    listed = "\n".join(f"- {u}" for u in unproven)
+    why = ("The closer's verdict was CLOSE, but these items" if delegated is None else
+           "The Pending items are left to items that wait on this issue, but these other items")
+    return "UNVERIFIED", f"{why} rest on the PR's claims or could not be observed:\n\n{listed}\n\n{full_text}"
+
+
+_OWNER_REMAINDER_RE = re.compile(r"^- (.+) -- waits on: owner action$", re.MULTILINE)
+
+
+def unanswered_owner_scope(repo_full_name: str, issue_number: int):
+    """The fleet's records on this issue of owner-only remaining scope (a SURVIVES-INCOMPLETE PR's, which files no
+    issue: prosecutor_remaining_scope.record_pending()) that neither an owner has answered since (owner_answer.py) nor
+    another open item carries. Closing would leave that decision only in a closed issue's comments. COULD_NOT_READ when the
+    comments or the open issues could not be read: never "nothing outstanding"."""
+    from consumer.owner_answer import answered_at
+    from consumer.owner_comments import fetch_raw_comments, fleet_bot_login, trusted_comments
+    from consumer.prosecutor_remaining_scope import PENDING_MARKER_RE, find_existing_fork
+
+    try:
+        comments = fetch_raw_comments(repo_full_name, issue_number)
+        bot = fleet_bot_login(repo_full_name)
+    except Exception:  # noqa: BLE001 -- no token for the owner, gh not runnable
+        return COULD_NOT_READ
+    if comments is None:
+        return COULD_NOT_READ
+    answered = answered_at(comments, bot)
+    outstanding: list[str] = []
+    for c in trusted_comments(comments, bot_login=bot):
+        body = c.get("body") or ""
+        marker, item = PENDING_MARKER_RE.search(body), _OWNER_REMAINDER_RE.search(body)
+        if not (marker and item) or answered > (c.get("createdAt") or ""):
+            continue
+        carrier = find_existing_fork(repo_full_name, item.group(1), marker.group(1))
+        if carrier is COULD_NOT_READ:
+            return COULD_NOT_READ
+        if carrier is None or carrier == issue_number:
+            outstanding.append(f"{item.group(1)}\n\n{body[item.end():].strip()}")
+    return outstanding
+
+
 def with_fleet_record(repo_full_name: str, issue_number: int, issue_body: str, extra_evidence: str) -> str:
     """In the fleet's own repo, `extra_evidence` with a self-verification record of the issue's live items as they
     stand now, when it carries no record: every closure check there (a timed re-check too) has the fleet's own
@@ -577,17 +644,26 @@ class _WaitRefused(Exception):
     """The closer's pending wait could not be recorded; the closer runs once more with the reason."""
 
 
-def check_issue_closure(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str, default_branch: str, extra_evidence: str = "", quiet: bool = False) -> str:
+def check_issue_closure(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str, default_branch: str, extra_evidence: str = "", quiet: bool = False,
+                        *, trigger: str | None = None, verdict: list[str] | None = None) -> str:
     """_closure_check(); a pending wait the fleet cannot record goes back to the closer once, with the reason, rather
-    than to the owner. A second refusal routes as any refused wait does."""
+    than to the owner. A second refusal routes as any refused wait does. A fleet fault is held for the owner: no
+    closer runs on it. `trigger` (one of run_item.TRIGGERS) is recorded on each closer run. A closer run that reaches a
+    verdict adds its token to `verdict`."""
+    from consumer import capability_gap  # lazy
+
+    held = capability_gap.held_for_owner(repo_full_name, issue_number, issue_title, issue_body, "closure check")
+    if held:
+        return held
     args = (repo_full_name, issue_number, issue_title, issue_body, default_branch, extra_evidence, quiet)
     try:
-        return _closure_check(*args)
+        return _closure_check(*args, trigger=trigger, verdict=verdict)
     except _WaitRefused as refused:
-        return _closure_check(*args, wait_refusal=str(refused))
+        return _closure_check(*args, wait_refusal=str(refused), trigger=trigger, verdict=verdict)
 
 
-def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str, default_branch: str, extra_evidence: str = "", quiet: bool = False, wait_refusal: str = "") -> str:
+def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str, default_branch: str, extra_evidence: str = "", quiet: bool = False, wait_refusal: str = "",
+                   trigger: str | None = None, verdict: list[str] | None = None) -> str:
     """The whole pipeline for one issue: checkout the current default branch, run the
     closer, always comment with full reasoning, close only on a clean CLOSE verdict.
 
@@ -601,13 +677,11 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
     happened (checking the transition and label return values) rather than assuming
     the gh call succeeded.
 
-    `quiet` is the cold check of a newly opened issue nobody has claimed is done ("has it been resolved as a side
-    effect of other work?"). There NOT_CLOSE/UNVERIFIED/no verdict is the ordinary outcome, so only a clean CLOSE
-    acts and anything else leaves the issue untouched and silent (in a pilot, most hand-picked
-    issues were already resolved and never closed). Every caller with evidence the issue is done -- triage
-    LOOKS_DONE, implementer ALREADY_DONE, a merge, the verifier -- runs the full pipeline: a closer that cannot
-    confirm then waits, verifies live or re-queues, rather than staying silent or asking the owner
-    (a separate cold-check closer would route them to needs-human).
+    `quiet` is the check of an owner-only item (owner_only.hold()), which nobody has claimed is done. There
+    NOT_CLOSE/UNVERIFIED/no verdict is the ordinary outcome, so only a clean CLOSE acts and anything else leaves the
+    issue untouched and silent. Every caller with evidence the issue is done -- triage LOOKS_DONE, implementer
+    ALREADY_DONE, a merge, the verifier -- runs the full pipeline: a closer that cannot confirm then waits, verifies
+    live or re-queues, rather than staying silent or asking the owner.
     """
     try:
         view = current_issue_view(repo_full_name, issue_number)
@@ -618,7 +692,8 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
     workdir = checkout_pr(repo_full_name, default_branch)
     write_dispatch_status(workdir, repo_full_name, issue_number, "checking if secretly done" if quiet else "closing")
     try:
-        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
+        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name,
+                                              number=issue_number)
         owner = owner_input(Item(repo_full_name, issue_number))
         owner_comments_text = owner.section()
         extra_evidence = with_fleet_record(repo_full_name, issue_number, issue_body, extra_evidence)
@@ -627,7 +702,7 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
         brief = build_closure_brief(issue_title, issue_body, workdir, install_status, extra_evidence, owner_comments_text,
                                     evidence, repo_full_name=repo_full_name, wait_refusal=wait_refusal,
                                     open_milestones=_open_milestones(repo_full_name, issue_number))
-        with _counted_by_watcher(repo_full_name, issue_number) as caller_cap, \
+        with _counted_by_watcher(repo_full_name, issue_number) as caller_cap, run_item.triggered_by(trigger), \
                 run_journal.closing(lambda: _is_epic(repo_full_name, issue_number)):  # an epic's completion check
             settled = no_verdict.settle(
                 Item(repo_full_name, issue_number), "closer",
@@ -639,8 +714,11 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
             if not quiet and no_verdict.ALREADY_HELD not in settled.waiting:  # said when the wait was recorded
                 post_issue_comment(repo_full_name, issue_number, format_comment(token, f"{full_text}\n\n{settled.waiting}"))
             return settled.waiting
+        if verdict is not None and token is not None:
+            verdict.append(token)
         said = token
         token, full_text = record_gate(token, full_text, extra_evidence)
+        token, full_text = basis_gate(token, full_text)
         gated = token != said
         if quiet:
             if token != "CLOSE":
@@ -688,6 +766,7 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
             if dispatches:
                 return _route_dev_dispatch(repo_full_name, issue_number, issue_title, issue_body, default_branch,
                                            full_text, extra_evidence, dispatches)
+        delegated = []
         pending = None if in_repo_work else (extract_pending(full_text) if token in ("UNVERIFIED", "NOT_CLOSE") else None)
         if pending:
             pending, delegated = _split_delegated(repo_full_name, issue_number, pending)
@@ -695,8 +774,10 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
                 full_text = (f"Pending item(s) left to {', '.join(t for _, t in delegated)}, which wait(s) on this issue "
                              "and verifies them in its own done-when; waiting on it here would be a deadlock:\n"
                              + "\n".join(f"- {i}" for i, _ in delegated) + f"\n\n{full_text}")
-                if not pending and not extract_gaps(full_text):  # nothing left but what the target verifies
+                if not (pending or extract_gaps(full_text) or extract_pending_unparsed(full_text)):  # only the target's items left
                     token, full_text = record_gate("CLOSE", full_text, extra_evidence)
+                    token, full_text = basis_gate(token, full_text, delegated=[i for i, _ in delegated])
+                    gated = gated or token != "CLOSE"
                     pending = None
         if token == "CLOSE":
             gate = live_instance_gate(issue_body, repo_full_name)
@@ -723,6 +804,17 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
                 token = "NOT_CLOSE"
                 full_text = ("The closer's verdict was CLOSE, but the owner commented that this is not done "
                              f"after the last fleet action, so it is not closed automatically:\n\n{blocking}\n\n{full_text}")
+        if token == "CLOSE":
+            owed = unanswered_owner_scope(repo_full_name, issue_number)
+            if owed is COULD_NOT_READ:
+                from consumer import pool
+
+                pool.defer(f"{repo_full_name}#{issue_number}: its owner-only remaining scope could not be read before "
+                           "a CLOSE", pool.RecordUnread)
+            if owed:
+                if quiet:
+                    return "CLOSE: owner-only remaining scope unanswered, left untouched"
+                return _hold_for_owner(repo_full_name, issue_number, owed, full_text)
         met_items: list[str] = []
         if pending:
             # Only waiting, no defect: a recorded wait (waiting.wait_on). An issue/PR is an item(...) condition, something a check
@@ -763,7 +855,12 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
                     post_issue_comment(repo_full_name, issue_number, format_comment(
                         token, full_text, note=f"the wait the pending items name could not be recorded; {then}."))
                     return f"{token}: pending wait not recorded, {then}"
-                post_issue_comment(repo_full_name, issue_number, format_pending_comment(token, pending, full_text))
+                comment = format_pending_comment(token, pending, full_text)
+                if post_issue_comment(repo_full_name, issue_number, comment) and token == said and not delegated:
+                    from consumer import close_by_code  # lazy: it imports this module
+
+                    close_by_code.record(subject, workdir, no_verdict.input_key(issue_title, issue_body, owner.inputs()),
+                                         pending, targets, checks, full_text, comment, extra_evidence)
                 names = targets + [f"{p}({', '.join(a)})" for p, a in checks]
                 return f"{token}: pending ({len(pending)} item(s)), waiting on {', '.join(names)}"
             if len(met_items) == len(pending):
@@ -892,6 +989,22 @@ def _closure_check(repo_full_name: str, issue_number: int, issue_title: str, iss
         return outcome
     finally:
         cleanup(workdir)
+
+
+def _hold_for_owner(repo_full_name: str, issue_number: int, owed: list[str], full_text: str) -> str:
+    """The issue stays open at `needs-human` as the owner-decision item for its owner-only remaining scope."""
+    from consumer import escalate
+
+    listed = "\n\n".join(f"- {o}" for o in owed)
+    note = ("not closed: the delivering PR left owner-only remaining scope, which no open item carries and the owner "
+            "has not answered. To answer, pick an option of the proposal or state the decision (e.g. `approved`, "
+            "`declined`, `not needed`); a bump or a question is not an answer.")
+    post_issue_comment(repo_full_name, issue_number, format_comment("UNVERIFIED", full_text, note=note))
+    result = escalate.decide(
+        Item(repo_full_name, issue_number), reserved=f"Owner-only remaining scope of this issue:\n\n{listed}",
+        fallback_comment=f"This issue stays open: what is left is the owner's.\n\n{listed}\n\nReply on this issue "
+                         "with your decision.")
+    return f"UNVERIFIED: owner-only remaining scope unanswered; {result.describe()}"
 
 
 def _open_milestones(repo_full_name: str, issue_number: int) -> list[tuple[str, str, str]]:
@@ -1190,7 +1303,7 @@ def _wait_on_what_will_change(repo_full_name: str, issue_number: int, issue_titl
         if targets else ""
     if unmet:
         comment = format_pending_comment("UNVERIFIED", unmet, full_text).replace(
-            "This issue waits on them, and the closer runs again once they are met.", TIMED_WAIT_NOTE + why)
+            PENDING_WAIT_NOTE, TIMED_WAIT_NOTE + why)
     else:
         comment = format_comment("UNVERIFIED", full_text, note=TIMED_WAIT_NOTE + why)
     post_issue_comment(repo_full_name, issue_number, comment)
@@ -1475,5 +1588,5 @@ def check_closure_from_merged_pr(repo_full_name: str, pr_body: str | None, base_
         return f"issue #{issue_number} is closed: closure check not run"
 
     outcome = check_issue_closure(repo_full_name, issue_number, issue.get("title", ""), issue.get("body", ""), base_ref,
-                                  extra_evidence=unverified)
+                                  extra_evidence=unverified, trigger=run_item.MERGE)
     return f"issue #{issue_number}: {outcome}"

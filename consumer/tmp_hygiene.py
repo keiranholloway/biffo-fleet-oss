@@ -3,10 +3,14 @@
 - make_fleet_dir()/fleet_dir()/agent_output(): every agent workdir/output path is created
   here; fleet_dir()/agent_output() are context managers that remove it in a `finally`
   (success, exception, timeout, kill). make_fleet_dir() dirs are also removed at interpreter
-  exit as a backstop (e.g. a self-deploy drain).
-- reap_stale(): on poller start, removes fleet-prefixed work-root entries older than 24h that no
-  live process holds (cwd, open fds, or named on a command line).
-- headroom_ok(): work-root space/inode usage above 85% defers dispatch; each deferral logs what filled it.
+  exit as a backstop (e.g. a self-deploy drain). Each carries a lease (an flock on the dir itself) that
+  the kernel drops when the owning process ends, however it ends.
+- reap_stale(): removes fleet-prefixed work-root entries that no live run holds (no lease, and no live
+  process's cwd, open fds, command line or TMPDIR): all of them on poller start, and at most hourly at
+  dispatch those untouched for an hour.
+- headroom_ok(): work-root space/inode usage above [agents] headroom_percent (default 85%) defers dispatch;
+  [agents] headroom_min_free_gb judges space by free GB instead. It measures the whole filesystem holding the
+  work root; each deferral names it, says what the operator can do and logs what filled the work root.
 - reap_literal_tmp(): the enforcing backstop for agents (or the poller's own tools) that write literal /tmp
   paths, which TMPDIR cannot catch. It removes ONLY entries in the system temp dir that a ledger records as
   created/first seen under a fleet process (the poller or a descendant), that nothing has touched for an hour
@@ -20,6 +24,7 @@
 from __future__ import annotations
 
 import atexit
+import fcntl
 import json
 import os
 import re
@@ -36,13 +41,15 @@ from consumer import config
 FLEET_PREFIXES = (
     "implementer-", "prosecutor-", "builder-", "rebaser-", "closer-",
     "verifier-", "implementer-output-", "agent-tmp-", "core-template-",
+    "planner-output-", "triage-output-", "decider-output-",
 )
 REAP_MIN_AGE_SECONDS = 24 * 3600
-RECLAIM_MIN_AGE_SECONDS = 3600  # reap age used when headroom is already short
-HEADROOM_THRESHOLD_PERCENT = 85.0
+RECLAIM_MIN_AGE_SECONDS = 3600  # grace for the periodic reaper, and when headroom is already short
+REAP_INTERVAL_SECONDS = 3600
+_last_stale_reap = 0.0
 HEADROOM_ISSUE_REPO = config.get().fleet_repo  # [repos] fleet
 
-_live: set[str] = set()
+_live: dict[str, int | None] = {}  # this process's dirs -> their lease fd
 _live_lock = threading.Lock()
 
 
@@ -58,17 +65,34 @@ def work_root() -> Path:
     return root
 
 
+def _lease(path: Path) -> int | None:
+    """An fd holding an exclusive flock on directory `path`; None when another holder has it (or it cannot be
+    opened). The kernel releases it when the owning process ends."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def make_fleet_dir(prefix: str) -> Path:
     path = Path(tempfile.mkdtemp(prefix=prefix, dir=work_root()))
     with _live_lock:
-        _live.add(str(path))
+        _live[str(path)] = _lease(path)
     return path
 
 
 def remove_dir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
     with _live_lock:
-        _live.discard(str(path))
+        fd = _live.pop(str(path), None)
+    if fd is not None:
+        os.close(fd)
 
 
 def _atexit_cleanup() -> None:
@@ -289,20 +313,73 @@ def usage_percent(path: str | os.PathLike = None) -> tuple[float, float]:
     return space, inodes
 
 
-def headroom_ok(path: str | os.PathLike = None, threshold: float = HEADROOM_THRESHOLD_PERCENT) -> tuple[bool, str]:
-    """(ok, detail). Not ok when work-root space or inodes are above the threshold."""
+def free_gb(path: str | os.PathLike | None = None) -> float:
+    """GB (10^9 bytes) an unprivileged process can still write to the filesystem holding path."""
+    st = os.statvfs(path or work_root())
+    return st.f_bavail * st.f_frsize / 1e9 if st.f_blocks else float("inf")
+
+
+def filesystem_of(path: str | os.PathLike) -> str:
+    """The filesystem holding path, as an operator finds it: its mount point, and its device when
+    /proc/self/mounts names one. In a container the mount point is the volume's and the device the host's."""
+    real = os.path.realpath(path)
+    mount, device = "", ""
+    try:
+        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as mounts:
+            for line in mounts:
+                dev, point = (re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), v) for v in line.split()[:2])
+                inside = real == point or real.startswith(point.rstrip("/") + "/")
+                if inside and len(point) >= len(mount):  # a later mount on the same point covers the earlier
+                    mount, device = point, dev
+    except (OSError, ValueError):
+        pass
+    if not mount:
+        mount = real
+        while not os.path.ismount(mount) and mount != os.path.dirname(mount):
+            mount = os.path.dirname(mount)
+    return f"the filesystem mounted at {mount}" + (f" ({device})" if device else "")
+
+
+def headroom_ok(path: str | os.PathLike | None = None, threshold: float | None = None,
+                min_free_gb: float | None = None) -> tuple[bool, str]:
+    """(ok, detail). Not ok when work-root inodes are above the threshold, or space is: above the threshold, or
+    with min_free_gb set, below that many GB free. Limits not passed are read from the config at each call. A
+    not-ok detail names the filesystem and what the operator can do."""
+    cfg = config.get()
+    threshold = cfg.headroom_percent if threshold is None else threshold
+    min_free_gb = cfg.headroom_min_free_gb if min_free_gb is None else min_free_gb
+    target = path or work_root()
     space, inodes = usage_percent(path)
-    detail = f"{path or work_root()} space {space:.0f}%, inodes {inodes:.0f}% (threshold {threshold:.0f}%)"
-    return (space <= threshold and inodes <= threshold), detail
+    detail = f"{target} space {space:.0f}%"
+    if min_free_gb:
+        free = free_gb(path)
+        space_ok = free >= min_free_gb
+        detail += f" ({free:.1f} GB free, needs {min_free_gb:g} GB)"
+    else:
+        space_ok = space <= threshold
+    inodes_ok = inodes <= threshold
+    detail += f", inodes {inodes:.0f}% (threshold {threshold:g}%)"
+    if space_ok and inodes_ok:
+        return True, detail
+    actions = []
+    if not space_ok:
+        setting = ("lower [agents] headroom_min_free_gb" if min_free_gb
+                   else "raise [agents] headroom_percent or set [agents] headroom_min_free_gb")
+        actions.append(f"free space on it, or {setting}")
+    if not inodes_ok:
+        actions.append("delete files on it to free inodes, or raise [agents] headroom_percent")
+    return False, (f"{detail}. This measures the whole of {filesystem_of(target)}, not only the fleet's files. "
+                   f"To clear it: {'; and '.join(actions)} (config: {config.config_path()})")
 
 
-def largest_entries(path: str | os.PathLike = None, n: int = 5) -> list[tuple[str, int]]:
-    """The n largest non-fleet entries (name, bytes) directly under path (default the work root)."""
+def largest_entries(path: str | os.PathLike = None, n: int = 5, fleet: bool = False) -> list[tuple[str, int]]:
+    """The n largest non-fleet (or, with fleet, fleet-owned) entries (name, bytes) directly under path
+    (default the work root)."""
     root = Path(path or work_root())
     sizes = []
     try:
         for entry in root.iterdir():
-            if not entry.name.startswith(FLEET_PREFIXES):
+            if entry.name.startswith(FLEET_PREFIXES) == fleet:
                 sizes.append((entry.name, _size_bytes(entry)))
     except OSError:
         pass
@@ -317,13 +394,14 @@ def file_headroom_issue(detail: str) -> None:
 
 
 def guard_dispatch(path: str | os.PathLike = None) -> bool:
-    """True if an agent may start. False (after logging + filing the issue) if /tmp is too full."""
+    """True if an agent may start. False (after logging + filing the issue) if headroom_ok() is not."""
     trim_caches_daily()
     try:
         record_fleet_tmp()
     except Exception as e:  # noqa: BLE001
         log(f"tmp-reap-literal: record failed: {e}")
     reap_literal_tmp_hourly()
+    reap_stale_hourly(path)
     ok, detail = headroom_ok(path)
     if ok:
         return True
@@ -334,8 +412,10 @@ def guard_dispatch(path: str | os.PathLike = None) -> bool:
         return True
     log(f"tmp-headroom: deferring dispatch, {detail}")
     try:
-        big = ", ".join(f"{name} {size / 1_000_000:.0f} MB" for name, size in largest_entries(path))
-        log(f"tmp-headroom: largest non-fleet entries: {big or 'none'}")
+        for label, fleet in (("fleet", True), ("non-fleet", False)):
+            big = ", ".join(f"{name} {size / 1_000_000:.0f} MB"
+                            for name, size in largest_entries(path, fleet=fleet))
+            log(f"tmp-headroom: largest {label} entries: {big or 'none'}")
     except Exception as e:  # noqa: BLE001
         log(f"tmp-headroom: could not measure entries: {e}")
     file_headroom_issue(detail)
@@ -549,7 +629,7 @@ def reap_literal_tmp_hourly(now: float | None = None) -> None:
 # ---- startup reaper -------------------------------------------------------------------
 
 def held_paths(proc_root: str = "/proc") -> set[str]:
-    """Absolute paths referenced by any live process: cwd, open fds, and command-line args."""
+    """Absolute paths referenced by any live process: cwd, open fds, command-line args and TMPDIR."""
     held: set[str] = set()
     try:
         pids = [p for p in os.listdir(proc_root) if p.isdigit()]
@@ -574,6 +654,13 @@ def held_paths(proc_root: str = "/proc") -> set[str]:
                 for arg in f.read().split(b"\0"):
                     if arg:
                         held.add(arg.decode(errors="replace"))
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(base, "environ"), "rb") as f:
+                for var in f.read().split(b"\0"):
+                    if var.startswith(b"TMPDIR="):
+                        held.add(var[len(b"TMPDIR="):].decode(errors="replace"))
         except OSError:
             pass
     return held
@@ -605,7 +692,7 @@ def _size_bytes(path: Path) -> int:
 
 def reap_stale(tmp_dir: str | os.PathLike | None = None, now: float | None = None,
                min_age: float = REAP_MIN_AGE_SECONDS, held: set[str] | None = None) -> tuple[int, int]:
-    """Removes fleet-prefixed entries in tmp_dir older than min_age that no live process holds.
+    """Removes fleet-prefixed entries in tmp_dir older than min_age that no live run holds (lease or process).
     Returns (entries removed, bytes freed) and logs `tmp-reap: removed N entries (X MB)`."""
     root = Path(tmp_dir or work_root())
     now = time.time() if now is None else now
@@ -620,7 +707,7 @@ def reap_stale(tmp_dir: str | os.PathLike | None = None, now: float | None = Non
         if not entry.name.startswith(FLEET_PREFIXES):
             continue
         try:
-            if now - entry.lstat().st_mtime < min_age:
+            if min_age and now - entry.lstat().st_mtime < min_age:
                 continue
         except OSError:
             continue
@@ -629,17 +716,38 @@ def reap_stale(tmp_dir: str | os.PathLike | None = None, now: float | None = Non
         if held is None:
             held = held_paths()
         for entry in candidates:
-            if _is_held(entry, held):
+            if _is_held(entry, held) or _is_held(Path(os.path.realpath(entry)), held):
                 continue
-            size = _size_bytes(entry)
+            is_dir = entry.is_dir() and not entry.is_symlink()
+            lease = _lease(entry) if is_dir else None
+            if is_dir and lease is None:
+                continue  # leased by a live run
             try:
-                if entry.is_dir() and not entry.is_symlink():
+                size = _size_bytes(entry)
+                if is_dir:
                     shutil.rmtree(entry)
                 else:
                     entry.unlink()
             except OSError:
                 continue
+            finally:
+                if lease is not None:
+                    os.close(lease)
             removed += 1
             freed += size
     log(f"tmp-reap: removed {removed} entries ({freed / 1_000_000:.1f} MB)")
     return removed, freed
+
+
+def reap_stale_hourly(tmp_dir: str | os.PathLike | None = None, now: float | None = None) -> None:
+    """The periodic reaper: reap_stale() with an hour's grace, at most once per REAP_INTERVAL_SECONDS per
+    process. Never raises."""
+    global _last_stale_reap
+    t = time.time() if now is None else now
+    if t - _last_stale_reap < REAP_INTERVAL_SECONDS:
+        return
+    _last_stale_reap = t
+    try:
+        reap_stale(tmp_dir, now=now, min_age=RECLAIM_MIN_AGE_SECONDS)
+    except Exception as e:  # noqa: BLE001
+        log(f"tmp-reap: failed: {e}")

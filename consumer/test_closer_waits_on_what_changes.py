@@ -3,6 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer._testing import no_decider
 from consumer import waiting
 from consumer.test_needs_human import R
@@ -113,7 +114,7 @@ class TimedRecheckTest(unittest.TestCase):
 
     def test_due_runs_the_closer_again(self):
         _, rerun = self._run(time.time() - 1)
-        rerun.assert_called_once_with(R, 5)
+        rerun.assert_called_once_with(R, 5, trigger=run_item.TIMED_RECHECK)
 
     def test_the_record_round_trips(self):
         body = waiting.format_record([], waiting.CLOSER_PENDING_REASON, recheck_at=1.8e9, timed_rechecks=2)

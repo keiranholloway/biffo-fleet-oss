@@ -386,14 +386,14 @@ class FleetFaultAttemptTest(BudgetBase):
         self.assertEqual(attempt["outcome"], "FIXED")
         self.assertNotIn("fault", attempt)
 
-    def test_a_tmp_headroom_deferral_is_the_fleet_too(self):
+    def test_a_disk_headroom_deferral_is_the_fleet_too(self):
         self.assertTrue(budget.allow(R, N, "implementer"))
         with pool.agent_slot():
             pass
-        self._deferred("tmp headroom")
+        self._deferred("disk headroom")
         attempt = self.gh.record()["attempts"][0]
         self.assertTrue(attempt["fault"])
-        self.assertEqual(attempt["outcome"], "cut short by the fleet (tmp headroom)")
+        self.assertEqual(attempt["outcome"], "cut short by the fleet (disk headroom)")
 
     def test_three_started_runs_spend_the_budget(self):
         for _ in range(3):
@@ -484,6 +484,7 @@ class UpdateFromBaseIsProgressTest(BudgetBase):
                 patch("consumer.decide.merge", return_value=False), \
                 patch("consumer.decide.open_high_severity_codeql_alerts", return_value=[]), \
                 patch("consumer.decide.read_merge_state", return_value=("BLOCKED", "")), \
+                patch("consumer.decide.standing_rejections", return_value=[]), \
                 patch("consumer.decide.failed_check_details", return_value=details), \
                 patch("consumer.decide.base_branch_name", return_value="dev"), \
                 patch("consumer.decide.required_check_contexts", return_value=["Dependency Audit"]), \

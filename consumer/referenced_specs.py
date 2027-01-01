@@ -59,7 +59,7 @@ def fetch_issue(repo: str, number: int) -> dict | None:
             ["gh", "issue", "view", str(number), "--repo", repo, "--json", "title,body,state,stateReason"],
             env=env_for(repo), capture_output=True, text=True,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, RuntimeError):  # RuntimeError: no token for the repo's owner
         return None
     if result.returncode != 0:
         return None

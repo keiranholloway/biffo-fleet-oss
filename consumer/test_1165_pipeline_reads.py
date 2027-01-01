@@ -94,8 +94,8 @@ class ReadersAndCallersTest(unittest.TestCase):
             row("predates_deploy: merged PRs unreadable", fail_predates_deploy.predates_deploy(REPO, 1, "main"),
                 COULD_NOT_READ)
         with patch("consumer.fail_predates_deploy._record_time", return_value="2031-01-01"), \
-                patch("consumer.fail_predates_deploy._merged_at", return_value="2031-01-02"), \
-                patch("consumer.deploy_gate.deploy_workflow", return_value="deploy.yml"), \
+                patch("consumer.fail_predates_deploy._merged_at", return_value=("2031-01-02", "")), \
+                patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]), \
                 patch("consumer.waiting._gh_json", return_value=None):
             row("predates_deploy: runs unreadable", fail_predates_deploy.predates_deploy(REPO, 1, "main"),
                 COULD_NOT_READ)

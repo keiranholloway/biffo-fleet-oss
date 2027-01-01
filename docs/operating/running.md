@@ -70,7 +70,8 @@ again once it closes.
 A run that ends on a usage limit (or the API's rate-limit or overloaded error) pauses the whole fleet until the
 reset time, or for 30 minutes when none is given. The run is not charged as an attempt and its item keeps its state.
 No agent starts during the pause; work that needs none carries on. The poller resumes by itself two minutes after
-the reset and runs again what it deferred. The log shows `usage-limit: PAUSE` and `usage-limit: RESUME`, and
+the reset and runs again what it deferred: first the pull requests the pause cut short, then the `ready` issues and the
+`waiting` re-checks side by side, as at startup. The log shows `usage-limit: PAUSE` and `usage-limit: RESUME`, and
 `usage-limit.json` in the state directory holds the pause and the recent hits. A restarted poller honours it.
 
 When the limit is hit on 3 or more of the last 7 days, or one pause lasts more than 6 hours, the fleet opens one

@@ -17,6 +17,8 @@ RUN npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
 FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 # The snapshot the base image was built from: apt sees exactly this archive, so the versions stay installable.
+# A snapshot's Release files expire within days, so its sources say `Check-Valid-Until: no` (the files are still
+# signed). The setting stays in the image: without it `apt-get update` fails in images built FROM this one.
 ARG DEBIAN_SNAPSHOT=20261123T000000Z
 ARG GIT_VERSION=1:2.47.3-0+deb13u1
 ARG OPENSSL_VERSION=3.5.9-1~deb13u1
@@ -27,11 +29,11 @@ ARG GH_SHA256_ARM64=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa22
 
 RUN set -eu; \
     sed -i \
-        -e "s|^URIs: http://deb.debian.org/debian-security\$|URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}|" \
-        -e "s|^URIs: http://deb.debian.org/debian\$|URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}|" \
+        -e "s|^URIs: http://deb.debian.org/debian-security\$|URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}\nCheck-Valid-Until: no|" \
+        -e "s|^URIs: http://deb.debian.org/debian\$|URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}\nCheck-Valid-Until: no|" \
         /etc/apt/sources.list.d/debian.sources; \
     if grep -q '^URIs: http://deb.debian.org' /etc/apt/sources.list.d/debian.sources; then exit 1; fi; \
-    apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update; \
+    apt-get -o Acquire::Retries=5 update; \
     apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
         "git=${GIT_VERSION}" "openssl=${OPENSSL_VERSION}" "tini=${TINI_VERSION}"; \
     rm -rf /var/lib/apt/lists/*

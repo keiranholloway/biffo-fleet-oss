@@ -90,7 +90,9 @@ ALREADY_HELD = "already waiting on fleet gap"
 # (an issue to `ready`, a PR re-dispatched, an epic's completion check).
 RESUME_CLOSER = "closer"
 RESUME_TRIAGE = "triage"
-RESUME_INTAKE = "intake"  # the cold closure check of a new issue, then triage
+# Triage, after a closer run with no verdict in closure.check_issue_closure(quiet=True): the owner-only item's check
+# (owner_only.hold(), which triage reaches). Older records also hold it for the check of a newly opened issue.
+RESUME_INTAKE = "intake"
 RESUME_PLANNER = "planner"
 RESUME_DECIDER = "decider"  # the step that needed the decision
 
@@ -293,7 +295,7 @@ def reopen_changed(item: Item, record: dict) -> dict:
                 entry["seen"], dirty = now, True
             elif _changed(entry["seen"], now):
                 entries[agent] = {
-                    k: entry[k] for k in ("gap", "resume") if k in entry
+                    k: entry[k] for k in ("gap", "resume", "trigger") if k in entry
                 } | {"changed": True}
                 changed.append(agent)
         if not (changed or dirty):
@@ -338,7 +340,7 @@ def _counted(
     field and the record are None when the record could not be read: the entry is then the process's own. An entry
     whose gap has closed, or whose runs judged inputs that have since changed, counts nothing."""
     # lazy: waiting imports transition, which imports decide
-    from consumer import waiting
+    from consumer import reports, waiting
     from consumer.capability_gap import FLEET_REPO
 
     comment_id, found = waiting.find_record(item)
@@ -353,7 +355,8 @@ def _counted(
     for entry in (seen, (entries or {}).get(agent) or {}):
         if entry.get("input") != input_key:
             continue
-        if entry.get("gap"):
+        # A gap recorded under a removed fleet repo is not read, so its runs still count (held_without_a_run()).
+        if entry.get("gap") and reports.named(FLEET_REPO, f"reading fleet gap #{entry['gap']}"):
             gap = waiting.read_target((FLEET_REPO, int(entry["gap"])))
             # The blocker closed: a changed input. Only this entry ended: the other may count later runs.
             if isinstance(gap, dict) and gap.get("state") == "closed":
@@ -398,8 +401,9 @@ def held_without_a_run(
 ) -> str | None:
     """None: the agent may run on this input. Otherwise its one retry there is used up, so it is not launched:
     the wait on the fleet gap is recorded now and the WAITING_PREFIX outcome returned. Raises pool.AgentDeferred
-    while that wait cannot be recorded."""
-    from consumer import waiting
+    while that wait cannot be recorded. A gap recorded under a fleet repo that has since been removed cannot be
+    waited on: the item is parked (_wait_on_gap())."""
+    from consumer import reports, waiting
     from consumer.capability_gap import FLEET_REPO
 
     entries, entry, record = _counted(item, agent, input_key.lower())
@@ -413,7 +417,7 @@ def held_without_a_run(
         return None
     if entries is None:
         pool.defer("no-verdict wait not recorded: the record could not be read", pool.RecordUnread)
-    if entry.get("gap"):
+    if entry.get("gap") and reports.named(FLEET_REPO, f"reading fleet gap #{entry['gap']}"):
         gap = waiting.read_target((FLEET_REPO, int(entry["gap"])))
         # Unread, or closed since it was counted: the redelivery reads it again before anything is filed.
         if gap is waiting.COULD_NOT_READ or (
@@ -434,8 +438,6 @@ def held_without_a_run(
     entries[agent] = _SEEN[key] = entry
     cause = _CAUSE.get(key, NO_VERDICT_LINE)
     gap_ref = _wait_on_gap(item, agent, cause, entries)
-    from consumer import reports
-
     on = gap_ref if gap_ref == reports.PARKED else f"waiting on fleet gap {gap_ref}"
     return f"{WAITING_PREFIX} the {agent} ended without a verdict twice ({cause}), {on}"
 
@@ -546,6 +548,8 @@ def after_no_verdict(
     entry = {"input": input_key, "runs": runs}
     if resume:
         entry["resume"] = resume
+    if agent == "closer" and run_item.current_trigger():  # a resumed retry keeps it (resume_step())
+        entry["trigger"] = run_item.current_trigger()
     if runs >= 2:
         launched, inputs = _LAUNCHED.pop(_seen_key(item, agent), ("", None))
         inputs = inputs if launched == input_key else counted.get("seen")
@@ -708,11 +712,11 @@ def resume_step(item: Item, record: dict, epic: bool) -> Callable[[], str] | Non
             if resume == RESUME_DECIDER:
                 resume = RESUME_PLANNER
 
-        def step(agent=agent, resume=resume, gap=gap) -> str:
+        def step(agent=agent, resume=resume, gap=gap, trigger=entry.get("trigger")) -> str:
             if not _set_resume(item, agent, None):  # run with the step still recorded, it would run again
                 pool.defer(f"{item.repo}#{item.number}: the {agent}'s resume step could not be taken", pool.RecordUnread)
             try:
-                outcome = _run_resume(item, resume)
+                outcome = _run_resume(item, resume, trigger)
             except pool.AgentDeferred:
                 # The deferred run may follow a counted one, whose entry names no gap: `ended` keeps the step.
                 if not _set_resume(item, agent, resume, ended=gap):
@@ -826,12 +830,12 @@ def held_by_another(record: dict | None, target: Target) -> bool:
     )
 
 
-def _run_resume(item: Item, resume: str) -> str:
-    from consumer.closure import check_issue_closure, fetch_issue, recheck_closure
+def _run_resume(item: Item, resume: str, trigger: str | None = None) -> str:
+    from consumer.closure import fetch_issue, recheck_closure
     from consumer.escalate import _default_branch
 
     if resume == RESUME_CLOSER:
-        return recheck_closure(item.repo, item.number)
+        return recheck_closure(item.repo, item.number, trigger=trigger)
     issue = fetch_issue(item.repo, item.number)
     branch = _default_branch(item.repo)
     if issue is None or not branch:
@@ -852,11 +856,7 @@ def _run_resume(item: Item, resume: str) -> str:
     from consumer.triage import check_ready_for_triage
 
     if resume == RESUME_INTAKE and not is_owner_only(body):
-        closed = check_issue_closure(
-            item.repo, item.number, title, body, branch, quiet=True
-        )
-        if closed.startswith("CLOSE:") or waited(closed):
-            return closed
+        forget_after_verdict(item, "closer")  # no closer runs before triage here, so nothing else clears its count
     return check_ready_for_triage(item.repo, item.number, title, body, branch)
 
 
@@ -873,8 +873,6 @@ def _file_gap(
     which a waiting item already has: closing the gap never depends on the item that waits on it closing or
     moving."""
     from consumer import capability_gap
-    from consumer.issue_state import STATE_READY
-    from consumer.transition import transition
 
     body = (
         f"{capability_gap.CAPABILITY_MARKER}\n\nAn agent run ended without a verdict (timeout, memory kill, no "
@@ -884,13 +882,7 @@ def _file_gap(
         "### Done-when\n- [ ] The cause of the missing verdict is fixed in the fleet and covered by a test. "
         "This does not require any item waiting on this issue to close or move first."
     )
-    created: list[int] = []
-    gap = capability_gap.file_capability_gap(
-        title, body, instance=instance, filed=created
-    )
-    if gap is not None and created:
-        transition(Item(capability_gap.FLEET_REPO, gap), STATE_READY)
-    return gap
+    return capability_gap.file_capability_gap(title, body, instance=instance)
 
 
 def _wait_on_gap(item: Item, agent: str, cause: str, entries: dict) -> str:

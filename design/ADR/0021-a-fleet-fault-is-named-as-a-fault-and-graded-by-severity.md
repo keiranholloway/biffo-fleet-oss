@@ -61,7 +61,7 @@ filing site has to choose.
 | Fault | What it stops | Severity |
 |---|---|---|
 | The read-only GitHub App token could not be minted | All work on that repo | Critical |
-| An environment fault (a missing tool, no `/tmp` headroom, and the like) | Every item that hits it | Critical |
+| An environment fault (a missing tool, no disk headroom, and the like) | Every item that hits it | Critical |
 | An agent run ends without a verdict twice | Paid agent runs are wasted and the item stalls | High |
 | The fleet cannot read or write an item after its retries | Items wait until GitHub answers; everything slows | High |
 | The fleet's own bookkeeping left an item with no next step | One item each time, and it recurs | Standard |
@@ -77,6 +77,11 @@ on the text after the severity, so it lands on the existing issue as a comment, 
 that issue now carries. The owner re-grades a fault by editing its title, and the fleet never changes
 it back.
 
+One exception: a "tests could not run" fault is one open issue per repo, titled
+`FLEET FAULT (Standard): tests could not run in <owner/repo>`, because agents word the same cause
+differently. A cause the issue does not yet record is added to it as a comment; a recorded one adds
+nothing. An open fault whose title still ends with its cause counts as that repo's fault.
+
 ### 5. Severity informs, and changes no behaviour yet
 
 Severity is for the owner to read. It does not change how items wait, retry or are released. Acting
@@ -88,6 +93,17 @@ planned priority scheme for agent-filed work, which is expected to use the same 
 The fleet recognises only the new title and marker. The one open `CAPABILITY:` issue at the time of
 this change (#1261) is retitled when it lands; closed ones are left as they are, because the fleet
 deduplicates against open issues only.
+
+### 7. A fleet fault is held for the owner (amendment, 2026-12-31, #1540)
+
+A fault issue is never `ready`. It is **held**: it carries `needs-human`, and no agent is dispatched
+for it by intake, an edit, a retry, an owner's comment, the startup re-route of `needs-human` items or
+a wait clearing. The single filing door sets the state on every fault it files; fault issues still
+open and `ready` are relabelled when the poller starts. The hold is read from the issue's title and
+body, so it applies before any label is written, and an issue the fleet cannot read is treated as
+held. A held fault carries no question and options: the liveness report lists it neither as unclaimed
+nor as a stuck park, and items waiting on it are released when it closes. What approving a fault does
+is unchanged.
 
 ## Consequences
 

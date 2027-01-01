@@ -441,8 +441,23 @@ class GapFlowTest(unittest.TestCase):
         body = self.gh.issues[0]["body"]
         self.assertIn(f"{tmp_hygiene.work_root()} space 97%", body)
         self.assertIn("### Done-when\n- [ ] ", body)
-        self.assertIn("at or below the headroom threshold", body)
-        self.assertEqual(self.transitions, [(Item(FLEET, 100), "ready")])
+        self.assertIn("within the headroom limits", body)
+        self.assertEqual(self.transitions, [(Item(FLEET, 100), "needs-human")])
+
+    def test_host_resource_title_names_the_work_root_not_the_system_temp_dir(self):
+        title = escalate.gap_title(escalate.gap_identity(escalate.host_resource_fault("full")))
+        self.assertEqual(title, "FLEET FAULT (Critical): host resource: work root filesystem space or inodes above "
+                                "the headroom threshold")
+
+    def test_host_resource_deferral_reuses_a_gap_open_under_the_old_title(self):
+        old = "host resource: /tmp space or inodes above the headroom threshold"
+        for title in (f"FLEET FAULT (Critical): {old}", f"FLEET FAULT (Low): {old}"):  # as filed, and re-graded
+            with self.subTest(title=title):
+                self.gh.issues[:] = [{"number": 7, "title": title, "body": f"Gap identity: `{old}`",
+                                      "user": {"login": "biffo-fleet[bot]", "type": "Bot"}}]
+                self.assertEqual(escalate.file_fault_gap(escalate.host_resource_fault("disk full")), 7)
+                self.assertEqual(len(self.gh.issues), 1)
+                self.assertEqual(self.transitions, [])
 
     def test_missing_credential_file_error_is_needs_human_and_files_nothing(self):
         from consumer.credentials import MissingFileError

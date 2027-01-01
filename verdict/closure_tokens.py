@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 
+from consumer import fences
 from verdict.parse import extract_last_verdict
 
 TOKENS = ("UNVERIFIED", "NOT_CLOSE", "CLOSE")
@@ -33,6 +34,74 @@ _VERDICT_LINE = re.compile(r"^VERDICT:")
 _BULLET = re.compile(r"^[-*]\s+(.+?)\s+(?:--|—|–)\s+waits on:\s*(\S.*?)\s*$", re.IGNORECASE)
 _WORK_BULLET = re.compile(r"^[-*]\s+(.+?)\s+(?:--|—|–)\s+needs work in this repo:\s*(\S.*?)\s*$", re.IGNORECASE)
 _ISSUE_TARGET = re.compile(r"^`?((?:[\w.-]+/)?[\w.-]+)?#(\d+)`?$")
+
+
+BASIS_HEADING = "### Verification basis"
+_BASIS_HEADING_RE = re.compile(r"^[ \t]*#{2,3}[ \t]+Verification basis[ \t\r]*$", re.IGNORECASE | re.MULTILINE)
+_BASIS_END = re.compile(r"^#{1,3}\s+\S")  # a `####` sub-heading is part of the block
+# The first of these after a dash is the bullet's own basis: a later "-- verified:" may be quoted from a comment.
+_BASIS_MARKER = re.compile(
+    r"\s(?:--|\u2014|\u2013)\s*[*_`]*(?:(?:pr-claim|unobserved|unverified)\b|(?:[\w'-]+[ \t]+){0,3}?verified\b)",
+    re.IGNORECASE)
+# Says an item was not observed wherever it stands: under a later `###` sub-heading, or in an earlier block.
+_BASIS_UNPROVEN = re.compile(
+    r"\s(?:--|\u2014|\u2013)\s*[*_`]*(?:pr-claim|unobserved|unverified|not[ \t]+(?:verified|observed))[*_`]*:",
+    re.IGNORECASE)
+_BASIS_VERIFIED = re.compile(r"\s(?:--|\u2014|\u2013)\s*verified:\s*\S", re.IGNORECASE)
+
+
+def _basis_lines(agent_final_message: str) -> list[str]:
+    """The non-blank lines of the last `### Verification basis` block; [] when there is none. It ends at a heading of
+    level 1-3 or the VERDICT line, neither counted inside a fenced code block."""
+    starts = fences.headers(_BASIS_HEADING_RE, agent_final_message)
+    if not starts:
+        return []
+    block: list[str] = []
+    start = len(agent_final_message[:starts[-1].start()].splitlines())
+    for line, seen in fences.lines_after(agent_final_message, start):
+        if _VERDICT_LINE.match(seen.strip()) or _BASIS_END.match(seen):
+            break
+        if line.strip():
+            block.append(line.rstrip())
+    return block
+
+
+def _is_verified(line: str) -> bool:
+    marker = _BASIS_MARKER.search(line)
+    return line.startswith(("- ", "* ")) and bool(marker and _BASIS_VERIFIED.match(line, marker.start()))
+
+
+def extract_unproven(agent_final_message: str) -> list[str]:
+    """Every non-blank line of the last `### Verification basis` block that is not a `- <item> -- verified: <citation>`
+    bullet: `pr-claim:`, `unobserved:`, or any other shape (indented, numbered, a sub-heading, a fence), which could
+    hide one. Also every line anywhere in the message marked `-- unobserved:`, `-- pr-claim:` or `-- unverified:`. A
+    bullet is returned without its `- `. [] when there is neither: see has_basis()."""
+    def entry(line: str) -> str:
+        return line.strip()[2:].strip() if line.strip().startswith(("- ", "* ")) else line.strip()
+
+    unproven = [entry(line) for line in _basis_lines(agent_final_message) if not _is_verified(line)]
+    elsewhere = [entry(line) for line in agent_final_message.splitlines() if _BASIS_UNPROVEN.search(line)]
+    return unproven + [e for e in dict.fromkeys(elsewhere) if e not in unproven]
+
+
+def extract_verified(agent_final_message: str) -> list[str]:
+    """The items of the last `### Verification basis` block's `-- verified:` bullets."""
+    return [basis_item(line[2:].strip()) for line in _basis_lines(agent_final_message) if _is_verified(line)]
+
+
+def basis_item(entry: str) -> str:
+    """The item an extract_unproven() entry is about, normalised for comparison with a `### Pending` item."""
+    marker = _BASIS_MARKER.search(entry)
+    return item_key(entry[:marker.start()] if marker else entry)
+
+
+def item_key(item: str) -> str:
+    return " ".join(re.sub(r"[*`]", "", item).split()).rstrip(".:").casefold()
+
+
+def has_basis(agent_final_message: str) -> bool:
+    """True when there is a `### Verification basis` block with at least one bullet."""
+    return any(line.startswith(("- ", "* ")) for line in _basis_lines(agent_final_message))
 
 
 def extract_pending(agent_final_message: str) -> list[tuple[str, str]] | None:

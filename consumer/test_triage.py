@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from consumer import run_item
 from consumer import issue_state
 from consumer.transition import Item
 from unittest.mock import MagicMock, patch
@@ -469,6 +470,21 @@ class CheckReadyForTriageTest(unittest.TestCase):
         self.assertIn("marked as epic", outcome)
         self.assertIn("PLAN: posted", outcome)
 
+    @patch("consumer.triage.dispatch_planner")
+    @patch("consumer.triage.mark_as_epic", return_value=False)
+    @patch("consumer.triage.post_issue_comment")
+    @patch("consumer.triage.run_triage_check", return_value=("EPIC", "tracks five milestones"))
+    @patch("consumer.triage.checkout_pr", return_value=Path("fake-workdir"))
+    @patch("consumer.triage.cleanup")
+    def test_a_failed_epic_label_says_nothing_about_the_planner(
+        self, mock_cleanup, mock_checkout, mock_run, mock_comment, mock_mark, mock_planner
+    ):
+        outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
+
+        mock_comment.assert_not_called()
+        mock_planner.assert_not_called()
+        self.assertIn("label FAILED", outcome)
+
     @patch("consumer.triage.epic_issue_labels", return_value={"epic"})
     @patch("consumer.transition._write_issue")
     @patch("consumer.triage.dispatch_planner")
@@ -550,7 +566,8 @@ class CheckReadyForTriageTest(unittest.TestCase):
         outcome = triage.check_ready_for_triage("owner/repo", 42, "title", "body", "main")
 
         mock_secretly_done.assert_called_once_with(
-            "owner/repo", 42, "title", "body", "main", extra_evidence="the checkout already has this, see line 645"
+            "owner/repo", 42, "title", "body", "main", extra_evidence="the checkout already has this, see line 645",
+            trigger=run_item.LOOKS_DONE,
         )
         mock_comment.assert_not_called()
         mock_label.assert_not_called()
@@ -577,7 +594,8 @@ class CheckReadyForTriageTest(unittest.TestCase):
 
         mock_closer.assert_called_once_with(
             "owner/repo", 42, "title", "body", "main",
-            extra_evidence="the resync looks done, but deploy status isn't verifiable here")
+            extra_evidence="the resync looks done, but deploy status isn't verifiable here",
+            trigger=run_item.LOOKS_DONE)
         mock_gap.assert_not_called()
         mock_label.assert_not_called()
         mock_comment.assert_not_called()

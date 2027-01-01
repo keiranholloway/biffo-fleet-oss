@@ -209,6 +209,7 @@ class ForkDedupeTest(unittest.TestCase):
         with patch(M + "already_filed", return_value=False), \
              patch("consumer.closure.fetch_issue", return_value={"title": "t", "body": parent_body}), \
              patch(M + "find_existing_fork", return_value=existing), \
+             patch("consumer.review_round.next_is_held", return_value=False), \
              patch(M + "record_pending", return_value=True) as pend, \
              patch(M + "file_scope_issue", return_value=300) as file_, \
              patch(M + "post_filed_comment", return_value=True):

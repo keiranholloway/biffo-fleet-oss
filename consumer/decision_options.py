@@ -21,6 +21,8 @@ from __future__ import annotations
 import re
 from typing import NamedTuple
 
+from consumer import fences
+
 MIN_OPTIONS = 2
 # The first line of every comment the fleet posts with `needs-human` starts with this and names the owner's action
 # (consumer/decision.py: action_line()). Readers of a comment's opening skip it (strip_action()), so comments
@@ -48,7 +50,7 @@ class DecisionOptions(NamedTuple):
 def parse_decision_options(text: str) -> DecisionOptions | None:
     if not text:
         return None
-    headers = list(_OPTION_HEADER.finditer(text))
+    headers = fences.headers(_OPTION_HEADER, text)
     if not MIN_OPTIONS <= len(headers) <= MAX_OPTIONS:
         return None
     decision_match = _DECISION_LINE.search(text[: headers[0].start()])

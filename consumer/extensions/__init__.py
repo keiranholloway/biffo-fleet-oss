@@ -8,6 +8,7 @@ which fold the hooks of every ENABLED extension and, with none enabled, return t
 Hooks:
   - issue classifiers:        classify_issue, wait_before_implement, run_classified, after_classified_run,
                               triage_bounce
+  - closing by code:          close_condition
   - wait-reason providers:    wait_reason, post_merge_met, filter_unmet, wait_note, on_upstream_wait_met,
                               never_deploys, delivery_route, check_pass_repo
   - ownership-guard routing:  route_owned_paths, route_refused_pr
@@ -66,6 +67,12 @@ class Extension:
 
     def triage_bounce(self, repo: str, number: int, body: str, ask: str, full_text: str) -> str | None:
         """An outcome string when a NOT_READY issue is sent back to its source, else None."""
+        return None
+
+    # --- closing by code
+    def close_condition(self, repo: str, title: str, body: str) -> str | None:
+        """What was read, when code can see the issue's condition is met; None when it is not met, cannot be read or
+        is not this extension's to judge (close_by_code.close_if_met())."""
         return None
 
     # --- wait-reason providers
@@ -186,6 +193,11 @@ def after_classified_run(kind: str | None, repo: str, number: int, token, full_t
 
 def triage_bounce(repo: str, number: int, body: str, ask: str, full_text: str) -> str | None:
     return _first("triage_bounce", repo, number, body, ask, full_text)
+
+
+# --- closing by code
+def close_condition(repo: str, title: str, body: str) -> str | None:
+    return _first("close_condition", repo, title, body)
 
 
 # --- wait-reason providers

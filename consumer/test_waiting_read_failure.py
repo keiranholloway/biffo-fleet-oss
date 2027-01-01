@@ -459,7 +459,7 @@ class ReleasedPrKeepsItsWaitTest(Base):
         self.labels = {waiting.STATE_WAITING}
         pool.clear_deferred()
         self.addCleanup(pool.clear_deferred)
-        self.patched("consumer.waiting.prs_waiting_on_check_suite", return_value=[2])
+        self.patched("consumer.waiting.prs_waiting_on_check_suite", return_value=[(2, True)])
         self.patched("consumer.waiting.transition", side_effect=self.move)
         self.patched("consumer.lease.held_since", return_value=None)
         self.patched("consumer.poll.fetch_pr", return_value={"state": "OPEN", "headRefOid": self.SHA, "title": "t"})
@@ -653,7 +653,7 @@ class WokenSpentWaitTest(Base):
         self.closer = self.patched("consumer.closure.recheck_closure", side_effect=self.fail_unread)
         self.reads_failing_after = 1
 
-    def fail_unread(self, *args):
+    def fail_unread(self, *args, **kwargs):
         self.fake.fail_first = self.reads_failing_after
         escalate.fail(ITEM, "closer", "ERROR", "it broke")
 

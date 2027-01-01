@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer import closure, escalate, precondition, waiting
 from consumer._testing import row_comments
 from consumer.test_precondition import Base
@@ -113,7 +114,7 @@ class SpentBudgetTest(unittest.TestCase):
                 patch("consumer.waiting.current_issue_labels", return_value={"waiting"}), \
                 patch("consumer.closure.recheck_closure", return_value="CLOSE") as closer:
             out = waiting.wake_spent_waits(R, exclude=6)
-        closer.assert_called_once_with(R, 5)
+        closer.assert_called_once_with(R, 5, trigger=run_item.TIMED_RECHECK)
         self.assertNotIn("stall", write.call_args.kwargs)
         self.assertEqual(len(out), 1)
 

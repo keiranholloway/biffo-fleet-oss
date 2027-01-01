@@ -118,6 +118,28 @@ class TokenTest(unittest.TestCase):
             "contents": "read", "issues": "read", "pull_requests": "read", "actions": "read", "metadata": "read",
             "checks": "read", "statuses": "read"}})
 
+    def test_opted_in_extras_are_added_at_read_level_for_the_repo_and_its_owner(self):
+        extras = {"Example-Org": ("deployments",), "example-org/example-platform": ("vulnerability_alerts",)}
+        with patch.object(gh_app, "READONLY_EXTRA_PERMISSIONS", extras):
+            gh_app.readonly_installation_token("example-org/example-platform")
+            gh_app.readonly_installation_token("example-org/other")
+        first, second = (c[2]["permissions"] for c in self.calls)
+        self.assertEqual(first, {**gh_app.READONLY_PERMISSIONS,
+                                 "deployments": "read", "vulnerability_alerts": "read"})
+        self.assertEqual(second, {**gh_app.READONLY_PERMISSIONS, "deployments": "read"})
+
+    def test_owner_only_and_public_read_tokens_take_no_repo_extras_and_are_cached_apart(self):
+        extras = {"example-org/a": ("vulnerability_alerts",)}
+        with patch.object(gh_app, "READONLY_EXTRA_PERMISSIONS", extras):
+            plain = gh_app.readonly_installation_token("example-org/a", permissions_for="example-org")
+            full = gh_app.readonly_installation_token("example-org/a")
+        self.assertNotEqual(plain, full)
+        self.assertNotIn("vulnerability_alerts", self.calls[0][2]["permissions"])
+        with patch.object(gh_app, "READONLY_EXTRA_PERMISSIONS", {"example-org": ("pages",)}), \
+                patch.object(gh_app, "installations", return_value={"example-org": 1}):
+            gh_app.public_read_token()
+        self.assertEqual(self.calls[-1][2]["permissions"], gh_app.READONLY_PERMISSIONS)
+
     def test_readonly_cached_per_repo_and_separate_from_full(self):
         gh_app.readonly_installation_token("example-owner/a")
         gh_app.readonly_installation_token("example-owner/a")
@@ -178,6 +200,38 @@ class PermissionCheckTest(unittest.TestCase):
         result = doctor.check_app_permissions(SimpleNamespace(installation_permissions=lambda: {"acme": granted}))
         self.assertEqual(result.status, doctor.FAIL)
         self.assertIn("security_events:read", result.detail)
+
+
+class ExtraPermissionsConfigTest(unittest.TestCase):
+    def _cfg(self, table):
+        return config.from_dict({"agents": {"readonly_extra_permissions": table}})
+
+    def test_default_is_empty_and_valid_entries_load(self):
+        self.assertEqual(config.from_dict({}).readonly_extra_permissions, {})
+        cfg = self._cfg({"acme/app": ["vulnerability_alerts"]})
+        self.assertEqual(cfg.readonly_extra_permissions, {"acme/app": ("vulnerability_alerts",)})
+
+    def test_unsupported_names_levels_keys_and_types_are_refused(self):
+        for table in ({"acme": ["secrets"]}, {"acme": ["contents:write"]}, {"acme": "pages"},
+                      {"a/b/c": ["pages"]}, {"acme/": ["pages"]}):
+            with self.subTest(table=table), self.assertRaises(config.ConfigError):
+                self._cfg(table)
+
+    def test_doctor_lists_extras_and_flags_ungranted_ones(self):
+        cfg = self._cfg({"Acme/app": ["vulnerability_alerts"]})
+
+        def check(installs):
+            return doctor.check_readonly_extra_permissions(
+                SimpleNamespace(installation_permissions=lambda: installs), cfg)
+
+        ok = check({"acme": {"vulnerability_alerts": "read"}})
+        self.assertEqual(ok.status, doctor.OK)
+        self.assertIn("Acme/app: vulnerability_alerts", ok.detail)
+        for installs in ({"acme": {"issues": "read"}}, {"other": {}}):
+            bad = check(installs)
+            self.assertEqual(bad.status, doctor.FAIL)
+            self.assertIn("Configuration error", bad.detail)
+        self.assertIsNone(doctor.check_readonly_extra_permissions(None, config.from_dict({})))
 
 
 class MintFailureTest(_KeyCase):

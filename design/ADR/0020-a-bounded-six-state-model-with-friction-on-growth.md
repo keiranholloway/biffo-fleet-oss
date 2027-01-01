@@ -527,7 +527,7 @@ state has defined exits, so none of S1–S10 can occur.
 | `DONE` | closed | none |
 
 Capacity is not a state. An item whose repo is at its build cap, or that is held back by host
-pressure such as `/tmp` filling up, stays `READY`.
+pressure such as a disk filling up, stays `READY`.
 
 How ADR-0019's seven states map onto these six:
 

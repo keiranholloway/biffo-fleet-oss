@@ -38,6 +38,7 @@ GITHUB = "https://github.com"
 API = "https://api.github.com"
 DEFAULT_PORT = 8765
 WAIT_SECONDS = 600
+CONNECTION_SECONDS = 10  # a connection that sends no request is dropped after this
 
 
 class InitError(RuntimeError):
@@ -86,6 +87,8 @@ def wait_for_code(manifest: dict, post_url: str, state: str, port: int, timeout:
     page = start_page(manifest, post_url).encode()
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = CONNECTION_SECONDS
+
         def log_message(self, *a):  # quiet
             pass
 
@@ -109,7 +112,9 @@ def wait_for_code(manifest: dict, post_url: str, state: str, port: int, timeout:
             else:
                 self._send(200, page)
 
-    server = http.server.HTTPServer((bind, port), Handler)
+    # One thread per connection: a browser's pre-connection that sends nothing must not hold up /callback, nor the
+    # shutdown after a pasted code.
+    server = http.server.ThreadingHTTPServer((bind, port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

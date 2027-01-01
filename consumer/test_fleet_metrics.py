@@ -19,6 +19,7 @@ from consumer.transition import Item
 NOW = datetime(2026, 12, 6, 10, 30, tzinfo=UTC)
 HOUR = datetime(2026, 12, 6, 10, 0, tzinfo=UTC)
 REPO = "o/r"
+ALL_EVENT_PARTS = ["item_usage", "pauses", "runs", "stages"]  # what losing the event log names
 
 
 def at(hours_ago: float, base: datetime = NOW) -> datetime:
@@ -222,6 +223,70 @@ class UnreadableRecordTest(MetricsCase):
             self.assertFalse(fleet_events.state("a/b", 1, "issue", "ready"))
 
 
+class UnreadablePartsTest(MetricsCase):
+    def events_path(self) -> Path:
+        return self.configured.state_dir / "fleet-events"
+
+    def assert_built(self, unreadable: list[str], skipped: int) -> dict:
+        doc = fleet_metrics.build(NOW)
+        self.assertEqual((doc["unreadable"], doc["skipped"]), (unreadable, skipped))
+        return doc
+
+    def record_both_logs(self):
+        fleet_events.record("run", at(1), agent="closer", outcome="verdict")
+        self.write_usage(self.usage_line(1))
+
+    def test_everything_readable(self):
+        self.record_both_logs()
+        self.assert_built([], 0)
+
+    def test_logs_that_do_not_exist_yet(self):
+        self.assert_built([], 0)
+
+    def test_single_bad_lines_in_each_log_only_add_to_skipped(self):
+        self.record_both_logs()
+        with open(self.events_path() / f"{at(1):%Y-%m-%d}.jsonl", "a") as f:
+            f.write("{not json\n[1]\n")
+        self.write_usage(self.usage_line(1), "not json at all")
+        self.assert_built([], 3)
+
+    def test_one_unreadable_day_file(self):
+        self.record_both_logs()
+        (self.events_path() / "2026-12-05.jsonl").mkdir()
+        doc = self.assert_built(ALL_EVENT_PARTS, 1)
+        self.assertEqual(self.bucket(doc, HOUR - timedelta(hours=1))["runs"]["closer"]["verdict"], 1)
+
+    def test_fleet_events_read_raising(self):
+        self.record_both_logs()
+        with patch("consumer.fleet_events.read", side_effect=OSError("no")):
+            self.assert_built(ALL_EVENT_PARTS, 1)
+
+    def test_an_event_directory_that_is_not_a_directory(self):
+        self.write_usage(self.usage_line(1))
+        self.events_path().write_text("")
+        self.assert_built(ALL_EVENT_PARTS, 1)
+
+    def test_an_event_directory_that_cannot_be_listed(self):
+        self.record_both_logs()
+        self.events_path().chmod(0)
+        self.addCleanup(self.events_path().chmod, 0o755)
+        if os.access(self.events_path(), os.R_OK):
+            self.skipTest("this user can list any directory")
+        self.assert_built(ALL_EVENT_PARTS, 1)
+
+    def test_an_unreadable_usage_log(self):
+        fleet_events.record("run", at(1), agent="closer", outcome="verdict")
+        (self.configured.state_dir / "usage.jsonl").mkdir()
+        self.assert_built(["closer_triggers", "item_usage", "usage"], 1)
+
+    def test_a_part_that_raises_names_that_part(self):
+        self.record_both_logs()
+        for name in ("runs", "pauses", "stages", "usage", "item_usage"):
+            with self.subTest(name), patch(f"consumer.fleet_metrics._{name}", side_effect=RuntimeError("no")):
+                # item costs come from the usage log, so losing `usage` loses them too
+                self.assert_built(["closer_triggers", "item_usage", "usage"] if name == "usage" else [name], 1)
+
+
 class FailedUploadTest(MetricsCase):
     """One failed upload, or one unreadable record, leaves the poller running and the next hour's file complete."""
 
@@ -419,7 +484,7 @@ class RunOutcomeTest(MetricsCase):
                 dispatch.run_bounded(args)
             except (subprocess.TimeoutExpired, pool.UsageLimited):
                 pass
-        events, _ = fleet_events.read(datetime.now(UTC))
+        events, _, _ = fleet_events.read(datetime.now(UTC))
         return [(e["agent"], e["outcome"]) for e in events if e["kind"] == "run"]
 
     def test_a_result_ending_on_a_verdict_line_is_a_verdict(self):
@@ -448,7 +513,7 @@ class RunOutcomeTest(MetricsCase):
                 patch("consumer.waiting.update_record", return_value=True):
             routed = no_verdict.after_no_verdict(item, "triage", no_verdict.NO_VERDICT_LINE, "head", lambda: None)
         self.assertEqual(routed.action, no_verdict.RETRY)
-        events, _ = fleet_events.read(datetime.now(UTC))
+        events, _, _ = fleet_events.read(datetime.now(UTC))
         self.assertEqual([(e["agent"], e["outcome"]) for e in events if e["kind"] == "run"], [("triage", "retried")])
 
 
@@ -462,7 +527,7 @@ class PauseRecordedTest(MetricsCase):
             usage_limit.github_limited("API rate limit exceeded", now)
             usage_limit.github_limited("API rate limit exceeded", now)  # same pause
             self.assertIsNotNone(usage_limit.take_resume(now + timedelta(hours=2)))
-        events, _ = fleet_events.read(now)
+        events, _, _ = fleet_events.read(now)
         self.assertEqual(sorted((e["kind"], e["reason"]) for e in events if e["kind"].startswith("pause")), [
             ("pause_end", "claude_usage_limit"), ("pause_end", "github_rate_limit"),
             ("pause_start", "claude_usage_limit"), ("pause_start", "github_rate_limit")])
@@ -478,7 +543,7 @@ class TransitionRecordedTest(MetricsCase):
         with patch("consumer.transition._write_issue", return_value=False), \
                 patch("consumer.transition._supersede_stall"):
             self.assertFalse(transition_module.transition(Item("a/b", 4), "needs-human"))
-        events, _ = fleet_events.read(datetime.now(UTC))
+        events, _, _ = fleet_events.read(datetime.now(UTC))
         self.assertEqual([(e["repo"], e["number"], e["state"]) for e in events if e["kind"] == "state"],
                          [("a/b", 3, "waiting")])
 

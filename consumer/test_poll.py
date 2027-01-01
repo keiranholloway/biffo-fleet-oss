@@ -761,37 +761,25 @@ class DispatchIssueTriageTest(unittest.TestCase):
         mock_triage.assert_not_called()
         self.assertTrue(outcome.startswith("DEFERRED"))
 
-    @patch("consumer.poll.check_ready_for_triage")
+    @patch("consumer.poll.check_ready_for_triage", return_value="READY: labelled ready")
     @patch("consumer.poll.check_issue_closure")
-    def test_not_secretly_done_falls_through_to_triage(self, mock_secretly_done, mock_triage):
-        mock_secretly_done.return_value = "NONE: left untouched"
-        mock_triage.return_value = "READY: labelled ready"
+    def test_opened_issue_goes_to_triage_with_no_closer_run(self, mock_closer, mock_triage):
         outcome = dispatch_issue_triage("owner/repo", 5, "title", "body", "main")
-        mock_secretly_done.assert_called_once_with("owner/repo", 5, "title", "body", "main", quiet=True)
+        mock_closer.assert_not_called()
         mock_triage.assert_called_once_with("owner/repo", 5, "title", "body", "main")
         self.assertEqual(outcome, "READY: labelled ready")
 
     @patch("consumer.poll.check_ready_for_triage")
     @patch("consumer.poll.check_issue_closure")
-    def test_secretly_done_short_circuits_triage_entirely(self, mock_secretly_done, mock_triage):
-        # The owner's own framing: "if this looks done, it should just hand off to a
-        # closer, and if they independently verify, it gets closed -- no humans." Triage's own NOT_READY parked it at needs-human,
-        # which a closure check then skips from ever being re-checked.
-        mock_secretly_done.return_value = "CLOSE: closed, labelled closed-by-fleet"
-        outcome = dispatch_issue_triage("owner/repo", 5, "title", "body", "main")
+    def test_a_fleet_fault_or_a_report_is_still_skipped(self, mock_closer, mock_triage):
+        for predicate in ("consumer.liveness.is_liveness_issue", "consumer.usage_limit.is_login_issue",
+                          "consumer.usage_limit.is_decision_issue", "consumer.poll.is_fleet_capability_issue"):
+            with self.subTest(predicate), patch("consumer.poll._is_waiting", return_value=False), \
+                    patch(predicate, return_value=True):
+                outcome = dispatch_issue_triage("owner/repo", 5, "title", "body", "main")
+                self.assertTrue(outcome.startswith("SKIPPED"), outcome)
+        mock_closer.assert_not_called()
         mock_triage.assert_not_called()
-        self.assertEqual(outcome, "CLOSE: closed, labelled closed-by-fleet")
-
-    @patch("consumer.poll.check_ready_for_triage")
-    @patch("consumer.poll.check_issue_closure")
-    def test_close_token_with_failed_gh_call_still_short_circuits(self, mock_secretly_done, mock_triage):
-        # A CLOSE verdict was already reached and commented -- triage must never also run
-        # and post a contradicting NOT_READY/READY comment on top of it, even if the
-        # actual `gh issue close` call itself failed.
-        mock_secretly_done.return_value = "CLOSE: verdict reached but gh issue close FAILED, left open"
-        outcome = dispatch_issue_triage("owner/repo", 5, "title", "body", "main")
-        mock_triage.assert_not_called()
-        self.assertIn("FAILED", outcome)
 
 
 class HandleIssueMessageTest(unittest.TestCase):
@@ -967,7 +955,7 @@ class HandleCheckSuiteMessageTest(unittest.TestCase):
         patch("consumer.waiting._clear").start()
         self.state = patch("consumer.waiting.transition").start()
         self.waiting_prs = patch("consumer.waiting._open_prs_at_head",
-                                 return_value=[(7, [("check_suite", "abc1234")])]).start()
+                                 return_value=[(7, ["waiting"], {"events": [("check_suite", "abc1234")]})]).start()
 
     def test_bad_signature_is_discarded(self):
         self.assertIsNone(self.call(suite_body(), signature="sha256=wrong"))
@@ -998,13 +986,14 @@ class HandleCheckSuiteMessageTest(unittest.TestCase):
         self.redispatch.assert_not_called()
 
     def test_only_the_prs_waiting_on_that_sha_are_redispatched(self):
-        self.waiting_prs.return_value = [(1, [("check_suite", "abc1234")]), (2, [("check_suite", "def5678")]),
-                                         (3, [])]
+        self.waiting_prs.return_value = [(1, ["waiting"], {"events": [("check_suite", "abc1234")]}),
+                                         (2, ["waiting"], {"events": [("check_suite", "def5678")]}),
+                                         (3, ["waiting"], {})]
         self.call(suite_body(numbers=(1, 2, 3)))
         self.assertEqual([c.args[1] for c in self.redispatch.call_args_list], [1])
 
     def test_a_pr_waiting_on_another_item_is_not_released_by_a_check_suite(self):
-        self.waiting_prs.return_value = [(4, [])]
+        self.waiting_prs.return_value = [(4, ["waiting"], {})]
         self.assertEqual(self.call(suite_body()), [])
         self.redispatch.assert_not_called()
 

@@ -414,10 +414,107 @@ def _template_problems(workdir: Path, template_paths: list[str], env: dict | Non
     return problems
 
 
+def _entry(workdir: Path, env: dict | None, *args: str) -> str | None:
+    """`<mode> <blob>` of one path from `git ls-tree`/`git ls-files -s`, "" when it is absent there; None when git
+    fails or answers something else."""
+    r = _run(["git", *args], cwd=workdir, env=env)
+    if r.returncode != 0:
+        return None
+    fields = r.stdout.split("\t", 1)[0].split()
+    if len(fields) != 3:  # ls-tree: mode type blob; ls-files -s: mode blob stage
+        return None if fields else ""
+    return f"{fields[0]} {fields[2] if args[0] == 'ls-tree' else fields[1]}"
+
+
+def _already_in_template(workdir: Path, template_paths: list[str], env: dict | None) -> list[str]:
+    """The changed paths whose new content (or removal) is exactly what the fetched template tree (FETCH_HEAD) has:
+    there is nothing to ask the template for, a core upgrade delivers them."""
+    same = []
+    for p in template_paths:
+        ours = _entry(workdir, env, "ls-files", "-s", "--", f":(literal){p}")
+        theirs = _entry(workdir, env, "ls-tree", "FETCH_HEAD", "--", f":(literal){p}")
+        if ours is not None and ours == theirs:
+            same.append(p)
+    return same
+
+
+UPGRADE_WAIT_REASON = "Waiting on the core upgrade that delivers its template-owned changes"
+
+
+def _wait_for_core_upgrade(workdir: Path, source_repo: str, number: int, result: RoutingResult, revert: list[str],
+                           env: dict | None) -> RoutingResult:
+    """The change is (part of) a core upgrade. The instance's ownership guard accepts one only from
+    `biffo core upgrade`, which the fleet runs for the repo's core-staleness issue: the item waits on that issue
+    (or the upgrade PR already open), filed if there is none, and runs again once it closes. When this repo already
+    has the newest release no upgrade can deliver the change, so that is an error, never another wait."""
+    from consumer import waiting
+    from consumer.extensions.biffo import core_upgrade, core_wait
+    from consumer.transition import Item
+
+    ref = f"{source_repo}#{number}"
+    try:
+        head = _run(["git", "show", f"HEAD:{core_wait.BIFFO_CORE_FILE}"], cwd=workdir, env=env)
+        current = str(json.loads(head.stdout)["version"]).strip().lstrip("v")
+        current_key = core_upgrade._version_key(current)
+    except (ValueError, KeyError, TypeError):
+        result.error = f"could not read this repo's core version ({core_wait.BIFFO_CORE_FILE})"
+        result.step_failed = True
+        return result
+    latest = core_upgrade.latest_core_release()
+    if latest is None:  # not "up to date"
+        pool.defer(f"{ref}: the newest core release could not be read", pool.RecordUnread)
+    if current_key >= core_upgrade._version_key(latest):
+        result.error = (f"{', '.join(f'`{p}`' for p in result.template_paths)} match {TEMPLATE_REPO} `{TEMPLATE_BRANCH}`, "
+                        f"but this repo already has the newest core release ({latest}), so no core upgrade delivers "
+                        "them: either no release contains them yet, or this repo's copy diverged from its release")
+        return result
+    target = core_wait._core_upgrade_target(source_repo)
+    if target is None:
+        stale = core_wait._file_staleness_issue(source_repo)
+        target = stale if stale is COULD_NOT_READ or stale is None else (source_repo, stale)
+    if target is COULD_NOT_READ:
+        pool.defer(f"{ref}: its repo's open core upgrades could not be read", pool.RecordUnread)
+    if target is None:
+        result.error = f"the core-staleness issue of {source_repo} could not be filed"
+        result.step_failed = True
+        return result
+    if not waiting.wait_or_keep(Item(source_repo, number), [target], UPGRADE_WAIT_REASON):
+        result.error = f"the wait on the core upgrade {target[0]}#{target[1]} cannot be recorded"
+        result.step_failed = True
+        return result
+    _run(["gh", "issue", "comment", str(number), "--repo", source_repo, "--body",
+          f"This needs a core upgrade ({current} to {latest}), which is delivered by #{target[1]}: the fleet runs "
+          f"`biffo core upgrade` there. This issue waits on it and runs again when it closes.\n\n(via {PRODUCT_NAME})"],
+         env=env)
+    _revert_paths(workdir, revert, env)
+    result.routed = True
+    result.target_repo, result.template_issue = target
+    return result
+
+
+def _is_core_upgrade(workdir: Path, paths: list[str], env: dict | None) -> bool:
+    """Whether the diff moves the repo to another core version: the implementer ran the upgrade itself."""
+    from consumer.extensions.biffo.core_wait import BIFFO_CORE_FILE
+
+    if BIFFO_CORE_FILE not in paths:
+        return False
+    versions = []
+    for rev in ("HEAD", ""):
+        shown = _run(["git", "show", f"{rev}:{BIFFO_CORE_FILE}"], cwd=workdir, env=env)
+        try:
+            versions.append(json.loads(shown.stdout)["version"])
+        except (ValueError, KeyError, TypeError):
+            return False
+    return versions[0] != versions[1]
+
+
 def route_template_owned(workdir: Path, source_repo: str, source_issue_number: int, issue_title: str) -> RoutingResult:
     """No-op (routed=False) when the repo has no core-manifest.json or the diff has no
     template-owned path. Otherwise files/finds the upstream issue, links it, and removes
     the template-owned hunks from the working tree so only user-owned changes get committed.
+
+    A change the template already has is not filed there: it reaches the repo by a core upgrade, which the issue
+    waits on (_wait_for_core_upgrade()).
     """
     result = RoutingResult()
     if source_repo == TEMPLATE_REPO:
@@ -446,7 +543,21 @@ def route_template_owned(workdir: Path, source_repo: str, source_issue_number: i
     result.user_paths = user_paths
     if not template_paths:
         return result
+    if _is_core_upgrade(workdir, paths, env):
+        # The whole diff is dropped: anything of the item's own is built on the upgraded tree when it runs again.
+        result.template_paths, result.user_paths = template_paths, []
+        return _wait_for_core_upgrade(workdir, source_repo, source_issue_number, result, paths, env)
     problems = _template_problems(workdir, template_paths, env)
+    if problems is not None:
+        have = _already_in_template(workdir, template_paths, env)
+        if have and len(have) == len(template_paths):
+            result.template_paths = template_paths
+            return _wait_for_core_upgrade(workdir, source_repo, source_issue_number, result, template_paths, env)
+        if have:
+            # The release that carries the rest carries these too.
+            _revert_paths(workdir, have, env)
+            template_paths = [p for p in template_paths if p not in have]
+            problems = _template_problems(workdir, template_paths, env)
     unchecked = problems is None  # not "no problems": the filed text says it could not be checked
     if problems:
         result.error = "; ".join(problems)

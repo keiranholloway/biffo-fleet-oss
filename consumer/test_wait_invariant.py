@@ -3,6 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer import waiting
 from consumer.transition import Item
 
@@ -150,7 +151,7 @@ class ClearAfterTheLabelTest(unittest.TestCase):
                 patch("consumer.waiting._clear") as clear, \
                 patch("consumer.closure.recheck_closure", return_value="NONE: cut off") as closure:
             waiting.recheck(Item("o/r", 7))
-        closure.assert_called_once_with("o/r", 7)
+        closure.assert_called_once_with("o/r", 7, trigger=run_item.MET_WAIT)
         moved.assert_not_called()
         clear.assert_not_called()
 

@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer import implement, issue_state, poll, triage
 from consumer.owner_comments import OwnerInput
 from consumer.test_decision import PROPOSAL
@@ -93,7 +94,8 @@ class JudgementTest(_Harness):
                     patch("consumer.triage.check_issue_closure", return_value=closer) as full, \
                     patch("consumer.triage.post_issue_comment"):
                 out = triage.check_ready_for_triage("o/r", 5, "t", "b", "main")
-                full.assert_called_once_with("o/r", 5, "t", "b", "main", extra_evidence="looks done")
+                full.assert_called_once_with("o/r", 5, "t", "b", "main", extra_evidence="looks done",
+                                             trigger=run_item.LOOKS_DONE)
                 self.assertEqual(self.posted, [])
                 self.assertEqual(self.parked, [])
                 self.assertEqual(out, f"LOOKS_DONE: {closer}")

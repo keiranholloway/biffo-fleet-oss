@@ -194,7 +194,8 @@ class DoctorTest(_TmpCase):
             which=lambda t: f"/usr/bin/{t}", version=lambda t: f"{t} 1.0", claude_logged_in=lambda: True,
             installation_permissions=lambda: {"acme": dict(app_spec.PERMISSIONS)},
             http_status=lambda url: 200, sqs_attributes=lambda q: {},
-            repo_labels=lambda repo: set(onboard.canonical_labels()),
+            repo_labels=lambda repo: set(onboard.canonical_labels()), declared_runtimes=lambda repo: {},
+            agent_path=lambda: ("/usr/bin", "poller.service"),
             environ={"QUEUE_URL": "https://sqs.eu-west-1.amazonaws.com/1/q"})
         return doctor.Probes(**{**base, **kw})
 
@@ -210,11 +211,39 @@ class DoctorTest(_TmpCase):
     def by_name(self, results):
         return {r.name: r for r in results}
 
+    def test_a_poller_unit_that_is_not_found_is_said_and_does_not_fail_doctor(self):
+        self.write_config()
+        # no unit at all is a normal install under another supervisor; a unit without a PATH is a fault to fix
+        for why, status in (("no unit in /u runs the poller", doctor.OK), ("/u/p.service sets no PATH", doctor.WARN)):
+            got = self.by_name(doctor.run_checks(self.good_probes(
+                agent_path=lambda why=why: (None, why)), self.cfg_path))["agent-path"]
+            self.assertEqual(got.status, status, why)
+            self.assertIn(why, got.detail)
+            self.assertEqual(bool(got.fix), status == doctor.WARN)
+
     def test_everything_ok(self):
         self.write_config()
+        self.cfg_path.write_text(self.cfg_path.read_text().replace("[repos]\n", '[repos]\nfleet = "acme/fleet"\n'))
         results = doctor.run_checks(self.good_probes(), self.cfg_path)
         self.assertEqual([r for r in results if r.status != doctor.OK], [])
         self.assertIn("tool:openssl", self.by_name(results))
+        self.assertIn("acme/fleet", self.by_name(results)["fleet-repo"].detail)
+
+    def test_an_empty_fleet_repo_is_a_warning_saying_where_faults_go(self):
+        self.write_config()
+        got = self.by_name(doctor.run_checks(self.good_probes(), self.cfg_path))["fleet-repo"]
+        self.assertEqual(got.status, doctor.WARN)
+        for wanted in ("[repos] fleet is empty", "needs-human", "only written to the fleet's log"):
+            self.assertIn(wanted, got.detail)
+        self.assertIn("set [repos] fleet in config.toml", got.fix)
+
+    def test_a_warning_about_the_fleet_repo_does_not_fail_doctor(self):
+        self.write_config()
+        results = doctor.run_checks(self.good_probes(), self.cfg_path)
+        with mock.patch.object(doctor, "run_checks", return_value=results), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(doctor.main(), 0)
+        self.assertIn("[WARN] fleet-repo:", out.getvalue())
 
     def test_each_missing_prerequisite_is_reported_with_its_fix(self):
         results = doctor.run_checks(self.good_probes(

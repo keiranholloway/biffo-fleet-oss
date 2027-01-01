@@ -42,3 +42,4 @@ nav:
       - Overview: architecture/index.md
       - "ADR-0020: bounded state model": architecture/adr-0020.md
       - "ADR-0021: fleet faults and severity": architecture/adr-0021.md
+      - "ADR-0022: settling a met wait by code": architecture/adr-0022.md

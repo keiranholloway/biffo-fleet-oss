@@ -14,7 +14,7 @@ import json
 import re
 import subprocess
 
-from consumer import intake
+from consumer import capability_gap, fences, intake, review_round
 from consumer.credentials import env_for
 from consumer.filing_failure import preserve_failed_filing
 from consumer.owner_comments import fetch_raw_comments, fleet_bodies, trusted_issues
@@ -22,7 +22,7 @@ from consumer.reads import COULD_NOT_READ
 
 SCOPE_HEADER = re.compile(r"^### Remaining scope\s*$", re.MULTILINE)
 ANY_BLOCK_HEADER = re.compile(
-    r"^### (?:Remaining scope|Unrelated defect found|Confidence)\s*$", re.MULTILINE
+    r"^### (?:Remaining scope|Unrelated defect found|Confidence|Could not run tests)\s*$", re.MULTILINE
 )
 FILED_MARKER = "<!-- prosecutor-remaining-scope:filed -->"
 FORK_MARKER_RE = re.compile(r"<!-- remaining-scope-fork parent:(\S+) hash:([0-9a-f]+) -->")
@@ -131,6 +131,14 @@ def find_existing_fork(repo_full_name: str, title: str, digest: str):
     return None
 
 
+def _is_held(repo_full_name: str, number: int) -> bool:
+    """True when the issue is held for the owner. False when it cannot be read: the caller then files its own."""
+    from consumer.closure import fetch_issue
+
+    issue = fetch_issue(repo_full_name, number)
+    return issue is not None and capability_gap.is_fault_row(repo_full_name, issue)
+
+
 def is_fork_of_fork(parent_body: str, title: str, body: str, digest: str) -> bool:
     """True when the parent issue is itself a remaining-scope fork already carrying this
     same remainder text."""
@@ -180,8 +188,8 @@ def parse_scope_blocks(text: str) -> list[tuple[str, str]]:
     'VERDICT: ...' line) is its body. A block missing a title or body is dropped, never
     turned into a real issue with a blank field.
     """
-    matches = list(SCOPE_HEADER.finditer(text))
-    all_headers = [m.start() for m in ANY_BLOCK_HEADER.finditer(text)]
+    matches = fences.headers(SCOPE_HEADER, text)
+    all_headers = [m.start() for m in fences.headers(ANY_BLOCK_HEADER, text)]
     blocks: list[tuple[str, str]] = []
     for match in matches:
         start = match.end()
@@ -236,12 +244,19 @@ def filed_issue_links(repo_full_name: str, pr_number: int):
     return re.findall(r"^- (#\d+: .*)$", body, re.MULTILINE)
 
 
-def file_scope_issue(repo_full_name: str, pr_number: int, title: str, body: str, claim: str = "", parent_issue: int | None = None) -> int | None:
+def file_scope_issue(repo_full_name: str, pr_number: int, title: str, body: str, claim: str = "", parent_issue: int | None = None,
+                     held_round: bool = False) -> int | None:
     """Opens one real issue in repo_full_name, body-prefixed with provenance back to the
     PR that surfaced it. Returns None (never raises) on a failed `gh issue create` call --
-    the caller must never count a failed filing as a success.
+    the caller must never count a failed filing as a success. `held_round` says the reviewed work was itself
+    review-filed: the issue is held for the owner, and says so as created.
     """
-    prefix = f"Follow-up for the remaining scope the prosecutor found unaddressed while reviewing PR #{pr_number} (verdict SURVIVES-INCOMPLETE: the PR covers part of its original claim, not all of it)."
+    prefix = (f"{review_round.REMAINING_SENTENCE}{pr_number} (verdict SURVIVES-INCOMPLETE: the PR covers part of its "
+              "original claim, not all of it).\n"
+              f"{review_round.LATER_ROUND if held_round else review_round.FIRST_ROUND}")
+    if held_round:  # no severity is given for a remainder: Standard
+        prefix = f"{capability_gap.HELD_ROUND}Standard\n\n{capability_gap.HOW_TO_APPROVE}\n\n{prefix}"
+        title = capability_gap.fault_text(title)  # a `FLEET FAULT (...)` title could never be approved
     if claim.strip():
         quoted = "\n".join(f"> {line}" for line in claim.strip().splitlines())
         prefix += f"\n\nOriginal claim:\n\n{quoted}"
@@ -275,7 +290,8 @@ def post_filed_comment(repo_full_name: str, pr_number: int, filed: list[tuple[st
     return result.returncode == 0
 
 
-def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, full_text: str, claim: str = "", parent_issue: int | None = None) -> str:
+def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, full_text: str, claim: str = "", parent_issue: int | None = None,
+                                        sources: tuple[int, ...] = ()) -> str:
     """The whole pipeline: parse the prosecutor's own 'Remaining scope' blocks,
     file each as a real issue, comment once with links if at least one filing succeeded.
     Deliberately runs regardless of the PR's own verdict/merge decision -- a real
@@ -304,6 +320,7 @@ def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, ful
             return "the parent issue could not be read: nothing filed"
         parent_body = (parent or {}).get("body") or ""
 
+    held_round = review_round.next_is_held(repo_full_name, sources or (parent_issue,))
     filed: list[tuple[str, int]] = []
     notes: list[str] = []
     pending: list[str] = []
@@ -344,12 +361,17 @@ def dispatch_prosecutor_remaining_scope(repo_full_name: str, pr_number: int, ful
             notes.append(f"remainder {title!r}: not filed, the repo's open issues could not be read")
             unread.append(title)
             continue
+        if existing is not None and held_round and not _is_held(repo_full_name, existing):
+            existing = None  # linking to an issue free to be built would build this without approval
         if existing is not None:
             notes.append(f"remainder {title!r}: linked to existing #{existing}, not refiled")
             filed.append((title, existing))
             continue
-        issue_number = file_scope_issue(repo_full_name, pr_number, title, body, claim, parent_issue)
+        issue_number = file_scope_issue(repo_full_name, pr_number, title, body, claim, parent_issue,
+                                        **({"held_round": True} if held_round else {}))
         if issue_number is not None:
+            if held_round:
+                capability_gap.hold_fault(issue_number, repo_full_name)
             filed.append((title, issue_number))
 
     if unread:  # no filed-marker comment: the next prosecution reads again and files only what is still missing

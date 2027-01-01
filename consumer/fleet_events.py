@@ -22,6 +22,7 @@ small append.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from datetime import UTC, datetime, timedelta
@@ -138,23 +139,31 @@ def verdict_outcome(output_path: str | Path) -> str:
         return NO_VERDICT
 
 
-def read(since: datetime) -> tuple[list[dict], int]:
-    """(the events at or after `since` minus a day, in time order; the number of lines or files that could not be
-    read). One unreadable line, or file, never hides the others."""
+def read(since: datetime) -> tuple[list[dict], int, int]:
+    """(the events at or after `since` minus a day, in time order; the number of single lines that could not be read;
+    the number of failed sources: the event directory, or a whole day file). One unreadable line, or file, never
+    hides the others. A directory that does not exist yet is not a failure."""
     events: list[dict] = []
     skipped = 0
+    failed = 0
+    directory = events_dir()
     try:
-        files = sorted(events_dir().glob("*.jsonl"))
-    except OSError:
-        return [], 1
+        # not Path.glob: it returns nothing for a directory it cannot list, as if there were no events
+        files = sorted(directory / name for name in os.listdir(directory) if name.endswith(".jsonl"))
+    except FileNotFoundError:
+        return [], 0, 0
+    except OSError as e:
+        log(f"fleet-events: could not list the events: {e!r}")
+        return [], 0, 1
     first_day = (since - timedelta(days=1)).astimezone(UTC).date()
     for path in files:
         try:
             if datetime.strptime(path.stem, "%Y-%m-%d").date() < first_day:
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            skipped += 1
+        except (OSError, ValueError) as e:
+            log(f"fleet-events: could not read {path.name}: {e!r}")
+            failed += 1
             continue
         for line in text.splitlines():
             if not line.strip():
@@ -170,7 +179,7 @@ def read(since: datetime) -> tuple[list[dict], int]:
             event["_at"] = at
             events.append(event)
     events.sort(key=lambda e: e["_at"])
-    return events, skipped
+    return events, skipped, failed
 
 
 def prune(now: datetime | None = None) -> None:

@@ -37,16 +37,16 @@ def _record_time(repo: str, issue_number: int):
 
 
 def _merged_at(repo: str, issue_number: int):
-    """Latest mergedAt of a merged PR that closes the issue; None when none has merged. COULD_NOT_READ when the
+    """(latest mergedAt, its merge commit or "") of a merged PR that closes the issue; None when none has merged. COULD_NOT_READ when the
     merged PRs could not be read."""
     from consumer import waiting
 
     prs = waiting._gh_json(repo, ["pr", "list", "--repo", repo, "--state", "merged", "--search", f"#{issue_number}",
-                                  "--limit", "50", "--json", "number,title,body,mergedAt"])
+                                  "--limit", "50", "--json", "number,title,body,mergedAt,mergeCommit"])
     if not isinstance(prs, list):
         return COULD_NOT_READ
     pattern = re.compile(waiting._CLOSING_REF.format(n=issue_number), re.IGNORECASE)
-    times = [p.get("mergedAt") for p in prs if p.get("mergedAt")
+    times = [(p.get("mergedAt"), str((p.get("mergeCommit") or {}).get("oid") or "")) for p in prs if p.get("mergedAt")
              and pattern.search(f"{p.get('title') or ''}\n{p.get('body') or ''}")]
     return max(times) if times else None
 
@@ -57,36 +57,45 @@ def predates_deploy(repo: str, issue_number: int, default_branch: str):
     needs failed (the comments, the merged PRs, the workflow runs): never None, which would let the verdict stand
     over timestamps that could not be read. Never raises."""
     try:
-        from consumer import waiting
-        from consumer.deploy_gate import deploy_workflow
+        from consumer import checks, waiting
+        from consumer.deploy_gate import deploy_workflows
 
         recorded = _record_time(repo, issue_number)
         if recorded is COULD_NOT_READ:
             return COULD_NOT_READ
         if not recorded:
             return None
-        merged = _merged_at(repo, issue_number)
-        if merged is COULD_NOT_READ:
+        latest = _merged_at(repo, issue_number)
+        if latest is COULD_NOT_READ:
             return COULD_NOT_READ
-        if not merged:
+        if not latest:
             return None
-        workflow = deploy_workflow(repo)
-        if workflow is COULD_NOT_READ:
+        merged, sha = latest
+        workflows = deploy_workflows(repo)
+        if workflows is COULD_NOT_READ:
             return COULD_NOT_READ
-        if not workflow:
-            return None
-        runs = waiting._gh_json(repo, ["api", f"repos/{repo}/actions/workflows/{workflow}/runs"
-                                       f"?branch={default_branch}&status=success&per_page=50"])
-        runs = (runs or {}).get("workflow_runs") if isinstance(runs, dict) else None
-        if runs is None:
-            return COULD_NOT_READ
-        after = sorted((r.get("updated_at") or "") for r in runs if (r.get("created_at") or "") >= merged)
-        if not after:
-            return (f"the fix merged at {merged} and no successful {workflow} run has finished since, so the live "
-                    f"`[fail]` recorded at {recorded} cannot be about the fix")
-        if recorded < after[0]:
+        if len(workflows) > 1:  # the fix reaches dev through those that run for it
+            if not sha:
+                return COULD_NOT_READ
+            workflows = checks._matching_deploys(repo, sha, workflows)
+            if workflows is COULD_NOT_READ:
+                return COULD_NOT_READ
+        finished = []  # (when its first success since the merge finished, the workflow)
+        for workflow in workflows:
+            runs = waiting._gh_json(repo, ["api", f"repos/{repo}/actions/workflows/{workflow}/runs"
+                                           f"?branch={default_branch}&status=success&per_page=50"])
+            runs = (runs or {}).get("workflow_runs") if isinstance(runs, dict) else None
+            if runs is None:
+                return COULD_NOT_READ
+            after = sorted((r.get("updated_at") or "") for r in runs if (r.get("created_at") or "") >= merged)
+            if not after:
+                return (f"the fix merged at {merged} and no successful {workflow} run has finished since, so the "
+                        f"live `[fail]` recorded at {recorded} cannot be about the fix")
+            finished.append((after[0], workflow))
+        if finished and recorded < max(finished)[0]:
+            at, workflow = max(finished)
             return (f"the live `[fail]` was recorded at {recorded}, before the fix reached dev ({workflow} finished "
-                    f"at {after[0]})")
+                    f"at {at})")
         return None
     except Exception:  # noqa: BLE001 -- not "does not predate": the caller leaves the step for redelivery
         return COULD_NOT_READ

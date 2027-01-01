@@ -30,8 +30,8 @@ from datetime import datetime, timedelta, timezone
 
 import yaml
 
-from consumer import config, reads
-from consumer.credentials import env_for
+from consumer import config, fences, reads
+from consumer.credentials import env_for, gh_env
 from consumer.reads import COULD_NOT_READ
 
 DEV_REF = config.get().base_branch  # [branches] base
@@ -61,11 +61,9 @@ def parse_blocks(text: str) -> list[Dispatch]:
     """The closer's `### Dev workflow dispatch` blocks. A block missing its repo or workflow is kept with the field
     empty, so check_target() refuses it by name rather than the block vanishing."""
     out: list[Dispatch] = []
-    for match in HEADER.finditer(text or ""):
-        rest = text[match.end():]
-        end = _END.search(rest)
+    for match in fences.headers(HEADER, text or ""):
         d = Dispatch("", "")
-        for line in (rest[:end.start()] if end else rest).splitlines():
+        for line in fences.block_after(match, _END).splitlines():
             m = _FIELD.match(line.strip())
             if not m:
                 continue
@@ -86,7 +84,7 @@ def _forbidden(text: str) -> bool:
 
 
 def _run(args: list[str], repo: str, stdin: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(args, env=env_for(repo), input=stdin, capture_output=True, text=True)
+    return subprocess.run(args, env=gh_env(repo, args[1:], env_for), input=stdin, capture_output=True, text=True)
 
 
 def _api_json(repo: str, path: str):
@@ -432,18 +430,45 @@ _MAX_FILES = 300  # the compare API lists at most this many files; more means th
 _decided: dict[tuple[str, str, str], tuple[str, tuple | None, str]] = {}
 
 
-def _glob(pattern: str):
-    """GitHub's filter glob as a regex: `**` crosses `/`, `*` and `?` do not."""
-    out, i = "", 0
-    while i < len(pattern):
-        if pattern.startswith("**", i):
-            out, i = out + ".*", i + 2
-        elif pattern[i] == "*":
-            out, i = out + "[^/]*", i + 1
-        elif pattern[i] == "?":
-            out, i = out + "[^/]", i + 1
+_CHAR_CLASS = re.compile(r"\[([^\]]+)\]")
+
+
+def _char_class(body: str) -> str:
+    """The inside of a `[]` as a regex class: listed characters and `a-z` ranges, everything else literal (a
+    reversed range too, which would otherwise not compile)."""
+    out = ""
+    for low, high, char in re.findall(r"(.)-(.)|(.)", body, re.DOTALL):
+        if char:
+            out += re.escape(char)
+        elif low <= high:
+            out += f"{re.escape(low)}-{re.escape(high)}"
         else:
-            out, i = out + re.escape(pattern[i]), i + 1
+            out += re.escape(f"{low}-{high}")
+    return f"[{out}]"
+
+
+def _glob(pattern: str):
+    """GitHub's filter glob as a regex: `**` crosses `/`, `*` does not, and a `**/` path segment matches zero or
+    more directories. `[]` matches one of the listed characters or ranges, `?` zero or one and `+` one or more of
+    the preceding character, and `\\` makes the next character literal."""
+    out, i, single = "", 0, False  # single: the last part is one character, which `?` and `+` can repeat
+    while i < len(pattern):
+        repeatable = False
+        if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
+            part, step = "(?:.*/)?", 3
+        elif pattern.startswith("**", i):
+            part, step = ".*", 2
+        elif pattern[i] == "*":
+            part, step = "[^/]*", 1
+        elif pattern[i] in "?+" and single:
+            part, step = pattern[i], 1
+        elif pattern[i] == "\\" and i + 1 < len(pattern):
+            part, step, repeatable = re.escape(pattern[i + 1]), 2, True
+        elif found := _CHAR_CLASS.match(pattern, i):
+            part, step, repeatable = _char_class(found[1]), len(found[0]), True
+        else:
+            part, step, repeatable = re.escape(pattern[i]), 1, True
+        out, i, single = out + part, i + step, repeatable
     return re.compile(out + r"\Z")
 
 
@@ -651,7 +676,7 @@ def _deploy_matching_ancestor(repo: str, workflow: str, sha: str, events: dict):
     placed = _api_json(repo, f"repos/{repo}/compare/{sha}...{branch}")
     if not isinstance(placed, dict):
         return COULD_NOT_READ
-    if placed.get("status") not in ("behind", "identical"):
+    if placed.get("status") not in ("ahead", "identical"):  # the branch is ahead of a commit it contains
         return None  # not known to be on the default branch: it may be a staging or main commit
     current, _files = _first_parent_files(repo, sha)  # the commit itself is known not to match
     for _ in range(_ANCESTOR_DEPTH):

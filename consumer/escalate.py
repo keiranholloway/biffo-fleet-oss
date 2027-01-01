@@ -23,15 +23,15 @@ import hashlib
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from consumer import no_verdict
 from consumer import pool
-from consumer.capability_gap import CAPABILITY_MARKER, FLEET_REPO, file_capability_gap
+from consumer.capability_gap import CAPABILITY_MARKER, FLEET_REPO, file_capability_gap  # noqa: F401 (FLEET_REPO)
 from consumer.credentials import env_for
 from consumer.decision_options import ACTION_LEAD
-from consumer.issue_state import STATE_NEEDS_HUMAN, STATE_READY
+from consumer.issue_state import STATE_NEEDS_HUMAN
 from consumer.transition import Item
 
 GAP_TITLE_PREFIX = "FLEET FAULT (Critical): "
@@ -44,13 +44,15 @@ _MAX_IDENTITY = 110
 # went on attempts that all succeeded (budget.all_succeeded()). A diff that can never be served
 # (merge DIFF_UNSERVABLE) is a real choice, and not listed.
 BOOKKEEPING_FAULTS = {("waiting", "REFUSED"), ("pr", "NO_STATE"), ("merge", "DIFF_UNREADABLE")}
-# (agent, outcome) of a failure whose owner action is an approving review of the PR, not a choice between options:
+# (agent, outcome) of a failure whose owner action is on the PR's review, not a choice between options:
 # the action line of its comment.
 APPROVAL_ASKS = {
     ("merge", "BOUNDS_SIGN_OFF"): "approve this PR on its current head (submit an approving review); the fleet then "
                                   "merges it. An approval of an earlier head does not count.",
     ("merge", "REVIEW_REQUIRED"): "approve this PR on its current head (submit an approving review), then reply here; "
                                   "your reply makes the fleet review this PR again.",
+    ("merge", "CHANGES_REQUESTED"): "resolve the requested changes on this PR (make them, or dismiss the review if it "
+                                    "is wrong), then reply here; your reply makes the fleet review this PR again.",
 }
 _REVIEW_LEAD = "**DECISION for the owner: review needed.**"
 
@@ -107,6 +109,7 @@ class Fault:
     key: str
     done_when: str
     keep_paths: bool = False
+    former_keys: tuple[str, ...] = ()  # of a renamed `key`: an open gap filed under one is still this fault's
 
 
 FAULT_EXCEPTION = "exception"
@@ -154,8 +157,9 @@ def missing_file_fault(path, detail: str = "") -> Fault:
 
 
 def host_resource_fault(detail: str) -> Fault:
-    return Fault(FAULT_HOST_RESOURCE, detail, "/tmp space or inodes above the headroom threshold",
-                 "`/tmp` space and inode usage are both at or below the headroom threshold", keep_paths=True)
+    return Fault(FAULT_HOST_RESOURCE, detail, "work root filesystem space or inodes above the headroom threshold",
+                 "The filesystem holding the fleet work root is within the headroom limits for space and inodes",
+                 keep_paths=True, former_keys=("/tmp space or inodes above the headroom threshold",))
 
 
 def _normalise(text: str, keep_paths: bool, names_file: bool = False) -> str:
@@ -236,13 +240,17 @@ def gap_title(identity: str) -> str:
 _MAX_DETAIL = 6000
 
 
+def _identity_line(identity: str) -> str:
+    return f"Gap identity: `{identity}`"
+
+
 def _gap_body(identity: str, fault: Fault) -> str:
     detail = fault.detail.strip()[:_MAX_DETAIL] or "(no fault detail)"
     return (
         f"{CAPABILITY_MARKER}\n\n"
         f"The fleet detected an environment fault ({fault.kind}) that stops its work. This is a gap in the "
         "fleet, not a choice for the owner; items hitting it wait on this issue and are released when it closes.\n\n"
-        f"Gap identity: `{identity}`\n\n"
+        f"{_identity_line(identity)}\n\n"
         f"### Fault\n```\n{detail}\n```\n\n"
         f"### Done-when\n- [ ] {fault.done_when}"
     )
@@ -383,12 +391,9 @@ def file_fault_gap(fault: Fault, instance: str | None = None) -> int | None:
     deferral, where the message is left for redelivery): an operator alert, not item work. Returns the gap number, or None. Never raises."""
     try:
         identity = gap_identity(fault)
-        created: list[int] = []
-        gap = file_capability_gap(gap_title(identity), _gap_body(identity, fault), instance=instance,
-                                  prediction="is deferred until this closes", filed=created)
-        if gap is not None and created:
-            transition(Item(FLEET_REPO, gap), STATE_READY)
-        return gap
+        former = tuple(_identity_line(gap_identity(replace(fault, key=k))) for k in fault.former_keys)
+        return file_capability_gap(gap_title(identity), _gap_body(identity, fault), instance=instance, marker=former,
+                                   prediction="is deferred until this closes")
     except Exception as e:  # noqa: BLE001
         log(f"escalate: could not file gap for {fault.kind}: {e!r}")
         return None

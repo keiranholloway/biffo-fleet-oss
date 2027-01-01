@@ -12,11 +12,13 @@ import contextlib
 import json
 import os
 import shutil
-import sys
 import subprocess
+import sys
 import tempfile
+import unittest
 from pathlib import Path
 from unittest import mock
+from unittest.mock import patch
 
 UNMOCKED_EXIT = 97
 HARNESS_FLAG = "FLEET_TEST_HARNESS"
@@ -154,6 +156,13 @@ def labels_written(call, initial: dict | None = None) -> list[tuple]:
     with LabelRecorder(initial) as rec:
         call()
     return rec.writes
+
+
+def no_review_open_module() -> None:
+    """Called from a module's setUpModule() whose PRs have no reviews to read: decide() reads them before it merges a
+    PR or puts it to a person, and no request for changes is open."""
+    # Entered, not start()ed: a test's patch.stopall() leaves it in place.
+    unittest.enterModuleContext(patch("consumer.decide.review_rejected", return_value=False))
 
 
 def main(argv: list[str]) -> int:

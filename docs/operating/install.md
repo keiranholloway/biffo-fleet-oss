@@ -38,7 +38,9 @@ You need all of these before the quickstart. `biffo-fleet doctor` checks them fo
        **public** repo and asks you to confirm. Before this it asks "Only pick up issues with this label
        (blank = every new issue)" (see [Label-only intake](#label-only-intake)).
     4. Creates the fleet's labels, and the intake label if you named one, in the enabled repos.
-    5. Runs `doctor`. If a check fails, apply the printed fix and run `setup` again.
+    5. Runs `doctor`. If a check fails, apply the printed fix and run `setup` again. `setup` leaves
+       `[repos] fleet` empty, and `doctor` warns about it, saying where fleet faults go
+       ([Troubleshooting](troubleshooting.md#biffo-fleet-doctor)).
     6. Where systemd user services are available, offers to install the service. It writes the
        units and prints the lines that start them.
 
@@ -161,7 +163,11 @@ that object: for each hour of the last 30 days, agent runs by
 agent and outcome (verdict, no verdict, interrupted, retried), the Claude usage-limit and GitHub rate-limit pauses,
 the stages items passed (triaged, waiting started and ended, claimed, PR opened, merged, closed) and the cost and
 tokens from the usage log by agent and model, and what each issue's or PR's runs cost (`item_usage`: repo, number,
-agent, outcome, runs and cost; a run the fleet did not start for an item is left out of it). It holds nothing but repo names and issue and PR numbers, and reads
+agent, outcome, runs and cost; a run the fleet did not start for an item is left out of it), and the closer's runs and
+cost by what started them (`closer_triggers`: `after_merge`, `triage_looks_done`, `implementer_already_done`,
+`met_wait`, `timed_recheck`, `later_green_run`, `verifier`, `owner_comment`, `epic_completion`, `owner_only`,
+`deploy_diagnosis`, `broken_verdict_review`, or `unknown` for a run recorded without one). It holds nothing but repo names, issue and PR numbers
+and those fixed names, and reads
 nothing from GitHub. The state directory copy is written with or without a bucket; without one nothing is sent to S3
 and no AWS credentials are needed. A failed upload is logged (`fleet-metrics: could not publish`), tried again within
 the hour and holds nothing up; each file is built afresh, so the next one is complete.

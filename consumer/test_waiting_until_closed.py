@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer import implement, open_pr_dependency, precondition, waiting
 from consumer.owner_comments import OwnerInput
 from consumer.test_waiting import REPO, FakeGitHub, cp
@@ -181,7 +182,7 @@ class OtherWaitsTest(unittest.TestCase):
 
             gh.issues[(REPO, TARGET)]["state"] = "closed"
             waiting.recheck(Item(REPO, WAITER))
-            closer.assert_called_once_with(REPO, WAITER)
+            closer.assert_called_once_with(REPO, WAITER, trigger=run_item.MET_WAIT)
 
     def test_dropping_a_closer_edge_to_break_a_cycle_drops_its_hold_too(self):
         with github(post_merge=False) as gh, patch("consumer.closure.recheck_closure", return_value="ran"):

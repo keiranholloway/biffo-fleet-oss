@@ -345,14 +345,15 @@ def attempt(item: Item, run: Callable[[], str]) -> str:
 
 def revisit(repo: str) -> None:
     """For the check pass, over the repo's items past the cap: a gap that could not be filed is filed now, and one
-    that has closed gives its item fresh retries. The failed step itself is not run here."""
-    from consumer import waiting  # lazy: waiting imports this module
+    that has closed gives its item fresh retries. The failed step itself is not run here. A gap recorded under a
+    fleet repo that has since been removed cannot be waited on: its item is parked, as one with no gap is."""
+    from consumer import reports, waiting  # lazy: waiting imports this module
     from consumer.capability_gap import FLEET_REPO
 
     for item, entry in pending(repo):
         if not entry.spent:
             continue
-        if entry.gap is None:
+        if entry.gap is None or not reports.named(FLEET_REPO, f"reading fleet gap #{entry.gap}"):
             _wait_on_gap(item, entry)
             continue
         info = waiting.read_target((FLEET_REPO, entry.gap))
@@ -365,8 +366,6 @@ def revisit(repo: str) -> None:
 def _file(title: str, item: Item, why: str) -> int | None:
     """Finds or files the open gap issue `title`, naming the item."""
     from consumer import capability_gap
-    from consumer.issue_state import STATE_READY
-    from consumer.transition import transition
 
     ref = f"{item.repo}#{item.number}"
     body = (
@@ -377,11 +376,7 @@ def _file(title: str, item: Item, why: str) -> int | None:
         "### Done-when\n- [ ] The cause is fixed in the fleet and covered by a test. "
         "This does not require any item waiting on this issue to close or move first."
     )
-    created: list[int] = []
-    gap = capability_gap.file_capability_gap(title, body, instance=ref, filed=created)
-    if gap is not None and created:
-        transition(Item(capability_gap.FLEET_REPO, gap), STATE_READY)
-    return gap
+    return capability_gap.file_capability_gap(title, body, instance=ref)
 
 
 def _wait_on_gap(item: Item, entry: Retry) -> bool:

@@ -70,6 +70,7 @@ def closure_world(run_closer):
         patch("consumer.closure._is_epic_or_defer", return_value=False),
         patch("consumer.closure.run_closure_check", side_effect=run_closer),
         patch("consumer.closure.owner_blocks_close", return_value=None),
+        patch("consumer.closure.unanswered_owner_scope", return_value=[]),
         patch("consumer.closure.apply_label", return_value=True),
         patch("consumer.closure.post_issue_comment", return_value=True),
         patch("consumer.closure.apply_route", side_effect=lambda *a, **k: routes.append(a[:2]) or True),

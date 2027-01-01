@@ -18,7 +18,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from consumer._testing import no_decider
+from consumer import run_item
+from consumer._testing import no_decider, no_review_open_module
 from consumer import abilities, closure, decide as D, escalate, poll, routes, verify, waiting
 from consumer.owner_comments import OwnerInput
 from consumer.routes import FAILURE, ROUTES
@@ -31,6 +32,10 @@ VERIFICATION_ROUTES = (("closer", "UNVERIFIED"), ("closer", "NOT_CLOSE"), ("veri
 
 def missing(line: str) -> str:
     return f"\n\n### Missing capability\n{line}\n"
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class RouteTableTest(unittest.TestCase):
@@ -116,7 +121,7 @@ class CloserBase(FailBase):
             ("consumer.closure.cleanup", None), ("consumer.closure.checkout_pr", Path("/tmp/w")),
             ("consumer.closure.owner_input", OwnerInput([], "")), ("consumer.closure.write_dispatch_status", None),
             ("consumer.closure.default_branch_ci_evidence", ""), ("consumer.closure.fetch_pending_items", []),
-            ("consumer.closure.live_instance_gate", None), ("consumer.closure.owner_blocks_close", None),
+            ("consumer.closure.live_instance_gate", None), ("consumer.closure.owner_blocks_close", None), ("consumer.closure.unanswered_owner_scope", []),
             ("consumer.routes.finish_route", None),
             ("consumer.epic_state.current_issue_labels", set()),  # not an epic; unreadable labels now defer
         ):
@@ -278,7 +283,7 @@ class CloserNotCloseTest(CloserBase):
                 patch("consumer.waiting.transition", return_value=True), \
                 patch("consumer.closure.recheck_closure", return_value="CLOSE: closed") as rerun:
             waiting.recheck(Item(R, 5))
-        rerun.assert_called_once_with(R, 5)
+        rerun.assert_called_once_with(R, 5, trigger=run_item.MET_WAIT)
 
     def test_a_missing_ability_is_the_cause(self):
         self.close("Not applied." + missing("infra-apply: the fleet request across 3 subnets") + "VERDICT: NOT_CLOSE")

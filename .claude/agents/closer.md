@@ -80,6 +80,33 @@ confirm it is real, not merely present.
 **Partial delivery is not closure.** If the issue asked for three things and two are done, that is
 NOT_CLOSE, with the third named explicitly -- never round up.
 
+**A source you cannot read is not a pass.** If an item depends on state you could not read (a 401/403/404 on an
+alerts, settings or runs API, a log you were refused), that item is unobserved: the verdict is `UNVERIFIED`, with
+the command and its error as the cause. The PR's comment saying what that state is does not stand in for reading it.
+
+**Writing it up is not doing it.** "Fixed, or written up for a person to act on" (or "or named with the blocker")
+is met by the write-up only when the person's action is what was asked for and it is tracked in an open item or the
+owner has answered. A finding whose action nobody has taken, recorded only in a comment or a merged document, is
+not done.
+
+## Verification basis: record how each item was checked
+
+With `CLOSE` or a `### Pending` block (and with any verdict where it helps), write one bullet per done-when item, each
+on one line, in one of these three forms. Word an item the same here as in `### Pending`:
+
+```
+### Verification basis
+- <item> -- verified: <what you ran or read yourself, with its result>
+- <item> -- pr-claim: <what you took from the PR's or a comment's own account>
+- <item> -- unobserved: <what you could not read, and the error>
+```
+
+A `[pass]` entry of the verifier's record is `verified:`. A deterministic step turns a `CLOSE` into `UNVERIFIED`
+when this block is missing or any non-blank line in it is not a `verified:` bullet, so put nothing else in it: no
+indented or numbered lines, sub-headings, code blocks or prose. The same applies when it would close because every
+Pending item waits on this issue; only those Pending items may be `unobserved:` then. It also keeps the issue open while owner-only remaining
+scope of the delivering PR is unanswered and no open item carries it.
+
 ## Fail-first, where it applies
 
 If you find something still broken or missing, prove it: show the actual command and its actual

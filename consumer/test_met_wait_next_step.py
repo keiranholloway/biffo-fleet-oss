@@ -6,6 +6,7 @@ implementer) instead of re-running its closer. Only POST_MERGE_REASON had been s
 import unittest
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer import waiting
 from consumer.test_waiting import REPO, FakeGitHub
 from consumer.transition import KIND_EPIC, Item
@@ -21,7 +22,7 @@ class MetWaitRunsItsNamedStepTest(unittest.TestCase):
                 patch("consumer.pool.submit_background", side_effect=_inline), \
                 patch("consumer.closure.recheck_closure", return_value="CLOSE: closed") as closer:
             self.assertTrue(waiting.wait_on(Item(REPO, 1), [2], waiting.CLOSER_PENDING_REASON))
-        closer.assert_called_once_with("o/r", 1)
+        closer.assert_called_once_with("o/r", 1, trigger=run_item.MET_WAIT)
         self.assertNotIn(("o/r", 1, "ready"), gh.transitions)
         self.assertEqual(gh.transitions[0], ("o/r", 1, "waiting"))
 

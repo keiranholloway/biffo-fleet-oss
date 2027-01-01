@@ -57,6 +57,12 @@ class BiffoExtension(Extension):
             return "NOT_READY: bounced to source: " + template_routing.bounce(number, body, ask, full_text)
         return None
 
+    # --- closing by code
+    def close_condition(self, repo, title, body):
+        from consumer.extensions.biffo import core_upgrade
+
+        return core_upgrade.staleness_met(repo, title, body)
+
     # --- wait-reason providers
     def wait_reason(self, waiter_repo, target, info=None):
         from consumer.extensions.biffo import core_wait

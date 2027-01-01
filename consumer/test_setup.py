@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -98,6 +99,7 @@ class World:
             which=lambda t: f"/usr/bin/{t}", version=lambda t: f"{t} 1.0", claude_logged_in=lambda: self.claude,
             installation_permissions=self.installation_permissions, http_status=lambda url: 200,
             sqs_attributes=lambda q: {}, delivery_log=self.delivery_log,
+            declared_runtimes=lambda repo: {},
             repo_labels=lambda repo: self.labels.get(repo, set()), environ={})
 
     def env(self):
@@ -165,6 +167,8 @@ class FullRunTest(_Case):
         self.assertIn("WARNING: acme/public is PUBLIC", out)
         self.assertNotIn("WARNING: acme/private", out)
         self.assertIn("[OK  ] delivery-log", out)
+        self.assertIn("[WARN] fleet-repo: [repos] fleet is empty, so no fleet fault issue is filed", out)
+        self.assertIn("set [repos] fleet in config.toml", out)
         self.assertNotIn("sqs:", out)
         unit = (self.world.units / service_install.UNIT_NAME).read_text()
         for absent in ("QUEUE_URL", "AWS", "WEBHOOK_SECRET", "{{"):
@@ -257,6 +261,14 @@ class FullRunTest(_Case):
         self.assertEqual((rc, err), (0, ""), out)
         self.assertEqual(unit.read_text(), "# edited\n")
         self.assertTrue((self.world.units / service_install.SLICE_NAME).is_file())
+
+    def test_a_poller_unit_of_another_name_gets_no_second_poller(self):
+        self.world.units.mkdir(parents=True)
+        (self.world.units / "my-poller.service").write_text("[Service]\nExecStart=/venv/bin/python -m consumer.poll\n")
+        rc, out, err = self.setup_run()
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertIn("as my-poller.service; not adding another", out)
+        self.assertEqual([p.name for p in self.world.units.iterdir()], ["my-poller.service"])
 
     def test_a_failed_doctor_stops_before_the_service_and_resumes(self):
         self.world.claude = False
@@ -354,6 +366,17 @@ class SqsTest(_Case):
         rc, out, err = self.setup_run()  # the queue URL comes from the installed unit
         self.assertEqual((rc, err), (0, ""), out)
         self.assertEqual(self.snapshot(), before)
+
+    def test_a_drop_in_s_queue_url_overrides_the_unit_s(self):
+        self.world.units.mkdir(parents=True)
+        (self.world.units / service_install.UNIT_NAME).write_text("[Service]\nEnvironment=QUEUE_URL=old\n")
+        drop_ins = self.world.units / f"{service_install.UNIT_NAME}.d"
+        drop_ins.mkdir()
+        (drop_ins / "queue.conf").write_text(f"[Service]\nEnvironment=QUEUE_URL={QUEUE}\n")
+        env = dataclasses.replace(self.world.env(), ask=lambda prompt: self.fail(prompt))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("QUEUE_URL", None)
+            self.assertEqual(setup._queue_url(mock.Mock(queue_url=None), env), QUEUE)
 
     def test_missing_urls_stop_before_an_app_is_created(self):
         self.world.answers["the ingress webhook URL"] = None
@@ -456,6 +479,56 @@ class NoBrowserTest(_Case):
             t.join(10)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.codes, ["viaport1234"])
+
+    def held_open(self, port):
+        """A connection that sends no request, like a browser's pre-connection."""
+        idle = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(idle.close)
+        return idle
+
+    def test_callback_is_served_while_a_connection_is_held_open(self):
+        port, idle = _free_port(), []
+
+        def announce(_):
+            idle.append(self.held_open(port))
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/callback?code=viaport1234&state=st", timeout=5).read()
+            except OSError:
+                idle[0].close()  # or the server never shuts down and the test hangs instead of failing
+                raise
+
+        code = init_app.wait_for_code({}, "https://example.invalid/", "st", port, timeout=5, announce=announce,
+                                      open_browser=False)
+        self.assertEqual(code, "viaport1234")
+
+    def test_pasted_code_finishes_while_a_connection_is_held_open(self):
+        port, got = _free_port(), []
+
+        def paste(timeout):
+            time.sleep(0.5)  # let the server take the held connection first
+            return "abcdef123456\n"
+
+        wait = threading.Thread(daemon=True, target=lambda: got.append(init_app.wait_for_code(
+            {}, "https://example.invalid/", "st", port, announce=lambda _: self.held_open(port),
+            open_browser=False, read_paste=paste)))
+        wait.start()
+        wait.join(5)
+        self.assertEqual(got, ["abcdef123456"])
+
+    def test_a_silent_connection_is_dropped(self):
+        port, received = _free_port(), []
+
+        def announce(_):
+            idle = self.held_open(port)
+            try:
+                received.append(idle.recv(1))  # b"" once the server closes it
+            finally:
+                idle.close()
+
+        with mock.patch.object(init_app, "CONNECTION_SECONDS", 0.2), self.assertRaises(init_app.InitError):
+            init_app.wait_for_code({}, "https://example.invalid/", "st", port, timeout=0, announce=announce,
+                                   open_browser=False)
+        self.assertEqual(received, [b""])
 
     def test_parse_pasted(self):
         self.assertEqual(init_app.parse_pasted(" http://127.0.0.1:8765/callback?code=abcdefgh&state=s ", "s"),

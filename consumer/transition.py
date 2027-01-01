@@ -64,6 +64,17 @@ def _repo_has_label(repo: str, label: str) -> bool | None:
         return None
 
 
+def _warned_missing_label(repo: str, number: int, phrase: str) -> bool | None:
+    """Whether the fleet's missing-label warning holding `phrase` is already on the item; None when the comments
+    cannot be read."""
+    from consumer.owner_comments import fetch_raw_comments, fleet_bodies
+
+    comments = fetch_raw_comments(repo, number)
+    if comments is None:
+        return None
+    return any(body.startswith("⚠️") and phrase in body for body in fleet_bodies(comments))
+
+
 def _write_issue(item: Item, label: str) -> bool:
     from consumer import lease
 
@@ -74,8 +85,8 @@ def _write_issue(item: Item, label: str) -> bool:
 def _write_issue_locked(item: Item, label: str) -> bool:
     """Apply `label`, removing every other state label in one edit (unreadable labels skip the
     cleanup only). A PR is written the same way, through `gh pr edit`. A label missing afterwards
-    (absent on the repo) is escalated with a comment; a repo whose label list cannot be read gets none (the write
-    just reports failure)."""
+    (absent on the repo) is escalated with a comment, once per item and label; a repo whose label list or an item
+    whose comments cannot be read gets none (the write just reports failure)."""
     from consumer import issue_state as ist
     from consumer.bounds import enforce
 
@@ -105,11 +116,17 @@ def _write_issue_locked(item: Item, label: str) -> bool:
             ok = ist._run(args, env=env).returncode == 0
             after = _labels_of(item)
             return bool(ok and (after is None or label in after))
-        ist._run(["gh", sub, "comment", str(number), "--repo", repo, "--body",
-                  f"⚠️ {PRODUCT_NAME} tried to set state label `{label}` on this {sub} but it is not present afterwards"
-                  f" (removed: {removed}). The label most likely does not exist on this repo -- create it"
-                  f" (see the onboard_repo skill, Step 4), then re-apply. Until then this {sub} may be invisible to triage."],
-                 env=env)
+        phrase = f"tried to set state label `{label}` on this {sub} but it is not present afterwards"
+        # Failing writes are retried (every liveness scan, every start): the warning is said once.
+        warned = _warned_missing_label(repo, number, phrase)
+        if warned is None:
+            ist.log(f"issue_state: {repo}#{number} could not read the comments, no missing-label comment")
+        elif not warned:
+            ist._run(["gh", sub, "comment", str(number), "--repo", repo, "--body",
+                      f"⚠️ {PRODUCT_NAME} {phrase} (removed: {removed}). The label most likely does not exist on this "
+                      f"repo -- create it (see the onboard_repo skill, Step 4), then re-apply. Until then this {sub} "
+                      "may be invisible to triage."],
+                     env=env)
         return False
     return ok
 

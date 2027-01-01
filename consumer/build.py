@@ -29,7 +29,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from consumer import no_verdict, pool, refused_work, self_deploy
+from consumer import could_not_run, no_verdict, pool, refused_work, self_deploy
 from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import harden_agent_env, env_for
@@ -38,7 +38,7 @@ from consumer.extensions import push_env
 from consumer.dispatch import pr_owner_input_section
 from consumer.out_of_scope import OOS_BRIEF
 from consumer.precondition import BRIEF as PRECONDITION_BRIEF
-from consumer.routes import ROUTES, apply_route
+from consumer.routes import ROUTES, apply_route, finish_route, originating_issue
 from consumer.transition import Item
 from consumer.dispatch import untrack_dispatch_status, AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, cleanup, install_dependencies, post_comment, commit_failure_detail, process_failure_detail, push_failure_detail, read_result_text, write_dispatch_status, step_failed, PUSH_SETUP_FAILED
 
@@ -237,11 +237,20 @@ def _commit_and_push(workdir: Path, head_ref: str, repo_full_name: str, env: dic
     return True, "pushed"
 
 
-def _could_not_fix(repo_full_name: str, pr_number: int, detail: str) -> None:
+def _could_not_fix(repo_full_name: str, pr_number: int, detail: str, review: bool = False) -> None:
     """COULD_NOT_FIX: the fleet tried and made no progress, so the PR goes to `needs-human` (escalate.fail,
-    through the route)."""
-    apply_route("builder", "COULD_NOT_FIX", repo_full_name, pr_number,
-                cause=(detail.strip().splitlines() or ["builder could not fix"])[0], detail=detail)
+    through the route). `review`: the builder was reworking a requested change, so the person is asked to resolve the
+    review (decide.review_unresolved()) unless the builder named a condition to wait on."""
+    cause = (detail.strip().splitlines() or ["builder could not fix"])[0]
+    if not review:
+        apply_route("builder", "COULD_NOT_FIX", repo_full_name, pr_number, cause=cause, detail=detail)
+        return
+    from consumer import decide, precondition  # lazy: decide imports this module
+
+    released = originating_issue("builder", "COULD_NOT_FIX", repo_full_name, pr_number)
+    if not precondition.resolve(Item(repo_full_name, pr_number, "pr"), "builder", "COULD_NOT_FIX", cause, detail):
+        decide.review_unresolved(repo_full_name, pr_number, cause, detail)
+    finish_route("builder", "COULD_NOT_FIX", repo_full_name, pr_number, released=released)
 
 
 def _could_not_push(repo_full_name: str, pr_number: int, reason: str) -> None:
@@ -363,7 +372,8 @@ def _run_keeping_work(workdir: Path, brief: str, repo_full_name: str, pr_number:
     return value
 
 
-def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: str, findings: str, result: dict | None = None) -> str:
+def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: str, findings: str, result: dict | None = None,
+                  review: bool = False) -> str:
     """The whole pipeline: find why the PR needs a fix, dispatch a builder scoped to
     exactly that, commit and push only on a genuine FIXED verdict with a real diff.
     Pushing changes the PR's head SHA, which the existing webhook already reacts to as an
@@ -382,7 +392,8 @@ def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: 
     try:
         # Work an earlier builder run left unfinished on this same head.
         refused_work.restore(workdir, repo_full_name, pr_number, head_ref, env_for(repo_full_name), only_onto_head=True)
-        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
+        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name,
+                                              number=pr_number)
         owner_comments_text = pr_owner_input_section(repo_full_name, pr_number)
         brief = build_fix_brief(pr_title, findings, workdir, install_status, owner_comments_text)
 
@@ -392,6 +403,7 @@ def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: 
                 Item(repo_full_name, pr_number, "pr"), "builder", head,
                 lambda timeout, run: _run_keeping_work(workdir, brief, repo_full_name, pr_number, head_ref, timeout, run))
             token, full_text = settled.value
+            could_not_run.report(repo_full_name, pr_number, full_text, "builder")
             if settled.waiting:
                 if result is not None:
                     result["waiting"] = settled.waiting
@@ -436,7 +448,8 @@ def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: 
                 no_diff = token == "COULD_NOT_FIX" and _workdir_has_no_diff(workdir, head_ref, repo_full_name)
 
             if no_diff:
-                recovered = recover_no_diff(repo_full_name, pr_number)
+                # A requested change is not answered by a re-run or a base update: the person sees the reason.
+                recovered = None if review else recover_no_diff(repo_full_name, pr_number)
                 if recovered:
                     return recovered
                 # Failed again at the same head with nothing the builder can change: the person sees the real error.
@@ -447,14 +460,14 @@ def fix_broken_pr(repo_full_name: str, pr_number: int, head_ref: str, pr_title: 
                 logs = decide.ci_failure_brief(repo_full_name, pr_number)
                 if logs:
                     failure_detail = f"{failure_detail}\n{logs}"
-                _could_not_fix(repo_full_name, pr_number, failure_detail)
+                _could_not_fix(repo_full_name, pr_number, failure_detail, review)
                 return f"{failure_detail.splitlines()[0]}: not pushed, no diff and nothing to re-run"
 
             if attempt < MAX_ATTEMPTS:
                 brief = build_retry_brief(pr_title, findings, workdir, failure_detail, install_status, owner_comments_text)
                 continue
 
-            _could_not_fix(repo_full_name, pr_number, failure_detail)
+            _could_not_fix(repo_full_name, pr_number, failure_detail, review)
             return f"{failure_detail.splitlines()[0]}: not pushed, after {attempt} attempts"
     finally:
         cleanup(workdir)

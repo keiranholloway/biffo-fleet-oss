@@ -123,7 +123,7 @@ class PredatesDeployTest(unittest.TestCase):
 
         with patch("consumer.owner_comments.fetch_raw_comments", return_value=comments), \
                 patch("consumer.waiting._gh_json", side_effect=gh), \
-                patch("consumer.deploy_gate.deploy_workflow", return_value="deploy.yml"):
+                patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]):
             return fail_predates_deploy.predates_deploy(R, 5, "main")
 
     def test_record_before_the_deploy_finished(self):

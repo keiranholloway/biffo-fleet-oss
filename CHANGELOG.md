@@ -12,6 +12,185 @@ They are gathered here at release.
 
 ## [Unreleased]
 
+## [0.3.0]
+
+### Added
+
+- `fleet-metrics.json` has a top-level `unreadable` list naming the parts of the buckets (`runs`, `pauses`, `stages`,
+  `usage`, `item_usage`) that could not be read in full, so a figure the fleet could not read is not taken for zero.
+  An event directory that exists but cannot be listed is now counted as a failure instead of looking empty.
+- Each closer run's usage record says what triggered it, from a fixed set of names, and `fleet-metrics.json` totals
+  closer runs and cost by trigger (`closer_triggers`). Runs recorded before this are counted as `unknown`.
+- One issue, "Fleet held items", lists every held review finding and fleet fault across the enabled repos by
+  severity, and an owner approves several findings by replying there with their names (#1524).
+- `[agents.readonly_extra_permissions]` opts an owner or repo into extra read-only permissions on the agents'
+  token, such as `vulnerability_alerts`. Nothing is added by default. `biffo-fleet doctor` lists the ones in use and
+  fails on any the App's installation does not grant.
+- `doctor` lists agents' recent "could not run tests" reports as warnings, with the repo, cause, date and PR or issue
+  link, whether or not `[repos] fleet` is set. A line goes when that repo's smoke command next passes, or 14 days
+  after it was last reported.
+- `doctor` warns when an enabled repo's `.nvmrc`, `.python-version` or `engines.node` on its base branch names a
+  Node major or Python release the fleet's agents do not run, or one that is not installed, and says so when it
+  could not check.
+- Each poller start compares every enabled repo's declared runtimes with what the agents run and runs its
+  `[smoke.commands]` command, in the background. A failed smoke command is filed as a Critical fleet fault and a
+  runtime mismatch alone as a Standard one (only logged with no `[repos] fleet`), and the log ends with
+  `toolchain: checked N repo(s), F fault(s)`.
+- `[smoke.commands]` gives a repo a short smoke command, limited by `[smoke] timeout_seconds` (default 300). `doctor`
+  checks out the base branch, installs dependencies and runs it in the environment agents get, and fails with a
+  one-line cause: the missing shared library, a runtime mismatch, a failed install, a missing package manager, a
+  timeout, or the exit status and last output line. None is configured by default.
+- The container guide has a derived-image recipe that adds a system library and a Node major other than Debian's, says how to
+  find a missing library's package and check the image with `doctor` before using it, and explains the toolchain warnings and
+  faults. CI builds the recipe and checks the resulting image.
+- The prosecutor, builder and implementer report tests the environment stopped from running in a
+  `### Could not run tests` section (cause and command). The fleet files a Standard fault for it, one open issue per
+  repo and cause, whatever the verdict, including a prosecution that goes on to merge.
+- The disk headroom limit is configurable: `[agents] headroom_percent` (default 85), or
+  `[agents] headroom_min_free_gb` to require free space instead of a percentage. A deferral now names the
+  filesystem measured and what the operator can do; the container page says it is the data volume's.
+- An issue too large for one implementer run is split by the fleet into 2 to 6 ordered issues. The original waits for
+  them and is then checked against its own done-when. A part is never split again.
+
+### Changed
+
+- A green deploy or CI run no longer runs the closer on the same open failure issue every time. It runs once, and
+  again only when the issue or the owner's input changes, a PR referencing it merges, an item it waited on closes,
+  or nothing else would look at the issue (ADR-0024).
+- A met closer wait is closed by code, with no closer run, when the last verdict verified every other item, each
+  pending one says only what its condition checks and is read as met, and the default branch, the issue and the
+  owner's input are unchanged (ADR-0022).
+- **A red-check issue that is done is closed by code, with no closer run.** When the named check's latest completed run
+  on the default branch passed on a commit that includes the fix, the fleet closes it through the closer's gates and
+  says what it read. A cut or ambiguous check name still goes to the closer (ADR-0026).
+- **A core-staleness issue that is done is closed by code, with no closer run.** When `biffo.core.json` on the default
+  branch is at least the `Newest tag:` release the issue names, the fleet closes it after a merge, when its wait
+  clears, or on `LOOKS_DONE` / `ALREADY_DONE`, through the closer's gates, and says what it read (ADR-0025).
+- A newly opened issue goes straight to triage: the closer no longer checks first whether it is already done. One that
+  is done is still closed, through triage's `LOOKS_DONE`. Owner-only items are still checked.
+- An unrelated defect found while reviewing a pull request of the fleet's own repo is now filed held for the owner, with a severity, and is built only after an owner replies `Approve` on it (ADR-0021).
+- A repo now has at most one open "tests could not run" fault, however agents word the cause. A new cause is added to
+  it as a comment, a recorded one adds nothing, and `doctor` shows one line per repo.
+- A fleet fault issue is held for the owner: it is filed at `needs-human`, never `ready`, and no agent is dispatched
+  for it by any route. Fault issues still open and `ready` are relabelled when the poller starts, and the liveness
+  report no longer lists them as unclaimed or as stuck (ADR-0021 §7).
+- Review-filed issues get one automatic round in every repo. What a review of a review-filed issue's PR files, or
+  appends, is held for the owner (`needs-human`) until an owner replies `Approve`. Each issue records its round.
+- `doctor` warns when `[repos] fleet` is empty, and `setup`, which runs it, says where fleet faults go: an item a fault
+  stops goes to `needs-human`, and any other fault is only written to the log.
+
+### Fixed
+
+- **Ready issues no longer wait for every waiting re-check after a pause.** When a usage-limit pause ends, the `ready`
+  hand-off runs side by side with the `waiting` re-check, as at startup. The 15-minute check pass likewise runs its
+  deferred hand-offs before its re-checks, not after them.
+- **Two ADRs no longer share the number 0022.** "No closer run starts because an issue was opened" is now ADR-0023;
+  ADR-0022 is the record on settling a met wait by code. A test fails on a duplicate ADR number.
+- A met closer wait on the standard post-merge line, "CI on `main` is green for the merge commit", is now closed by
+  code when its condition is on the default branch and the delivering PR's merge commit (ADR-0022).
+- The check pass no longer has the decider write an owner checklist for a held fleet fault whose body reads as an owner
+  action, and the epic planner no longer runs on a fault by any route.
+- `Environment=` and `ExecStart=` in the poller unit and its drop-ins are now read more as systemd reads them: only
+  under `[Service]`, and with comment lines dropped before continued lines are joined, so `doctor` and smoke runs no
+  longer report a `PATH` systemd would not apply.
+- The poller unit's systemd drop-ins are now applied over it, so `doctor`, the start-up checks and smoke runs search
+  the `PATH` the poller really has, and `setup` sees a `QUEUE_URL` or `ExecStart` that a drop-in sets. A tool found
+  on that `PATH` also runs `--version` with it.
+- A "tests could not run" cause ending in a lone "." (such as `` docker is missing for `docker build .`. ``) is no
+  longer added to the fault again on each repeat.
+- In the fleet's own repo, a met wait can now be closed by code: a pending item that self-verification cannot judge, such as "CI on `main` is green for the merge commit", no longer stops the closer's checked facts being recorded (ADR-0022).
+- At start, an open fleet fault or unapproved review finding with no state label (filed by hand, or whose label write failed) is now given `needs-human` as a `ready` one is, in the fleet repo and every enabled repo, so the `needs-human` query names what the held list does.
+- The one automatic round of review-filed issues is no longer reset by splitting the work off: an epic milestone or an
+  issue the fleet filed in another repo is followed back to its source (`Part of #N`, `Filed from owner/repo#N`).
+- A poller unit with another name than `biffo-fleet-poller.service` is now found, so `doctor` and the start-up
+  checks search the agents' `PATH`, and `setup` does not add a second poller beside it. `doctor` has a new
+  `agent-path` line saying which unit the `PATH` came from or that none was found, and warning when the poller's
+  `PATH` cannot be told.
+- The runtime check compares a repo managed by `uv` (one with a `uv.lock`) with the Python `uv` would choose for it, not with `python3`, so it no longer reports a mismatch for a version `uv` has installed (#1525).
+- A state label missing on a repo now draws one warning per item and label, not one on every retry of the write (liveness scan, startup recovery, interrupted implementer). A failed label write also no longer adds a repeated comment from a parked wait, an owner-action checklist or a withdrawn decision: each is posted once the label is written.
+- The title of a failed smoke command's fleet fault no longer loses its cause to truncation: the missing library,
+  module or tool, or that it timed out, comes ahead of the repo name and the fixed wording. The install command is
+  shortened, and digits in module and command names are kept. Issues open under earlier titles are reused.
+- The fleet fault title of a failed smoke command now keeps a missing Python or Node module's name beside the repo,
+  and words other causes more briefly. A `require()` of a missing Node package no longer reports a "Require stack"
+  file path as its cause.
+- A PR waiting to have its CodeQL results read again keeps the prosecutor's `UNVERIFIED` verdict for its head,
+  as the other waits that do not depend on the verdict do. A decision that is deferred (an unreadable record, a
+  usage limit) or whose merge retry could not be recorded keeps it too. No second prosecutor session is started.
+- A failing state-label write no longer adds a false "Re-queued as `ready`" comment on every liveness scan: the release comment (liveness scan and startup), the interrupted-implementer comment and triage's EPIC comment are posted only after the label is written. The closer's gap list, which must be posted first, now says "to be re-queued".
+- A PR waiting for its review no longer runs a new prosecutor session at each re-check when its verdict is
+  `UNVERIFIED`: the verdict already given for that head is reused. The same applies to the retry of a failed merge and
+  the retry of an unreadable diff.
+- A failed release of an unheld claim no longer restarts its grace period, so with `[agents] claim_grace_minutes` above the 15-minute scan interval the liveness scan keeps reporting it instead of saying `nothing stuck`.
+- A PR whose required review has not arrived yet now waits for it and merges once it is approved, instead of going
+  straight to `needs-human`. The reviews are read again at each check pass; after `[pr.review_wait_minutes]`
+  (default 30, `0` to ask at once) with no approval, you are asked, and told that no review has arrived.
+- Work directories left by a process that no longer exists are removed when the poller starts (and hourly after an hour's grace), not after 24 hours; a disk-headroom deferral lists the largest fleet-owned entries; and dependency installs count against `FLEET_MAX_CONCURRENCY`.
+- The liveness scan now releases an in-progress issue that no run holds back to `ready`, as startup does, once it was claimed more than `[agents] claim_grace_minutes` ago (default 10), and reports it instead of saying `nothing stuck`.
+- The closer no longer closes an issue on an unobserved item: not when its `### Pending` items are all left to items that wait on the issue, nor on a `### Verification basis` line that is not a `verified:` bullet. A later owner comment now answers owner-only remaining scope only if it picks an option or states a decision.
+- The closer no longer closes an issue on items it could not observe or took from the PR's own claims (it records each done-when item's basis, and such a `CLOSE` becomes `UNVERIFIED`), nor while a `SURVIVES-INCOMPLETE` PR's owner-only remaining scope is unanswered and no open item carries it.
+- `doctor` no longer crashes when the record of "could not run tests" reports holds an unpaired surrogate; the character is shown as `?`.
+- A smoke command failure or failed install no longer quotes what the package manager or Node prints after the
+  failure (npm usage, advice and lifecycle-error lines, pnpm and yarn footers, Node stack frames and version): the
+  cause names the line that says what failed.
+- The implementer brief now says a plugin reconciles the state it seeds in Core on startup, and how to report it: an
+  absolute `status_url` in `biffo.plugin.json` and `report_reconciled()` only after every step succeeds; the shared
+  plugin host serves the endpoint. The builder brief carries the same section.
+- Workflow `branches`, `tags` and `paths` filters now read `[]`, `+`, `?` and `\` as GitHub does:
+  `v[0-9]+.*` matches `v1.2`, and `*.jsx?` matches `page.js`. Before, such a workflow could be taken as not
+  running when GitHub would start it.
+- A workflow path filter with `**/` now matches no directory as well as some, as GitHub does: `**/*.tf`
+  matches `main.tf`. Before, such a deploy could be taken as not running for a change it does run for.
+- A wait on a public repo whose owner has no App installation (an upstream dependency's release, issue or PR) is now checked, with a read-only installation token, instead of going to `needs-human` as unevaluable. Writes there are still refused.
+- A failed plugin delivery now names each vendoring instance whose deploy failed, instead of saying the deploy failed
+  in the plugin repo.
+- A plugin item whose vendoring instance's deploy failed now waits while an open `deploy-failure` issue on that
+  instance covers it, as an instance-repo item does; it is routed as a failed deploy when a failed instance has none.
+- A requested change is sent to the builder even after the head has moved on without it (a base update, a CI fix,
+  a rebase). The PR waits for the reviewer only once the builder has been sent with that review, and after 24 hours
+  without a new one the owner is asked to resolve it.
+- A PR with a `CHANGES_REQUESTED` review is sent back to the builder with the review's findings, instead of being
+  escalated to a person to approve. The verdict comment says changes are requested, and when the rework does not
+  succeed the owner is asked to resolve the review. A PR with no review yet still goes to a person, and is picked up within 15 minutes if changes are then requested.
+  A PR waiting for bounds sign-off is picked up too when changes are requested.
+- A pull request with a request for changes is no longer merged where no review is required, or put to a person on an `UNVERIFIED` verdict: the builder reworks it. A review that arrives after an ask keeps the builder attempts already spent, so a used-up budget asks you to resolve the review.
+- A split is no longer changed silently by a line inside a part's own text. An unfenced `VERDICT:` line in a part refuses the split with the reason, and a `### Part` or other block header quoted in a fenced code block starts no block. A `VERDICT:` line no longer cuts an out-of-scope blocker short.
+- A `#` comment inside a fenced code block no longer cuts off a split part, or the other blocks the fleet reads from an agent's message that end at a heading. A split with a heading that would cut a part short is refused with the reason, so it is retried.
+- A block header such as `### Part` quoted inside a fenced code block no longer splits the block around it or adds one of its own. A split whose code block fences do not pair up around a `### Part` line is refused with the reason.
+- A PR body no longer repeats the implementer's `<pr-body>` block, `### PR title` section or instances list when its
+  whole message is pasted in, and no closing keyword in a fleet PR's title or body stays live.
+- The host-resource fault is titled after the work root's filesystem, which the headroom guard measures, not `/tmp`.
+  An issue already open under the old title is reused. A deferred attempt now reads `disk headroom`, not `tmp headroom`.
+- A PR waiting on code scanning is re-checked when a check suite on its head completes, so it merges as soon as the CodeQL analysis is in instead of at the next timed check pass.
+- PRs the fleet opens follow the target repo's conventions. The commit and squash-merge subject are the PR title (not
+  `feat: implement #N`), and a title that already has a Conventional Commit prefix no longer gets a second `feat:`.
+  A repo's PR template is filled in by the implementer and used as the PR body, and a repo with a `CONTRIBUTING.md`
+  gets the title written to it. New config tables `[pr.title_format]` and `[pr.template]` override both per repo.
+- A dispatch no longer mints a read-only token for an owner with no enabled repo (such as an `[owners]` login the App is
+  not installed on), which reported a fleet fault although dispatch worked.
+- A dispatch deferred for lack of disk headroom (or a drain) no longer strands its issue: a claim held for it goes back to
+  `ready`, and a deferred hand-off is run again by the 15-minute check pass once an agent may start.
+- An intake that fails with an error (a failed clone, for one) is no longer dropped: it is recorded and run again by the
+  15-minute check pass. Any other message dropped on an error now logs the step that runs it again.
+- A package manager (`npm`, `pnpm`, `yarn`, `npx`) that is not installed where the fleet runs is now named in a fleet
+  fault comment on the issue or PR, and the work is kept and tried again, instead of an unhandled `[Errno 2]` that
+  dropped the event. The container docs have a `FROM biffo-fleet` recipe for Node, `make` and `uv`.
+- `apt-get update` no longer fails with `Release file ... is expired` in images built from the container image: its
+  Debian snapshot sources set `Check-Valid-Until: no`. The "Extra tools" recipe passes the same option to apt, so it
+  also builds on images up to 0.2.1.
+- `setup` and `init` no longer stall on the App-manifest callback when another connection to the port sends nothing, such as a browser's pre-connection; the pasted address also finishes the run then.
+- With no `[repos] fleet` set, a fleet fault on an item whose fleet record cannot be parsed now reaches `needs-human`
+  with its cause in a comment, posted once; the record is left as it is. A fault that cannot be parked has its cause
+  logged.
+- Three ordinary situations no longer land on the "own bookkeeping" fleet fault: a template change whose core upgrade
+  has nothing to deploy no longer needs a deploy run of its own; an item whose deploy failed waits for a later deploy
+  while an open `deploy-failure` issue is on it, and is routed as a failed deploy when none is; and a PR sent back after
+  its builder's fixes until the budget was spent is reported as a failing PR.
+- The search for the deploy that carries a change no longer gives up once more commits have merged after that change.
+- With the `biffo` extension, an issue whose template-owned changes are already in the template (a core upgrade under
+  any title) waits on the repo's core upgrade, instead of failing with "patch does not apply".
+- A live check run after a merge now marks its verification record "Core-side state unverified" for a plugin that reports no reconcile, and a plugin with no successful reconcile yet is waited on instead of being treated as an unreadable status.
+
 ## [0.2.1]
 
 ### Added

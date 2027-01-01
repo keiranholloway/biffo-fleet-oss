@@ -154,12 +154,12 @@ class OwnerCommentOnAnEpic(unittest.TestCase):
     def test_closer_run_defers_on_a_failed_read(self):
         self.patch("consumer.epic.closer_inputs", return_value="key")
         self.patch("consumer.closure.recheck_closure",
-                   side_effect=lambda *a: pool.defer("comments unread", pool.RecordUnread))
+                   side_effect=lambda *a, **k: pool.defer("comments unread", pool.RecordUnread))
         self.assert_delayed()
 
     def test_a_drain_is_still_released_for_the_restarted_poller(self):
         self.patch("consumer.epic.closer_inputs", return_value="key")
-        self.patch("consumer.closure.recheck_closure", side_effect=lambda *a: pool.defer("draining"))
+        self.patch("consumer.closure.recheck_closure", side_effect=lambda *a, **k: pool.defer("draining"))
         source, msg = self.deliver()
         self.assertEqual((source.delayed, source.deleted, self.kept), ([], [], [msg]))
 

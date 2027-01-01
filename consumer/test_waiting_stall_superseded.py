@@ -9,6 +9,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer._testing import no_decider
 from consumer import closure, epic, escalate, lease, no_verdict, pool, stall, waiting
 from consumer.transition import Item, transition
@@ -166,7 +167,7 @@ class LaterDecisionOnEpicTest(LaterDecisionTest):
         self.escalate_stall()
         with patch("consumer.epic.run_epic_closure", return_value="CLOSE: closed") as closer:
             out = self.release()
-        closer.assert_called_once_with("o/r", 5)
+        closer.assert_called_once_with("o/r", 5, trigger=run_item.MET_WAIT)
         self.assertTrue(out.startswith("released to the epic closer"), out)
         self.assertNotIn("ready", self.issue.labels)
         self.assertFalse(stall.escalated(self.issue.record()))
@@ -190,7 +191,7 @@ class EpicCloserNotRunTest(Case):
         self.assertNotIn("ready", self.issue.labels)
         with patch("consumer.closure.recheck_closure", return_value="CLOSE: closed") as closer:
             out = self.release()
-        closer.assert_called_once_with("o/r", 5)
+        closer.assert_called_once_with("o/r", 5, trigger=run_item.MET_WAIT)
         self.assertTrue(out.startswith("released to the epic closer"), out)
         self.assertFalse(stall.escalated(self.issue.record()))
 
@@ -229,7 +230,7 @@ class EpicCloserNotRunTest(Case):
         """recheck_closure() answering each run in turn; an outcome starting `NONE:` is a run with no verdict line."""
         left = list(outcomes)
 
-        def run(repo, number):
+        def run(repo, number, **_):
             out = left.pop(0)
             closure._WATCHED.get().cause = no_verdict.NO_VERDICT_LINE if out.startswith("NONE:") else None
             return out

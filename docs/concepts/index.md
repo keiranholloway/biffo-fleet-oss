@@ -60,6 +60,27 @@ current code. It is not a review of the diff. `CLOSE` closes the issue. `NOT_CLO
 `UNVERIFIED` send it to `needs-human`. When it finds specific gaps it files them and the issue
 returns to `ready`. Gaps that lie in another repo are filed there and the issue waits on them.
 
+A closer that finds no defect and only pending items records a wait. When it is met the closer runs
+again, unless code can settle it: its verdict verified every other item, every pending item says no more
+than its condition checks ("CI is green") and that is read as met, and the default branch, the issue and
+the owner's input are unchanged. Code then closes the issue through the closer's gates and says what it read
+([ADR-0022](../architecture/adr-0022.md)).
+
+A core-staleness issue (the `biffo` extension) is also closed by code, with no closer run, when the version
+in `biffo.core.json` on the default branch is at least the `Newest tag:` release the issue names. The same
+gates apply. The fleet tries this after a merge, when a wait clears, and before the closer on triage's
+`LOOKS_DONE` and implementer `ALREADY_DONE`. An issue that names no release goes to the closer (ADR-0025).
+
+A red-check issue (a non-required check red on a merged PR) is closed the same way, at the same four points,
+when the named check's latest completed run on the default branch passed on a commit that includes every
+merged PR referencing the issue. A name that is cut (`JS Dependency Audit (non-blocking,`) or matches more
+than one check, an issue no merged PR references, and anything unread go to the closer (ADR-0026).
+
+A green deploy or CI run also checks the open failure issues it may have cleared. It runs the closer on an issue
+once, and again only when the issue or the owner's input has changed, a PR referencing it has merged, an item it
+waited on has closed, or the issue is left in no state that anything else acts on. A run without a verdict does not
+count, and a missing or unreadable record of the last check runs the closer.
+
 ## The verifier
 
 Done-when items that can only be checked live (a deploy, a release, a running service) cannot be
@@ -76,12 +97,20 @@ issue, or `UNVERIFIED` with `HIGH` confidence on a PR that references its issue 
 post-merge step then checks what the prosecutor could not). Before merging the fleet re-reads the
 PR's head and refuses unless it is still the commit the verdict was recorded against.
 
+Issues filed from a review get one automatic round. What a review of such an issue's pull request files is
+held until an owner replies `Approve` ([ADR-0021](../architecture/adr-0021.md)).
+
+Everything held is listed in one issue, "Fleet held items", in the fleet repo (with no fleet repo, one per
+repo). An owner approves several findings at once by replying there with their names, for example
+`Approve owner/repo#1, owner/repo#2`.
+
 It also reads every open code-scanning alert the PR introduces (the App needs "Code scanning alerts:
 read"); a high or critical one sends the PR to the builder. Only GitHub's own answers that code
 scanning is not set up (not enabled, Advanced Security or Code Security required, no analysis found)
 mean there are none. After any other failed read, and on a repo that runs CodeQL while the head's
-analysis is missing, unfinished or failed, the PR goes to `waiting` and is read again. Past
-`retries.per_item` re-reads it waits on a fleet-gap issue; it is never merged unread.
+analysis is missing, unfinished or failed, the PR goes to `waiting` and is read again: when a check
+suite on its head completes, and on a timer in case that event is missed. Past `retries.per_item`
+failed timed re-reads it waits on a fleet-gap issue; it is never merged unread.
 
 It refuses, and the PR goes to `needs-human`, when:
 
@@ -100,7 +129,8 @@ conflict to the rebaser, and a check whose runner died is re-run.
 ## Concurrency
 
 The poller reads events continuously but works at most `FLEET_MAX_CONCURRENCY` agents at once
-(default 5); a full pool delays work, not the reading of events. `FLEET_MAX_IN_PROGRESS_PER_REPO`
+(default 5); a full pool delays work, not the reading of events. A dependency install before an agent
+starts takes one of the same slots. `FLEET_MAX_IN_PROGRESS_PER_REPO`
 (default 3) caps the issues in `fleet-in-progress` per repo, so one busy repo cannot take every
 slot. Each agent also has a wall-clock cap, 600 seconds by default and configurable per repo under
 `[agents.timeouts]`. A prosecutor run that ends without a verdict is retried once, with up to 900 seconds;

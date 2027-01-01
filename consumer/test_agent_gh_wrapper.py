@@ -4,9 +4,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from consumer import credentials
+from consumer import config, credentials
 
 WRAPPER = Path(__file__).resolve().parent.parent / "bin" / "agent-gh" / "gh"
 
@@ -62,7 +62,7 @@ class AgentEnvTest(unittest.TestCase):
     def test_harden_mints_readonly_token_per_owner(self):
         asked = []
 
-        def mint(repo):
+        def mint(repo, permissions_for=None):
             asked.append(repo)
             return "ro-" + repo.split("/")[0]
 
@@ -76,7 +76,7 @@ class AgentEnvTest(unittest.TestCase):
         self.assertNotIn("full", env.values())
 
     def test_failed_owner_mint_leaves_var_unset(self):
-        def mint(repo):
+        def mint(repo, permissions_for=None):
             if repo.startswith("example-org"):
                 raise credentials.gh_app.AppAuthError("boom")
             return "ro"
@@ -88,6 +88,40 @@ class AgentEnvTest(unittest.TestCase):
         self.assertNotIn("GH_TOKEN_EXAMPLE_ORG", env)
         self.assertEqual(env["GH_TOKEN"], "ro")
         filed.assert_called_once()
+
+    def test_configured_owner_login_without_an_installation_is_not_probed(self):
+        """An organisation-owned App: the [owners] login is a person the App is not installed on."""
+        cfg = config.from_dict({"owners": {"logins": ["some-person"]}, "repos": {"enabled": ["some-org/app"]}})
+        asked = []
+
+        def mint(repo, permissions_for=None):
+            asked.append(repo)
+            if credentials.owner_of(repo) != "some-org":
+                raise credentials.gh_app.AppAuthError("no installation")
+            return "ro"
+
+        with patch.object(config, "get", return_value=cfg), \
+             patch.object(credentials, "KNOWN_OWNERS", cfg.known_owners()), \
+             patch.object(credentials.gh_app, "readonly_installation_token", mint), \
+             patch.object(credentials, "_file_missing_readonly_issue") as filed, \
+             patch.object(credentials, "set_node_auth_token"):
+            env = credentials.harden_agent_env({"PATH": "/usr/bin"}, "some-org/app")
+        self.assertEqual(asked, ["some-org/app"])
+        filed.assert_not_called()
+        self.assertEqual(env["GH_TOKEN_SOME_ORG"], "ro")
+        self.assertNotIn("GH_TOKEN_SOME_PERSON", env)
+
+    def test_other_owner_is_probed_with_its_enabled_repo(self):
+        cfg = config.from_dict({"owners": {"logins": ["some-person"]},
+                                "repos": {"enabled": ["some-org/app", "other-org/lib"]}})
+        mint = MagicMock(return_value="ro")
+        with patch.object(config, "get", return_value=cfg), \
+             patch.object(credentials.gh_app, "readonly_installation_token", mint), \
+             patch.object(credentials, "set_node_auth_token"):
+            credentials.harden_agent_env({"PATH": "/usr/bin"}, "some-org/app")
+        self.assertEqual([c.args[0] for c in mint.call_args_list], ["some-org/app", "other-org/lib"])
+        # The other owner's token takes that owner's extra permissions, not those of the repo it was minted for.
+        self.assertEqual([c.kwargs["permissions_for"] for c in mint.call_args_list], [None, "other-org"])
 
     def test_agent_env_has_wrapper_first_and_clears_credential_helper(self):
         with patch.object(credentials, "env_for", return_value={"PATH": "/usr/bin:/bin", "GH_TOKEN": "t"}), \

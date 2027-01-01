@@ -5,6 +5,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer import epic, poll
 from consumer.test_poll import SECRET, attrs, sign
 
@@ -191,7 +192,7 @@ class EpicLifecycleTest(unittest.TestCase):
             # validate. Here it finds a gap: a new milestone, its condition recorded, back to waiting.
             checked = []
 
-            def closer_finds_a_gap(repo, n):
+            def closer_finds_a_gap(repo, n, **_):
                 checked.append(n)
                 return epic.file_gap_milestone(repo, n, "Epic #1 gap: pagination",
                                                "the export endpoint still lacks pagination", "The closer")
@@ -210,7 +211,7 @@ class EpicLifecycleTest(unittest.TestCase):
             self.assertEqual(len(gh.comments_with(REPO, 1, "fleet-record")), 1)  # edited in place
 
             # the gap milestone closes -> the closer checks again; this time the epic's criteria are met.
-            def closer_closes(repo, n):
+            def closer_closes(repo, n, **_):
                 from consumer.routes import CLOSED
                 from consumer.transition import Item, transition
 
@@ -237,7 +238,7 @@ class EpicLifecycleTest(unittest.TestCase):
                 closure.reset_mock()
                 gh.issues[(REPO, 1)]["labels"] = {"epic", "needs-human"}
                 owner_comment(gh, 1, "Approved")
-            closure.assert_called_once_with(REPO, 1)
+            closure.assert_called_once_with(REPO, 1, trigger=run_item.OWNER_COMMENT)
             self.assertEqual(len(gh.issues), before)  # no milestone filed twice
             self.assertEqual(len(milestones), 2)
 
@@ -251,7 +252,7 @@ class EpicLifecycleTest(unittest.TestCase):
                 self.assertIn("waiting", gh.labels(REPO, 1))
                 closure.assert_not_called()
                 human_closes(gh, second)  # the epic's last open condition
-            closure.assert_called_once_with(REPO, 1)
+            closure.assert_called_once_with(REPO, 1, trigger=run_item.EPIC_COMPLETION)
 
     def test_a_bare_approved_creates_the_milestones_and_any_other_comment_replans(self):
         with FakeGitHub({(REPO, 1): {"labels": {"epic"}}}) as gh:

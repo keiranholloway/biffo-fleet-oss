@@ -5,6 +5,7 @@ Checks never raise; an error is {"ok": False, "evidence": "error: ..."}.
 """
 from __future__ import annotations
 
+import base64
 import functools
 import json
 import os
@@ -14,7 +15,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from consumer.credentials import cloudwatch_credentials_for, env_for
+from consumer import missing_tool
+from consumer.credentials import cloudwatch_credentials_for, env_for, gh_env
 from consumer import config, event_state, intake
 from consumer.owner_comments import trusted_issues
 from consumer.reads import COULD_NOT_READ
@@ -43,7 +45,8 @@ def _since_epoch(since) -> float:
 
 
 def _gh(args: list[str], repo: str, env: dict | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120, env=env or env_for(repo))
+    return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120,
+                          env=env or gh_env(repo, args, env_for))
 
 
 def _split_ref(ref: str) -> tuple[str, str]:
@@ -492,13 +495,25 @@ def _vendoring_instances(plugin_repo: str, names: list[str]) -> tuple[list[tuple
 CORE_STATE_UNVERIFIED = "Core-side state unverified"
 
 
+# The plugin host's 503 detail until the plugin reports one (plugin_host/mount.py, _reconcile_status).
+_NOT_RECONCILED = "has not reported a successful reconcile"
+
+
 def _fetch_reconcile(url: str) -> str | None:
-    """The plugin sha its reconcile-status endpoint reports as last reconciled; None when unreadable."""
+    """The plugin sha its reconcile-status endpoint reports as last reconciled; "" when the plugin host answers that
+    there is no successful reconcile yet; None when unreadable."""
+    import urllib.error
     import urllib.request
 
     try:
         with urllib.request.urlopen(url, timeout=20) as resp:  # noqa: S310 -- URL is from the plugin's manifest
             data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace") if e.code == 503 else ""
+        except Exception:  # noqa: BLE001
+            return None
+        return "" if _NOT_RECONCILED in body else None
     except Exception:  # noqa: BLE001
         return None
     sha = str((data or {}).get("sha") or "") if isinstance(data, dict) else ""
@@ -525,6 +540,8 @@ def _core_state(repo: str, sha: str, label: str, manifest: str) -> tuple[str, st
     reported = _fetch_reconcile(url)
     if reported is None:
         return "unreadable", f"{label}: the plugin's reconcile status at {url} could not be read"
+    if not reported:  # answered, not unread: "" would otherwise prefix-match any sha below
+        return "stale", f"Core-side state has no successful reconcile reported at {url}"
     if reported.startswith(sha) or sha.startswith(reported):
         return "reconciled", f"Core-side state reconciled at {reported[:10]}"
     contained = _compare(repo, sha, reported)
@@ -551,33 +568,52 @@ def _delivered_plugin(repo: str, sha: str, label: str, manifest: str) -> dict:
     if not instances:
         return _result(True, f"{label}: no enabled instance vendors the plugin, so it is delivered at merge")
     behind, behind_instances, waiting_deploy = [], [], []
+    broken, unread, unseen = [], [], False  # every instance is read: tracked_by() needs each failed deploy
+    failed_workflows: dict[str, list[str]] = {}  # of the instances with more than one deploy workflow
     for inst, path, text in instances:
         vendored = str((json.loads(text) or {}).get("sha") or "")
         has = bool(vendored) and (vendored.startswith(sha) or sha.startswith(vendored))
         if vendored and not has:
             has = _compare(repo, sha, vendored)
             if has is None:
-                return _result(False, f"error: {label}: the comparison of {sha[:10]} with {inst}'s vendored {vendored[:10]} could not be read")
+                unread.append(f"the comparison of {sha[:10]} with {inst}'s vendored {vendored[:10]} could not be read")
+                continue
         if not has:
             behind.append(f"{inst} vendors {vendored[:10] or 'unknown'}")
             behind_instances.append(inst)
             continue
         branch = config.get().base_branch
         recorded = _last_commit_touching(inst, path, branch)
-        from consumer.deploy_gate import deploy_workflow  # lazy: deploy_gate imports closure
+        from consumer.deploy_gate import deploy_workflows  # lazy: deploy_gate imports closure
 
-        workflow = deploy_workflow(inst)
+        workflows = deploy_workflows(inst)
         if recorded is None:
-            return _result(False, f"error: {label}: the commit that recorded {inst}'s vendored copy could not be read")
-        if workflow is COULD_NOT_READ:  # not "nothing deploys there": the vendored copy is not taken as what runs
-            return _result(False, f"error: {label}: {inst}'s deploy workflows could not be read")
-        if workflow is None:
+            unread.append(f"the commit that recorded {inst}'s vendored copy could not be read")
+            continue
+        if workflows is COULD_NOT_READ:  # not "nothing deploys there": the vendored copy is not taken as what runs
+            unread.append(f"{inst}'s deploy workflows could not be read")
+            continue
+        if not workflows:
             continue  # nothing deploys there: the vendored copy is what runs
-        res = workflow_succeeded(inst, workflow, recorded)
+        if len(workflows) == 1:
+            workflow = workflows[0]
+            res = workflow_succeeded(inst, workflow, recorded)
+        else:
+            workflow = "deploys"
+            res = _judge_deploys(inst, recorded, workflows)
         if res.get("failed"):
-            return {**_result(False, f"{label}: {inst}'s deploy failed: {res['evidence']}"), "failed": True}
-        if not res["ok"]:
+            broken.append((inst, f"{inst}'s deploy failed: {res['evidence']}"))
+            if res.get("failed_workflows"):
+                failed_workflows.update(res["failed_workflows"])
+        elif not res["ok"]:
+            unseen = unseen or res.get("evidence", "").startswith("error:")  # not known to have no failed deploy
             waiting_deploy.append(f"{inst} has vendored it, its {workflow} at {recorded[:10]} has not succeeded")
+    if broken:
+        return {**_result(False, f"{label}: {'; '.join(why for _, why in broken)}"), "failed": True,
+                "failed_instances": [inst for inst, _ in broken], "unread_instances": bool(unread) or unseen,
+                "failed_workflows": failed_workflows}
+    if unread:
+        return _result(False, f"error: {label}: {'; '.join(unread)}")
     if behind:
         return _result(False, f"{label}: not delivered: {'; '.join(behind)}; {_start_resync(repo, sha, behind_instances, names)}")
     if waiting_deploy:
@@ -609,16 +645,89 @@ def _delivered_instance(repo: str, sha: str, label: str, workflow: str) -> dict:
             if ancestor is None:
                 return _result(True, f"{label}: {workflow} does not run for the change, so it is delivered at merge")
             moved = workflow_succeeded(repo, workflow, ancestor)
+            if moved.get("failed"):  # that deploy's failure is its own: this change has nothing in it
+                return _result(True, f"{label}: {workflow} does not run for the change, so it is delivered at merge "
+                                     f"(the deploy of {ancestor[:10]} before it failed)")
             return {**moved, "evidence": f"{label}: via {ancestor[:10]}: {moved['evidence']}"}
     except Exception:  # noqa: BLE001 -- cannot tell: keep the wait on the deploy
         pass
     return {**res, "evidence": f"{label}: {res['evidence']}"}
 
 
-def _delivery_path(repo: str) -> tuple[str, str]:
+def _matching_deploys(repo: str, sha: str, workflows: list[str]):
+    """Those of `workflows` that a push of `sha` to the base branch starts: by its `push` filter there, or the filter
+    of the workflow it is chained to (CI, say). Being chained to another deploy workflow does not count: that one is
+    judged itself, and what follows it (a post-deploy smoke test) has no push filter of its own. One whose match cannot be told from the filters (too many changed files to
+    list) is included, so it is waited on. One that is absent on the base branch, only planned (pull requests), only
+    dispatched or scheduled, or only ever skipped, is left out. COULD_NOT_READ when the changed files, a workflow
+    file or its triggers could not be read, or none of the workflows is on the base branch."""
+    from consumer import dev_dispatch
+    from consumer.deploy_gate import only_skips
+    from consumer.deploy_watch import is_deploy_workflow
+
+    branch = config.get().base_branch
+    parent, files = dev_dispatch._first_parent_files(repo, sha)
+    if parent is COULD_NOT_READ:
+        return COULD_NOT_READ
+    found, absent = [], 0
+    for workflow in workflows:
+        content = dev_dispatch._get_json(repo, f"repos/{repo}/contents/.github/workflows/{workflow}?ref={branch}")
+        if content is COULD_NOT_READ:
+            return COULD_NOT_READ
+        if content is None:
+            absent += 1
+            continue
+        try:
+            doc = dev_dispatch.read_workflow(base64.b64decode(content.get("content") or "").decode())
+        except (ValueError, TypeError, AttributeError):
+            doc = None
+        events = dev_dispatch.triggers(doc) if doc else None
+        if events is None:
+            return COULD_NOT_READ
+        automatic = {k: v for k, v in events.items() if k == "push"}
+        chained = events.get("workflow_run", {}).get("workflows") or []
+        upstream = [n for n in (chained if isinstance(chained, list) else [chained]) if not is_deploy_workflow(str(n))]
+        if upstream:
+            automatic["workflow_run"] = {"workflows": upstream}
+        if not automatic:
+            continue
+        answer = dev_dispatch._runs_on(repo, automatic, branch, files)
+        if answer is COULD_NOT_READ:
+            return COULD_NOT_READ
+        if answer is not False and not only_skips(repo, workflow):
+            found.append(workflow)
+    return COULD_NOT_READ if absent == len(workflows) else found
+
+
+def _judge_deploys(repo: str, sha: str, workflows: list[str]) -> dict:
+    """The delivery of `sha` in a repo with more than one deploy workflow: every one of _matching_deploys() needs a
+    successful run at it or at a later commit containing it. `failed` (with `failed_workflows`) when any of them
+    failed; else "error:" evidence when one could not be read; else not met while one has not succeeded."""
+    matching = _matching_deploys(repo, sha, workflows)
+    if matching is COULD_NOT_READ:
+        return _result(False, f"error: the changed files or the triggers of the deploy workflows of {repo} could not "
+                              "be read")
+    if not matching:
+        return _result(True, f"no deploy workflow of {repo} runs for the change, so it is delivered at merge")
+    results = [(w, workflow_succeeded(repo, w, sha)) for w in matching]
+    failed = [(w, r) for w, r in results if r.get("failed")]
+    if failed:
+        return {**_result(False, "; ".join(r["evidence"] for _, r in failed)), "failed": True,
+                "failed_workflows": {repo: [w for w, _ in failed]}}
+    for _, r in results:
+        if r.get("unevaluable"):
+            return r
+    unread = [r["evidence"] for _, r in results if r["evidence"].startswith("error:")]
+    if unread:
+        return _result(False, unread[0])
+    pending = [r["evidence"] for _, r in results if not r["ok"]]
+    return _result(not pending, "; ".join(pending or [r["evidence"] for _, r in results]))
+
+
+def _delivery_path(repo: str) -> tuple[str, str | list[str]]:
     """(path, detail): "local" (the clone), "fleet", "plugin" (the manifest text), "instance" (the deploy workflow
-    file), "none", or "error"."""
-    from consumer.deploy_gate import deploy_workflow  # lazy: deploy_gate imports closure
+    files), "none", or "error"."""
+    from consumer.deploy_gate import deploy_workflows  # lazy: deploy_gate imports closure
 
     clone = next((p for r, p in config.get().local_deploy_clones.items() if r.lower() == repo.lower()), None)
     if clone is not None:
@@ -630,10 +739,10 @@ def _delivery_path(repo: str) -> tuple[str, str]:
         return "plugin", manifest or ""
     if status == _DELIVERY_ERROR:
         return _DELIVERY_ERROR, ""
-    workflow = deploy_workflow(repo)
-    if workflow is COULD_NOT_READ:  # not "has none": nothing is "delivered at merge" over a listing it could not read
+    workflows = deploy_workflows(repo)
+    if workflows is COULD_NOT_READ:  # not "has none": nothing is "delivered at merge" over a listing it could not read
         return _DELIVERY_ERROR, "the repo's deploy workflows"
-    return ("instance", workflow) if workflow else ("none", "")
+    return ("instance", workflows) if workflows else ("none", "")
 
 
 def delivery_path(repo: str) -> str:
@@ -652,7 +761,14 @@ def delivered(repo: str, sha: str) -> dict:
     it; a plugin repo (biffo.plugin.json): every enabled instance that vendors it has a provenance sha containing it
     and a dev deploy that succeeded at or after the commit that recorded it (a resync is dispatched once per sha when one is behind and no resync issue is open);
     an instance repo (an active deploy workflow): a successful deploy at it or a later commit containing it; else
-    nothing runs it, so it is met at merge. `failed` only when the path is broken (a deploy that failed)."""
+    nothing runs it, so it is met at merge. `failed` only when the path is broken (a deploy that failed).
+
+    With one deploy workflow, a change its filter excludes waits on the deploy of the newest earlier commit it does
+    match. With more than one (an app and an infrastructure deploy, say), in an instance repo or a plugin's vendoring
+    instance, each active one whose push filter for the base branch matches the change (_matching_deploys()) needs a
+    successful run at it or a later commit containing it; a failed run of any is a failed delivery, and one that
+    does not match holds nothing up, so a change matching none is met at merge. A workflow list, filter or run that
+    cannot be read is never met."""
     label = f"delivered({repo}, {sha[:10]})"
     path, detail = _delivery_path(repo)
     if path == "local":
@@ -671,7 +787,11 @@ def delivered(repo: str, sha: str) -> dict:
     if path == "plugin":
         return _delivered_plugin(repo, sha, label, detail)
     if path == "instance":
-        return _delivered_instance(repo, sha, label, detail)
+        if len(detail) == 1:
+            return _delivered_instance(repo, sha, label, detail[0])
+        res = _judge_deploys(repo, sha, detail)
+        error = res["evidence"].startswith("error:")
+        return {**res, "evidence": f"error: {label}: {res['evidence'][7:]}" if error else f"{label}: {res['evidence']}"}
     if path == _DELIVERY_ERROR:
         what = detail or "the repo's root"
         return _result(False, f"error: {label}: {what} could not be read")
@@ -771,7 +891,13 @@ def release_published(repo: str, tag: str) -> dict:
 def npm_published(package: str, version: str) -> dict:
     """`package@version` is on the npm registry (a release tag can exist before its package is published)."""
     label = f"npm_published({package}, {version})"
-    out = subprocess.run(["npm", "view", f"{package}@{version}", "version"], capture_output=True, text=True, timeout=60)
+    command = ["npm", "view", f"{package}@{version}", "version"]
+    try:
+        out = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    except FileNotFoundError as e:
+        if not missing_tool.is_missing(e, command):
+            raise
+        return _result(False, f"error: {label}: `npm` is not installed where the fleet runs")
     if out.returncode == 0:
         return _result(version in (out.stdout or "").split(), f"{label}: {(out.stdout or '').strip() or 'absent'}")
     if "E404" in out.stderr or "ETARGET" in out.stderr or "notarget" in out.stderr:

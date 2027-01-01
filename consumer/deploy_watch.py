@@ -13,7 +13,8 @@ import re
 import subprocess
 from pathlib import Path
 
-from consumer import intake, no_verdict, pool, reads
+from consumer import run_item
+from consumer import fences, intake, no_verdict, pool, reads
 from consumer import config
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import agent_env_for, env_for
@@ -113,12 +114,13 @@ def run_deploy_diagnosis(workdir: Path, brief: str, repo_full_name: str, timeout
     output_path = agent_output_path("closer")
     try:
         try:
-            run = _run(
-                [sys.executable, "-m", "consumer.runner", "closer", brief, str(output_path), str(workdir)],
-                cwd=ORCHESTRATOR_HOME,
-                env=agent_env_for(repo_full_name),
-                timeout=timeout,
-            )
+            with run_item.triggered_by(run_item.DEPLOY_DIAGNOSIS):
+                run = _run(
+                    [sys.executable, "-m", "consumer.runner", "closer", brief, str(output_path), str(workdir)],
+                    cwd=ORCHESTRATOR_HOME,
+                    env=agent_env_for(repo_full_name),
+                    timeout=timeout,
+                )
         except subprocess.TimeoutExpired as e:
             log(f"deploy_watch: closer {kill_reason(e, timeout)}")
             result["cause"] = no_verdict.cause_of_kill(e)
@@ -142,7 +144,7 @@ def parse_diagnosis_block(text: str) -> tuple[str, str] | None:
     """Parses the one '### Diagnosis: <title>' block into (title, body); None if there is
     no block or it lacks a title or body. Only the first block counts.
     """
-    matches = list(DIAGNOSIS_HEADER.finditer(text))
+    matches = fences.headers(DIAGNOSIS_HEADER, text)
     if not matches:
         return None
     start = matches[0].end()
@@ -273,13 +275,14 @@ def clear_deploy_failures_on_success(repo_full_name: str, workflow_name: str, ru
                                      run_url: str, head_branch: str, default_branch: str) -> str:
     """A successful deploy run is evidence for the closure check of any open deploy-failure
     issue filed for the same workflow and branch. Other workflows/branches are left alone.
+    An issue already checked is not checked again until something changes (later_green.check()).
     """
     if not is_deploy_workflow(workflow_name):
         return f"workflow {workflow_name!r} is not a deploy workflow: skipped"
     if head_branch not in TRACKED_BRANCHES:
         return f"branch {head_branch!r} is not tracked: skipped"
 
-    from consumer.closure import check_issue_closure  # lazy: closure -> live_instances imports this module
+    from consumer import later_green  # lazy: it imports waiting, which reaches this module
 
     outcomes = []
     open_issues = open_deploy_failure_issues(repo_full_name)
@@ -301,8 +304,8 @@ def clear_deploy_failures_on_success(repo_full_name: str, workflow_name: str, ru
             "later successful deploy clears (e.g. a transient error), the issue is resolved; if the "
             "cause is one a success does not clear, do not close it on this evidence."
         )
-        outcome = check_issue_closure(repo_full_name, issue["number"], issue.get("title") or "",
-                                      body, default_branch, extra_evidence=evidence)
+        outcome = later_green.check(repo_full_name, issue["number"], issue.get("title") or "",
+                                    body, default_branch, evidence)
         outcomes.append(f"#{issue['number']}: {outcome}")
     if not outcomes:
         return "no open deploy-failure issue for this workflow and branch: nothing to do"
@@ -430,13 +433,14 @@ def already_has_open_deploy_failure_issue_lookup_failed(repo_full_name: str) -> 
 
 def clear_ci_failures_on_success(repo_full_name: str, workflow_name: str, run_id: int | str,
                                  run_url: str, head_branch: str, default_branch: str) -> str:
-    """A successful default-branch `CI` run is evidence for the closure check of the open CI failure issue."""
+    """A successful default-branch `CI` run is evidence for the closure check of the open CI failure issue, which is
+    not checked again until something changes (later_green.check())."""
     if not is_ci_workflow(workflow_name):
         return f"workflow {workflow_name!r} is not the CI workflow: skipped"
     if head_branch != default_branch:
         return f"branch {head_branch!r} is not the default branch: skipped"
 
-    from consumer.closure import check_issue_closure  # lazy: closure -> live_instances imports this module
+    from consumer import later_green  # lazy: it imports waiting, which reaches this module
 
     outcomes = []
     open_ci = open_ci_failure_issues(repo_full_name)
@@ -450,7 +454,7 @@ def clear_ci_failures_on_success(repo_full_name: str, workflow_name: str, run_id
             f"({run_url}). If this issue's diagnosis names a cause that a later green CI run clears, the "
             "issue is resolved; if the cause is one a success does not clear, do not close it on this evidence."
         )
-        outcome = check_issue_closure(repo_full_name, issue["number"], issue.get("title") or "",
-                                      issue.get("body") or "", default_branch, extra_evidence=evidence)
+        outcome = later_green.check(repo_full_name, issue["number"], issue.get("title") or "",
+                                    issue.get("body") or "", default_branch, evidence)
         outcomes.append(f"#{issue['number']}: {outcome}")
     return "; ".join(outcomes) or "no open CI failure issue: nothing to do"

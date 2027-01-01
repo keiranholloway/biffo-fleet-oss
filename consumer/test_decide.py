@@ -2,7 +2,7 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
-from consumer import gh_app
+from consumer import decide as decide_module, gh_app, pool
 from consumer._testing import no_decider
 from consumer.decide import (
     ACTION_BEHIND,
@@ -41,6 +41,18 @@ def setUpModule():
         p = patch(target, return_value=rv)
         p.start()
         _PATCHERS.append(p)
+    # A test that fakes no gh has no reviews to read before the merge: none is open there.
+    real = decide_module.review_rejected
+
+    def rejected(repo, number):
+        try:
+            return real(repo, number)
+        except (RuntimeError, pool.RecordUnread):
+            return False
+
+    p = patch("consumer.decide.review_rejected", side_effect=rejected)
+    p.start()
+    _PATCHERS.append(p)
 
 
 def tearDownModule():
@@ -213,6 +225,7 @@ class DecideSurvivesTest(unittest.TestCase):
         self.assertEqual(mock_wait.call_args.kwargs["events"], [("check_suite", SHA)])
         self.assertEqual(decision.action, ACTION_WAIT)
 
+    @patch("consumer.config.Config.review_wait_minutes_for", new=lambda cfg, repo: 0)
     @patch("consumer.waiting.find_record", new=lambda item: (None, None))
     @patch("consumer.waiting.update_record", new=lambda item, **kw: True)
     @patch("consumer.decide.open_high_severity_codeql_alerts")
@@ -221,7 +234,7 @@ class DecideSurvivesTest(unittest.TestCase):
     @patch("consumer.decide.merge_block_reason")
     @patch("consumer.decide.merge")
     @patch("consumer.decide.current_head_sha")
-    def test_a_missing_required_review_is_a_decision(
+    def test_a_missing_review_with_no_reviewer_expected_is_a_decision(
         self, mock_head, mock_merge, mock_reason, mock_write, mock_comment, mock_codeql
     ):
         mock_head.return_value = SHA
@@ -650,10 +663,9 @@ class MergeBlockReasonTest(unittest.TestCase):
 
     def test_a_missing_required_review_is_a_decision(self):
         for status in ("BLOCKED", "UNSTABLE", "CLEAN"):
-            for review in ("REVIEW_REQUIRED", "CHANGES_REQUESTED"):
-                action, reason = self._run_with_status(status, review)
-                self.assertEqual(action, ACTION_REVIEW, (status, review))
-                self.assertIn("review", reason)
+            action, reason = self._run_with_status(status, "REVIEW_REQUIRED")
+            self.assertEqual(action, ACTION_REVIEW, status)
+            self.assertIn("review", reason)
 
     def test_an_approved_pr_that_is_blocked_still_waits_on_its_checks(self):
         self.assertEqual(self._run_with_status("BLOCKED", "APPROVED")[0], ACTION_WAIT)

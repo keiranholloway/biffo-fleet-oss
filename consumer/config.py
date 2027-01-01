@@ -11,6 +11,7 @@ those values bound once at import.
 """
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -22,10 +23,19 @@ DEFAULT_CONFIG_PATH = "~/.config/biffo-fleet/config.toml"
 BUNDLED_ENABLED_REPOS = Path(__file__).resolve().parent.parent / "enabled-repos.txt"
 EVENT_SOURCES = ("sqs", "delivery-log")  # [events] source; consumer/event_source.py
 INTAKE_MAX = 50  # GitHub's limit on a label name
+# What [agents.readonly_extra_permissions] may add to an agent's read-only token (always at level "read"). Permissions
+# that hand out secret material (secrets, secret_scanning_alerts, repository_hooks, ...) are left out on purpose.
+READONLY_EXTRA_ALLOWED = frozenset({
+    "administration", "deployments", "discussions", "environments", "merge_queues", "packages", "pages",
+    "repository_projects", "security_events", "vulnerability_alerts",
+})
 # The names the intake label may not take: the fleet's own labels, current and pre-rename. Written out because the
 # modules that own them load this config at import; consumer/test_config.py keeps this equal to theirs.
 RESERVED_NAMES = frozenset({"ready", "fleet-in-progress", "fleet-v2-in-progress", "needs-human", "waiting", "epic",
                             "closed-by-fleet", "deploy-failure"})
+
+
+DEFAULT_REVIEW_WAIT_MINUTES = 30
 
 
 class ConfigError(ValueError):
@@ -68,8 +78,18 @@ class Config:
     dashboard_bucket: str = ""  # S3 bucket the poller publishes fleet-status.json to; empty = nothing is published
     # [agents]
     agent_timeouts: dict = field(default_factory=dict)
+    readonly_extra_permissions: dict = field(default_factory=dict)  # "owner" or "owner/repo" -> permission names
     heavy_hook_repos: tuple[str, ...] = ()
     max_consecutive_rebases: int = 5  # resolved rebases of one PR in a row before it waits (merge_order.py)
+    claim_grace_minutes: int = 10  # a claim with no lease holder older than this is released (liveness.py)
+    headroom_percent: float = 85  # work-root space/inode usage above this defers dispatch (tmp_hygiene.py)
+    headroom_min_free_gb: float = 0  # if set, space is judged by free GB (10^9 bytes) instead; 0 = by percent
+    # [smoke] -- repo -> a short command `doctor` and each poller start run on its base branch (consumer/smoke.py); none configured, none run
+    smoke_commands: dict = field(default_factory=dict)
+    smoke_timeout_seconds: int = 300
+    # [pr.title_format] / [pr.template] -- repo -> its PR title format and template path (consumer/pr_conventions.py)
+    pr_title_formats: dict = field(default_factory=dict)
+    pr_templates: dict = field(default_factory=dict)
     # [credentials.*]
     cloudwatch_credential_files: dict = field(default_factory=dict)
     live_test_credential_files: dict = field(default_factory=dict)
@@ -81,6 +101,8 @@ class Config:
     # [retries] -- how often a step on an item that could not be read or written is retried before the item waits on
     # a fleet gap (consumer/retry.py)
     item_retries: int = 3
+    # [pr.review_wait_minutes] -- repo -> how long a missing required review is waited for before a person is asked
+    review_wait_minutes: dict = field(default_factory=dict)
     # [branches]
     base_branch: str = "dev"
     # [extensions] -- names of the optional extensions to enable (consumer/extensions); "biffo" when [repos].template is set, else none
@@ -118,6 +140,10 @@ class Config:
     @property
     def work_root(self) -> Path:
         return self.work_dir or self.cache_dir / "work"
+
+    def review_wait_minutes_for(self, repo: str) -> int:
+        """Minutes a missing required review is waited for in `repo` (default 30; 0: no reviewer is expected)."""
+        return self.review_wait_minutes.get(repo, DEFAULT_REVIEW_WAIT_MINUTES)
 
     def enabled_repo_list(self) -> frozenset[str]:
         """The configured allow-list, read fresh when it is a file. Empty when nothing is configured and
@@ -158,6 +184,21 @@ def check_intake_label(value: str) -> str:
     if name.casefold() in RESERVED_NAMES:
         raise ConfigError(f"config: [intake] label must not be one of the fleet's own labels, got {name!r}")
     return name
+
+
+def _readonly_extras(table: dict) -> dict:
+    where = "config: [agents.readonly_extra_permissions]"
+    out = {}
+    for key in table:
+        if len(key.split("/")) > 2 or not all(key.split("/")):
+            raise ConfigError(f"{where} {key!r} must be an owner or owner/repo")
+        names = _str_list(table, key, (), "[agents.readonly_extra_permissions] ")
+        unknown = sorted(set(names) - READONLY_EXTRA_ALLOWED)
+        if unknown:
+            raise ConfigError(f"{where} {key!r} has unsupported permission(s) {', '.join(map(repr, unknown))}; "
+                              f"allowed: {', '.join(sorted(READONLY_EXTRA_ALLOWED))}")
+        out[key] = tuple(names)
+    return out
 
 
 def _table(doc: dict, *keys: str) -> dict:
@@ -204,6 +245,10 @@ def from_dict(doc: dict) -> Config:
     extensions = _table(doc, "extensions")
     events = _table(doc, "events")
     intake = _table(doc, "intake")
+    smoke = _table(doc, "smoke")
+    smoke_timeout = _typed(smoke, "timeout_seconds", int, base.smoke_timeout_seconds, "[smoke] ")
+    if smoke_timeout < 1:
+        raise ConfigError(f"config: [smoke] timeout_seconds must be 1 or more, got {smoke_timeout}")
     deploys = _table(doc, "self_deploy")
     window = _typed(deploys, "restart_window_minutes", int, base.restart_window_minutes, "[self_deploy] ")
     if window < 0:
@@ -211,6 +256,15 @@ def from_dict(doc: dict) -> Config:
     rebases = _typed(agents, "max_consecutive_rebases", int, base.max_consecutive_rebases, "[agents] ")
     if rebases < 1:
         raise ConfigError(f"config: [agents] max_consecutive_rebases must be 1 or more, got {rebases}")
+    grace = _typed(agents, "claim_grace_minutes", int, base.claim_grace_minutes, "[agents] ")
+    if grace < 1:
+        raise ConfigError(f"config: [agents] claim_grace_minutes must be 1 or more, got {grace}")
+    headroom = _typed(agents, "headroom_percent", (int, float), base.headroom_percent, "[agents] ")
+    if not 0 < headroom <= 100:  # also rejects nan
+        raise ConfigError(f"config: [agents] headroom_percent must be above 0 and at most 100, got {headroom}")
+    min_free = _typed(agents, "headroom_min_free_gb", (int, float), base.headroom_min_free_gb, "[agents] ")
+    if not (math.isfinite(min_free) and min_free >= 0):
+        raise ConfigError(f"config: [agents] headroom_min_free_gb must be 0 or more, got {min_free}")
     retries = _table(doc, "retries")
     per_item = _typed(retries, "per_item", int, base.item_retries, "[retries] ")
     if per_item < 0:
@@ -225,6 +279,9 @@ def from_dict(doc: dict) -> Config:
     work = _typed(paths, "work_dir", str, None, "[paths] ")
     timeouts = _map(doc, ("agents", "timeouts"), int)
     installations = _map(doc, ("installations",), int)
+    review_waits = _map(doc, ("pr", "review_wait_minutes"), int)
+    if any(minutes < 0 for minutes in review_waits.values()):
+        raise ConfigError("config: [pr.review_wait_minutes] values must be 0 or more")
     state = _typed(paths, "state_dir", str, None, "[paths] ")
     cache = _typed(paths, "cache_dir", str, None, "[paths] ")
     browser = _typed(paths, "browser_dir", str, None, "[paths] ")
@@ -252,13 +309,22 @@ def from_dict(doc: dict) -> Config:
         ingress_url=_typed(aws, "ingress_url", str, base.ingress_url, "[aws] "),
         dashboard_bucket=_typed(aws, "dashboard_bucket", str, base.dashboard_bucket, "[aws] "),
         agent_timeouts=timeouts,
+        readonly_extra_permissions=_readonly_extras(_map(doc, ("agents", "readonly_extra_permissions"), list)),
         heavy_hook_repos=_str_list(agents, "heavy_hook_repos", base.heavy_hook_repos, "[agents] "),
+        smoke_commands=_map(doc, ("smoke", "commands"), str),
+        smoke_timeout_seconds=smoke_timeout,
+        pr_title_formats=_map(doc, ("pr", "title_format"), str),
+        pr_templates=_map(doc, ("pr", "template"), str),
         cloudwatch_credential_files=_map(doc, ("credentials", "cloudwatch_readonly"), str, _path),
         live_test_credential_files=_map(doc, ("credentials", "live_test"), str, _path),
         live_test_ssm_prefixes=_map(doc, ("credentials", "live_test_ssm_prefixes"), str),
         packages_token_files=_map(doc, ("credentials", "packages_token"), str, _path),
         restart_window_minutes=window,
+        review_wait_minutes=review_waits,
         max_consecutive_rebases=rebases,
+        claim_grace_minutes=grace,
+        headroom_percent=headroom,
+        headroom_min_free_gb=min_free,
         item_retries=per_item,
         base_branch=_typed(branches, "base", str, base.base_branch, "[branches] "),
         extensions=_str_list(extensions, "enabled", default_extensions, "[extensions] "),

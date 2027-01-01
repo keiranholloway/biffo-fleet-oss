@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
+from consumer import run_item
 from consumer import poll, retry, waiting
 from consumer.reads import COULD_NOT_READ
 from consumer._testing import row_comments
@@ -354,7 +355,7 @@ class FailedCheckTest(unittest.TestCase):
 
     def test_a_closer_wait_whose_run_failed_reruns_the_closer(self):
         out, closer, fail = self.recheck(waiting.CLOSER_PENDING_REASON)
-        closer.assert_called_once_with("o/r", 1493)
+        closer.assert_called_once_with("o/r", 1493, trigger=run_item.MET_WAIT)
         fail.assert_not_called()
         self.assertIn("closure re-run", out)
 

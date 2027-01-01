@@ -500,6 +500,8 @@ EXEMPT = {
     "owner_comments.py:format_owner_comments_section": "formats comments filter_owner_comments() already kept",
     "approval_trailers.py:extract_trailers": "takes fetch_owner_comments() output only",
     "referenced_specs.py:format_referenced_specs_section": "formats referenced issues' bodies, not comments",
+    # trusted_comments() would drop an external reviewer's findings, which are what the builder is sent to fix.
+    "decide.py:review_feedback": "takes comments only from reviewers whose standing review passed its trust check",
 }
 REGEX_READS = {"search", "match", "fullmatch", "findall", "finditer"}
 

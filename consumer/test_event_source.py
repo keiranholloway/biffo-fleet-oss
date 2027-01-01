@@ -670,7 +670,7 @@ class DoctorTest(unittest.TestCase):
             path = Path(tmp) / "config.toml"
             path.write_text(
                 f'[app]\nid = "1"\nkey_path = "{key}"\n[owners]\nlogins = ["acme"]\n'
-                '[repos]\nenabled = ["acme/one"]\n[events]\nsource = "delivery-log"\n'
+                '[repos]\nenabled = ["acme/one"]\nfleet = "acme/fleet"\n[events]\nsource = "delivery-log"\n'
             )
             probes = doctor.Probes(
                 which=lambda t: f"/usr/bin/{t}",
@@ -682,6 +682,7 @@ class DoctorTest(unittest.TestCase):
                 repo_labels=lambda repo: set(onboard.canonical_labels()),
                 environ={},
                 delivery_log=delivery_log,
+                declared_runtimes=lambda repo: {},
             )
             with mock.patch.dict(sys.modules, {"boto3": None}):
                 return {r.name: r for r in doctor.run_checks(probes, path)}

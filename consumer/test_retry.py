@@ -347,6 +347,21 @@ class FleetFaultTest(Base):
         self.assertFalse(budget.all_succeeded([{"at": "t", "agent": "prosecutor", "outcome": "BROKEN"}]))
         self.assertFalse(budget.all_succeeded([{"at": "t", "agent": "implementer", "outcome": None}]))
         self.assertTrue(budget.all_succeeded([{"at": "t", "agent": "prosecutor", "outcome": "builder FIXED"}]))
+        self.assertTrue(budget.all_succeeded([{"at": "t", "agent": "rebaser", "outcome": "RESOLVED"}] * 2
+                                             + [{"at": "t", "agent": "builder", "outcome": "FIXED"}]))
+
+    def test_a_pr_sent_back_after_every_builder_fix_is_a_failure_not_a_fleet_fault(self):
+        attempts = [{"at": "t", "agent": "builder", "outcome": "FIXED"}] * 3
+        for agent in ("builder", "rebaser"):  # the rebaser is refused on the same spent budget
+            with self.subTest(refused=agent), patch("consumer.retry.fault") as fault, \
+                    patch("consumer.decide.current_labels", return_value=set()), \
+                    patch("consumer.waiting.find_record", return_value=(1, {})), \
+                    patch("consumer.routes.apply_route") as route:
+                budget._escalate(REPO, 2, attempts, 3, "pr", agent)
+            fault.assert_not_called()
+            self.assertEqual(route.call_args.args[:2], ("budget", "SPENT"))
+            self.assertIn("3 builder runs did not get the PR through", route.call_args.kwargs["cause"])
+        self.assertFalse(escalate.is_fleet_fault({"agent": "budget", "outcome": "SPENT"}, attempts))
 
     def test_a_refused_wait_never_offers_redesign_or_close(self):
         with patch("consumer.escalate._post") as post:

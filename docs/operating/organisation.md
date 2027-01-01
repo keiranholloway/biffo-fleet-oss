@@ -112,7 +112,8 @@ docker run -it --rm -p 127.0.0.1:8765:8765 -v biffo-fleet-data:/data biffo-fleet
    on from where it stopped.
 4. A public repo needs a `yes` to enable. Check the name first.
 
-It must end with `setup complete` and no `[FAIL]`. It adds the fleet's seven labels and the intake label to the repo.
+It must end with `setup complete` and no `[FAIL]`. A `[WARN] fleet-repo` line is expected: it says where fleet
+faults go while `[repos] fleet` is empty. It adds the fleet's seven labels and the intake label to the repo.
 
 Check the result:
 
@@ -170,11 +171,13 @@ An agent reports this to the owner; a person can use it as a checklist:
 ## Afterwards
 
 - **Check version 0.2.0 each day.** It cannot tell you about stuck items, an expired Claude login or its own faults
-  when no `[repos] fleet` is set, which is how `setup` leaves it. An item that hits one can stop without a message, and
-  the diagnosis of a failed CI or deploy run can repeat without limit, which uses your Claude allowance. Read
+  when no `[repos] fleet` is set, which is how `setup` leaves it. An item that hits one can stop without a message: one
+  whose retries are spent, or whose agent run ended twice without a verdict, never reaches `waiting` or `needs-human`.
+  The diagnosis of a failed CI or deploy run can repeat without limit, which uses your Claude allowance. Read
   `docker logs --since 24h biffo-fleet`, run `docker exec biffo-fleet biffo-fleet doctor`, and stop the container if the
-  same run keeps repeating. `liveness: scan failed ... no installation for owner ''` in the log is this problem. Later
-  versions report stuck items, a lost login and an issue or pull request that hits a fleet fault on GitHub. A failed CI
+  same run keeps repeating. `liveness: scan failed ... no installation for owner ''` in the log, every 15 minutes, is
+  this problem. Later versions report stuck items and a lost login in the enabled repos, and a fleet fault on the issue
+  or pull request that hits it (see `repos.fleet` in the [configuration reference](../reference/config.md)). A failed CI
   or deploy diagnosis that twice ends without a verdict is finished instead of repeated, and is noted only in the log.
 - **More repos:** add the repo to the App's installation, then
   `docker exec biffo-fleet biffo-fleet onboard acme/gadgets` and `docker restart biffo-fleet`.
@@ -184,12 +187,24 @@ An agent reports this to the owner; a person can use it as a checklist:
 
 ## Extra tools
 
+To have `biffo-fleet doctor` show that the repo's tests can run, give it a short command under `[smoke.commands]`
+in `config.toml` (see `config.example.toml`).
+
+The poller also checks each enabled repo every time it starts: it compares the declared Node and Python versions with
+what the agents run, and runs the smoke command. A failed smoke command is filed in `repos.fleet` as a Critical fleet
+fault, and a version mismatch alone as a Standard one; with no `repos.fleet` the cause is only logged. Each start logs
+`toolchain: checked N repo(s), F fault(s)`.
+
 If the repo's tests need more than the image has, build your own on top of it, and use its name in place of
 `biffo-fleet` in the commands above:
 
 ```dockerfile
 FROM biffo-fleet
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends make && rm -rf /var/lib/apt/lists/*
+RUN apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends make && rm -rf /var/lib/apt/lists/*
 USER 10001:10001
 ```
+
+The image installs Debian packages from a dated `snapshot.debian.org` archive, so your image gets the versions of
+that date. The archive's validity period has passed. Images up to 0.2.1 need the `Check-Valid-Until` option above, or
+`apt-get update` fails with `Release file ... is expired`; later images set it in their apt sources.

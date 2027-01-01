@@ -1,7 +1,12 @@
 #!/bin/sh
-# A fake GitHub CLI for the poller in scripts/container_install_ci.py, mounted over the image's `gh`: the
-# enabled repo has no issues, pull requests or anything else to act on.
-case "$1" in
+# A fake GitHub CLI for setup and the poller in scripts/container_install_ci.py, mounted over the image's `gh`:
+# the enabled repo has no issues, pull requests or anything else to act on, and of the files that are read from it
+# only `.python-version`, which `doctor` compares with the image's Python, and the file list, which it searches
+# for a `uv.lock`.
+case "$*" in
     --version) echo "gh version 0.0.0 (fake)" ;;
+    */contents/.python-version\?ref=*) echo "3" ;;
+    */git/trees/*) echo '{"tree": [], "truncated": false}' ;;
+    */contents/*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
     *) echo "[]" ;;
 esac

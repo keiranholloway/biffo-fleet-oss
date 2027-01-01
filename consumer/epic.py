@@ -20,6 +20,7 @@ consumer/epic_state.py. All of it is event-driven, not swept:
   "Reply Approved" validation).
 """
 from __future__ import annotations
+from consumer import run_item
 from consumer.branding import PRODUCT_NAME
 
 import hashlib
@@ -30,7 +31,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from consumer import intake, no_verdict, pool, usage_limit
+from consumer import fences, intake, no_verdict, pool, usage_limit
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import harden_agent_env, env_for
 from consumer.repos import load_enabled_repos
@@ -270,6 +271,11 @@ def dispatch_planner(repo_full_name: str, epic_number: int, epic_title: str, epi
     single guard every caller (triage.py's inline EPIC branch, the owner-amendment re-plan, the
     one-shot epic migration) needs.
     """
+    from consumer import capability_gap  # lazy, as for owner_only below
+    held = capability_gap.held_for_owner(repo_full_name, epic_number, epic_title, epic_body, "planner")
+    if held:  # every route to the planner comes here: a comment, a no-verdict or usage-limit resume
+        return held
+
     # An owner's amendment comment is the one deliberate reason to plan again: the revised
     # plan is posted as a newer PLAN_COMMENT_MARKER comment, which find_latest_plan_comment()
     # then reads in preference to the old one.
@@ -284,7 +290,8 @@ def dispatch_planner(repo_full_name: str, epic_number: int, epic_title: str, epi
     workdir = checkout_pr(repo_full_name, default_branch)
     write_dispatch_status(workdir, repo_full_name, epic_number, "planning")
     try:
-        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
+        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name,
+                                              number=epic_number)
         owner = owner_input(Item(repo_full_name, epic_number))
         owner_text = owner.section()
         referenced = open_referenced_issues(repo_full_name, f"{epic_title}\n{epic_body}")
@@ -352,7 +359,7 @@ _PLAN_FOOTER = re.compile(r"\n\(via [^\n]*'s planner\)\s*$")
 
 def _parse_milestone_blocks(text: str) -> list[tuple[str, str, list[int], str | None, str | None]]:
     text = _PLAN_FOOTER.sub("", text)
-    matches = list(MILESTONE_HEADER.finditer(text))
+    matches = fences.headers(MILESTONE_HEADER, text)
     blocks: list[tuple[str, str, list[int], str | None, str | None]] = []
     for i, match in enumerate(matches):
         title = match.group(1).strip()
@@ -394,10 +401,10 @@ def parse_plan_preamble(text: str) -> str:
     """
     from consumer.decision_options import strip_action
 
-    first = MILESTONE_HEADER.search(text)
-    if first is None:
+    found = fences.headers(MILESTONE_HEADER, text)
+    if not found:
         return ""
-    head = strip_action(text[:first.start()])
+    head = strip_action(text[:found[0].start()])
     if head.lstrip("#* ").startswith(PLAN_COMMENT_MARKER):
         paragraph, *rest = re.split(r"\r?\n[ \t]*\r?\n", head, maxsplit=1)
         if "reply" in paragraph and "Approved" in paragraph:
@@ -828,7 +835,8 @@ def _complete_epic(item: Item) -> str:
     key, held = _gate_closer(item, rec, milestones)
     if key is None:
         return held
-    return f"all {len(milestones)} milestone(s) closed: {_run_counted_closure(item, key)}"
+    outcome = _run_counted_closure(item, key, trigger=run_item.EPIC_COMPLETION)
+    return f"all {len(milestones)} milestone(s) closed: {outcome}"
 
 
 def _epic_work(rec: dict | None) -> list[tuple[str, int]]:
@@ -863,7 +871,7 @@ def _run_timed_closure(item: Item, rec: dict) -> str:
     if time.time() < due:
         return "still waiting until its timed re-check"
     key, why_not = _gate_closer(item, rec, [])
-    outcome = why_not if key is None else _run_counted_closure(item, key)
+    outcome = why_not if key is None else _run_counted_closure(item, key, trigger=run_item.TIMED_RECHECK)
     if closure_ran(outcome):
         view = waiting.current_issue_view(item.repo, item.number)
         if view is not None and (view[0] or STATE_WAITING not in view[1]):
@@ -873,7 +881,7 @@ def _run_timed_closure(item: Item, rec: dict) -> str:
     return f"timed re-check due: {outcome}"
 
 
-def run_counted_epic_closure(repo_full_name: str, epic_number: int) -> str:
+def run_counted_epic_closure(repo_full_name: str, epic_number: int, *, trigger: str | None = None) -> str:
     """The epic's closer for a run outside the completion check (a stalled wait's release, an owner comment, a spent
     timed wait): counted and routed under the same closer_inputs() fingerprint, under the same lease, so neither
     that run nor the next completion check repeats a closer that ended without a verdict twice on unchanged inputs.
@@ -890,7 +898,7 @@ def run_counted_epic_closure(repo_full_name: str, epic_number: int) -> str:
         if (rec or {}).get("no_verdict"):  # no re-check ran first: another agent's changed input ends its wait here
             rec = no_verdict.reopen_changed(item, rec)
         key, why_not = _gate_closer(item, rec, _epic_work(rec))
-        return why_not if key is None else _run_counted_closure(item, key)
+        return why_not if key is None else _run_counted_closure(item, key, trigger=trigger)
 
 
 def _gate_closer(item: Item, rec: dict | None, milestones: list[tuple[str, int]]) -> tuple[str | None, str]:
@@ -965,29 +973,30 @@ def closer_inputs(repo_full_name: str, epic_number: int, milestones: list[tuple[
     return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
 
-def _run_counted_closure(item: Item, key: str) -> str:
+def _run_counted_closure(item: Item, key: str, *, trigger: str | None = None) -> str:
     """run_epic_closure() on the inputs `key`: a run that ends without a verdict is counted and routed."""
     from consumer import no_verdict
     from consumer.closure import watching_closer
 
     with watching_closer(no_verdict.run_timeout(item, "closer", key)) as run:
-        outcome = run_epic_closure(item.repo, item.number)
+        outcome = run_epic_closure(item.repo, item.number, trigger=trigger)
     if not closure_ran(outcome):
         return outcome
     if run.cause is None:
         no_verdict.forget(item, "closer")
         return outcome
-    routed = _route_no_verdict(item, run.cause, key)
+    routed = _route_no_verdict(item, run.cause, key, trigger=trigger)
     return f"{outcome}; {routed}" if closure_ran(routed) else routed
 
 
-def _route_no_verdict(item: Item, cause: str, key: str) -> str:
+def _route_no_verdict(item: Item, cause: str, key: str, *, trigger: str | None = None) -> str:
     from consumer import no_verdict, pool
 
     retried: list[str] = []
     try:
         routed = no_verdict.after_no_verdict(
-            item, "closer", cause, key, lambda: retried.append(_run_counted_closure(item, key)))
+            item, "closer", cause, key,
+            lambda: retried.append(_run_counted_closure(item, key, trigger=trigger)))
     except pool.RecordUnread:
         pool.clear_deferred()
         return CLOSURE_UNREAD
@@ -1035,7 +1044,7 @@ def closer_judged(outcome: str) -> bool:
     return not last.startswith("NONE:") and "ended without a verdict" not in last
 
 
-def run_epic_closure(repo_full_name: str, epic_number: int) -> str:
+def run_epic_closure(repo_full_name: str, epic_number: int, *, trigger: str | None = None) -> str:
     """The closure check on the epic itself (closure.recheck_closure(): the verifier first for live items, then the
     closer), under the epic's closure lease so it never runs twice at once. Its record is kept: a gap adds a
     milestone to it, and an outcome that parks the epic leaves the milestones recorded, so an owner comment re-runs
@@ -1048,7 +1057,7 @@ def run_epic_closure(repo_full_name: str, epic_number: int) -> str:
         if not held:
             return CLOSURE_RUNNING
         try:
-            return recheck_closure(repo_full_name, epic_number)
+            return recheck_closure(repo_full_name, epic_number, trigger=trigger)
         except pool.UsageLimited:
             pool.clear_deferred()
             return CLOSURE_USAGE_LIMITED

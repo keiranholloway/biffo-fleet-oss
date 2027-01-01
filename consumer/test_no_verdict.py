@@ -2,6 +2,7 @@
 through it, and every agent type's own pipeline: one retry, then a wait on a reused fleet gap, never
 `needs-human`."""
 
+import contextlib
 import json
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 from consumer import (
     capability_gap,
+    closure,
     dispatch,
     live_instances,
     loop_breaker,
@@ -21,6 +23,7 @@ from consumer import (
     pool,
     waiting,
 )
+from consumer._testing import no_review_open_module
 from consumer.capability_gap import FLEET_REPO
 from consumer.decide import decide
 from consumer.transition import Item
@@ -29,6 +32,10 @@ REPO = "o/r"
 PR = 7
 HEAD = "a" * 40
 ITEM = Item(REPO, PR, "pr")
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class Fake:
@@ -251,7 +258,7 @@ class RoutingTableTest(unittest.TestCase):
             for i in live_instances.parse_live_instances(bodies[0], FLEET_REPO)
         ]
         self.assertEqual(predictions, [live_instances.LEAVES_NEEDS_HUMAN])
-        self.assertEqual(fake.needs_human, [])
+        self.assertEqual(fake.needs_human, [(FLEET_REPO, 900)])  # only the gap itself: held for the owner
 
     def test_an_unrecordable_run_is_never_retried_or_parked(self):
         from consumer import no_verdict
@@ -524,7 +531,7 @@ class EpicCloserPathTest(unittest.TestCase):
     def targets(self):
         return self.fake.find_record(EPIC_ITEM)[1]["targets"]
 
-    def closer(self, repo, number):
+    def closer(self, repo, number, **_):
         from consumer import closure
 
         if self.verdict:
@@ -891,43 +898,39 @@ class MilestonelessEpicCloserTest(unittest.TestCase):
         self.assertEqual(self.fake.needs_human, [])
 
     def cold_check(self):
-        out = poll.dispatch_issue_triage(
-            REPO, EPIC, "an epic", self.body, "main", "test"
+        """The quiet check: an owner-only item's, and the one that older records hold for a newly opened issue."""
+        out = closure.check_issue_closure(
+            REPO, EPIC, "an epic", self.body, "main", quiet=True
         )
         self.assertIn("NO_VERDICT:", out)
         self.fake.labels[(REPO, EPIC)] = {"waiting", "epic"}
 
-    def test_a_new_epics_cold_check_is_not_repeated_and_resumes_intake(self):
+    def test_an_intake_record_resumes_to_triage_with_no_closer_run(self):
         self.cold_check()
         self.assert_held("intake")
         self.assertEqual(self.triaged, [])
         self.fake.gaps[900]["state"] = "closed"
         waiting.recheck(EPIC_ITEM)
-        # The gap closed: the intake step runs, its cold check on a fresh count.
-        self.assertEqual(self.timeouts, [600, 900, 600, 900])
-        self.assertEqual(self.targets(), [(FLEET_REPO, 901)])
-        self.restart_and_check_pass()
-        waiting.recheck(EPIC_ITEM)
-        self.assertEqual(len(self.timeouts), 4, "closer re-run on unchanged inputs")
-        self.assertEqual(self.entry()["resume"], "intake")
-        self.fake.gaps[901]["state"] = "closed"
-        waiting.recheck(EPIC_ITEM)
-        self.assertEqual(len(self.timeouts), 6)
-        self.assertEqual(self.targets(), [(FLEET_REPO, 902)])
+        self.assertEqual(self.triaged, [(REPO, EPIC)])
+        self.assertEqual(self.timeouts, [600, 900], "a closer ran before triage")
+        self.assertEqual(self.targets(), [])
+        self.assertNotIn(
+            "runs",
+            self.fake.find_record(EPIC_ITEM)[1].get("no_verdict", {}).get("closer", {}),
+        )
 
-    def test_a_resumed_retry_deferred_by_a_drain_keeps_the_resume_step(self):
+    def test_a_resumed_triage_deferred_by_a_drain_keeps_the_resume_step(self):
         self.cold_check()
         self.fake.gaps[900]["state"] = "closed"
-        self.drain_after = 4  # the resumed step's retry
-        waiting.recheck(EPIC_ITEM)
+        with patch(
+            "consumer.triage.check_ready_for_triage",
+            side_effect=pool.AgentDeferred("self-deploy draining"),
+        ), contextlib.suppress(pool.AgentDeferred):
+            waiting.recheck(EPIC_ITEM)
         self.assertEqual(self.entry()["resume"], "intake")
         self.restart_and_check_pass()
-        self.assertEqual(self.timeouts, [600, 900, 600, 900, 900])
-        self.assertEqual(self.targets(), [(FLEET_REPO, 901)])
-        self.restart_and_check_pass()
-        self.assertEqual(len(self.timeouts), 5)
-        self.assertEqual(self.entry()["resume"], "intake")
-        self.assertEqual(self.triaged, [])
+        self.assertEqual(self.triaged, [(REPO, EPIC)])
+        self.assertEqual(self.timeouts, [600, 900])
         self.assertEqual(self.fake.needs_human, [])
 
     def test_a_spent_timed_wait_does_not_repeat_it(self):
@@ -947,10 +950,10 @@ class MilestonelessEpicCloserTest(unittest.TestCase):
             return "NOT_CLOSE", ""
 
         with patch("consumer.closure.run_closure_check", run):
-            out = poll.dispatch_issue_triage(
-                REPO, EPIC, "an epic", self.body, "main", "test"
+            out = closure.check_issue_closure(
+                REPO, EPIC, "an epic", self.body, "main", quiet=True
             )
-        self.assertEqual(out, "EPIC: planned")  # the cold check passed on to triage
+        self.assertEqual(out, "NOT_CLOSE: left untouched")
         self.assertEqual(self.timeouts, [600, 900])
         self.assertEqual(self.fake.gaps, {})
         self.assertNotIn("no_verdict", self.fake.find_record(EPIC_ITEM)[1])
@@ -1027,7 +1030,7 @@ class MilestonelessEpicCloserTest(unittest.TestCase):
         )
         met: set = set()
 
-        def recheck_closure(repo, number):
+        def recheck_closure(repo, number, **_):
             self.timeouts.append((repo, number))
             self.fake.labels[(REPO, EPIC)] = {"epic"}
             return "CLOSE: closed"
@@ -1060,7 +1063,7 @@ class MilestonelessEpicCloserTest(unittest.TestCase):
             [], waiting.CLOSER_PENDING_REASON, recheck_at=recheck_at, timed_rechecks=1
         )
 
-        def recheck_closure(repo, number):
+        def recheck_closure(repo, number, **_):
             runs.append((repo, number))
             return "UNVERIFIED: still waiting"
 
@@ -1102,7 +1105,7 @@ class MilestonelessEpicCloserTest(unittest.TestCase):
         self.timed_wait(1.0, [])
         runs: list = []
 
-        def recheck_closure(repo, number):
+        def recheck_closure(repo, number, **_):
             runs.append((repo, number))
             self.assertTrue(waiting.wait_until(EPIC_ITEM))
             return "UNVERIFIED: waiting for a timed re-check"
@@ -1162,7 +1165,7 @@ class MilestonelessEpicCloserTest(unittest.TestCase):
         self.assertEqual(self.timeouts, [600, 900, 600])
         runs: list = []
 
-        def recheck_closure(repo, number):
+        def recheck_closure(repo, number, **_):
             runs.append((repo, number))
             self.fake.labels[(REPO, EPIC)] = {"epic"}
             return "CLOSE: closed"
@@ -1481,7 +1484,7 @@ class VerdictClearsTheCountTest(unittest.TestCase):
         for outcomes in (("verdict",), ("timeout", "verdict")):
             with self.subTest(outcomes=outcomes):
 
-                def intake(item, resume, outcomes=outcomes):
+                def intake(item, resume, trigger=None, outcomes=outcomes):
                     self.settle(*outcomes, resume=resume)
                     raise pool.AgentDeferred("self-deploy draining")  # at triage
 
@@ -2376,7 +2379,7 @@ class ChangedInputsEpicWithMilestonesTest(unittest.TestCase):
     def run_agent(self, args, cwd=None, env=None, timeout=None):
         raise AssertionError("the closer's own process is not what this drives")
 
-    def closer(self, repo, number):
+    def closer(self, repo, number, **_):
         self.closer_runs += 1
         return f"closer: {self.step()}" if self.launches else "closer: left open"
 
@@ -2546,7 +2549,7 @@ class StaleCloserEntryOnASharedGapTest(unittest.TestCase):
         workdir = self.sandbox(decision)
         self.agent_process(decision, "run_bounded", no_verdict.TIMEOUT, self.calls)
 
-        def closer_to_decider(repo, number):
+        def closer_to_decider(repo, number, **_):
             self.calls.append(("closer", None))
             return decision.propose_decision(
                 repo, number, "context", "reserved", workdir=workdir, kind="epic"

@@ -226,6 +226,16 @@ def _dispatch_ready(target) -> bool:
     return True
 
 
+def _failure_tracked(node: dict, check) -> bool:
+    """The failed check is a deploy wait's, and an open issue is on that failed deploy (or it could not be read
+    whether one is): a later deploy still meets it."""
+    from consumer import deploy_gate
+    from consumer.transition import Item
+
+    return (check[0] == "delivered" and deploy_gate.parse_wait_reason(node["rec"].get("reason")) is not None
+            and deploy_gate.tracked_by(Item(node["repo"], node["number"]), *check[1]) != "")
+
+
 def assess(node: dict) -> tuple[str, str]:
     """A4's re-assessment of one stalled root: ("impossible", why) | ("met", ...) | ("dispatch", ref, target) |
     ("external", ...). Only impossibility needs a person; an unreadable condition is not impossible."""
@@ -252,7 +262,7 @@ def assess(node: dict) -> tuple[str, str]:
             ready = t
     for c in rec.get("checks") or []:
         state = waiting.check_met(c)
-        if state == FAILED:
+        if state == FAILED and not _failure_tracked(node, c):
             return "impossible", f"{waiting._check_condition(c)} can no longer be met"
         if state is not True:
             met = False

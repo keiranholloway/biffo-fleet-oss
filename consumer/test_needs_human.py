@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from consumer._testing import no_decider, pr_names_no_issue
+from consumer._testing import no_decider, no_review_open_module, pr_names_no_issue
 from consumer import build, closure_gaps, decide as D, escalate, implement, merge_order, poll, rebase, waiting
 from consumer.extensions.biffo import template_routing
 from consumer.issue_state import ALL_ISSUE_STATE_LABELS
@@ -17,6 +17,10 @@ from consumer.transition import Item
 
 R = "o/r"
 BOT = "biffo-fleet[bot]"
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class Record:
@@ -318,6 +322,7 @@ class ReroutedOutcomesTest(FailBase):
                 decision.assert_not_called()
                 self.assert_needs_human(Item(R, 7, "pr"))
 
+    @patch("consumer.config.Config.review_wait_minutes_for", new=lambda cfg, repo: 0)  # no reviewer expected
     def test_owner_only_pr_choices_are_needs_human_with_one_comment(self):
         cases = {
             "bounds change": dict(diff="diff --git a/fleet-bounds.yml b/fleet-bounds.yml\n+x\n"),

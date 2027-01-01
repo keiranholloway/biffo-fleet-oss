@@ -16,6 +16,7 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
+from consumer._testing import no_review_open_module
 from consumer import build, ci_evidence, decide as D, dispatch, liveness, merge_order, no_verdict
 from consumer import approval_trailers, owner_comments, poll, pool, waiting
 from consumer.reads import COULD_NOT_READ
@@ -49,6 +50,10 @@ def signed(payload: dict, event: str | None = None) -> tuple[str, str, dict]:
     if event:
         attributes["x-github-event"] = {"StringValue": event}
     return "s", body, attributes
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class ReadersAndCallersTest(unittest.TestCase):

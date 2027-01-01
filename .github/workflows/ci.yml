@@ -106,6 +106,8 @@ jobs:
         run: scripts/container_stop_ci.sh "$IMAGE"
       - name: Follow the documented container install through setup, against fakes
         run: python3 scripts/container_install_ci.py "$IMAGE"
+      - name: Build the documented derived images and check the Node and library one
+        run: scripts/container_derived_ci.sh "$IMAGE"
       - name: Remove the image
         if: ${{ always() }}
         run: docker image rm -f "$IMAGE" || true

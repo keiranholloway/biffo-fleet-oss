@@ -368,6 +368,16 @@ class StartupRerouteTest(Base):
         self.assertTrue(any("withdrawn" in c for c in self.comments))
         self.assertFalse(any("parked without a recorded cause" in c and "### Option" in c for c in self.comments))
 
+    def test_a_retry_whose_ready_write_fails_does_not_announce_it(self):
+        self.rec = {"reason": "", "failure": {"agent": "implementer", "outcome": "RETRIES_EXHAUSTED",
+                                              "cause": "pre-push hook refused",
+                                              "detail": "FAILED packages/cli/test_a.py::test_x"}}
+        comments = [{"author": {"login": "biffo-fleet[bot]", "type": "Bot"}, "body": "### Option: A\nx"}]
+        with patch("consumer.precondition.log"), patch("consumer.transition.transition", return_value=False), \
+                patch("consumer.escalate._decider_proposal", return_value=None):
+            precondition.reroute_item(Item(R, 5), comments)
+        self.assertFalse(any("withdrawn" in c for c in self.comments))
+
     def test_an_old_answered_decision_does_not_hide_a_newer_bare_parking_comment(self):
         rows = [{"number": 5, "comments": [{"author": {"login": "biffo-fleet[bot]", "type": "Bot"}, "body": "### Option: Re-run", "createdAt": "2026-10-14T17:54:00Z"},
                                            {"author": {"login": "biffo-fleet[bot]", "type": "Bot"}, "body": "parked", "createdAt": "2026-10-15T13:45:00Z"}]}]

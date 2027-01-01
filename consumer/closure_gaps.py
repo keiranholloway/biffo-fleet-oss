@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import re
 
+from consumer import fences
 from consumer.owner_comments import fetch_raw_comments, fleet_bot_login, trusted_comments
 from consumer.reads import COULD_NOT_READ
 
@@ -19,7 +20,7 @@ MARKER_PREFIX = "<!-- fleet-closure-gaps"
 MARKER_END = "<!-- /fleet-closure-gaps -->"
 _MARKER_RE = re.compile(r"<!-- fleet-closure-gaps sig=([0-9a-f]+) -->\n(.*?)\n" + re.escape(MARKER_END), re.DOTALL)
 _GAPS_HEADING = re.compile(r"^#{2,3}\s+Gaps\s*$", re.IGNORECASE)
-_BULLET = re.compile(r"^[-*]\s+(\S.*)$")
+_BULLET = re.compile(r"^(?:[-*+]|\d{1,3}[.)])\s+(\S.*)$")
 
 
 def extract_gaps(text: str) -> list[str] | None:
@@ -33,9 +34,9 @@ def extract_gaps(text: str) -> list[str] | None:
     if start is None:
         return None
     gaps: list[str] = []
-    for line in lines[start + 1:]:
+    for line, seen in fences.lines_after(text, start):
         s = line.strip()
-        if s.startswith("VERDICT:") or s.startswith("#"):
+        if seen.strip().startswith(("VERDICT:", "#")):
             break
         m = _BULLET.match(s)
         if m:

@@ -32,7 +32,7 @@ PORT = 8765
 TIMEOUT = 120
 FLAGS = {"-i", "-t", "-it", "-d", "--rm"}
 VALUED = {"-v", "-p", "-e", "--name", "--network", "--entrypoint", "--restart", "--stop-timeout", "--memory",
-          "--memory-swap", "--cap-drop", "--security-opt"}
+          "--memory-swap", "--cap-drop", "--security-opt", "--user"}
 # Everything in the volume: mode, content and modification time of each file, and every directory.
 SNAPSHOT = """
 import hashlib, json, os
@@ -228,7 +228,7 @@ class Docker:
 
     def setup(self, run: Run) -> Process:
         self._docker("rm", "-f", self.setup_name)
-        return self._started(Process(self.command(run, name=self.setup_name), answers=True))
+        return self._started(Process(self.command(run, name=self.setup_name, fake_gh=True), answers=True))
 
     def host_port(self) -> int:
         return int(self._checked("port", self.setup_name, f"{PORT}/tcp").split()[0].rsplit(":", 1)[1])
@@ -301,7 +301,11 @@ def follow(host, guide: str) -> None:
     results = re.findall(r"^\[(\w+) *\] ([\w:/.-]+):", first.output, re.M)
     names = {name for _, name in results}
     check({"claude-login", "config", "app-permissions", "delivery-log", "labels:acme/widgets"} <= names
-          and all(status == "OK" for status, _ in results), "setup ends with doctor passing", first.output)
+          # setup leaves [repos] fleet empty, which doctor warns about
+          and all(status == "OK" or (status, name) == ("WARN", "fleet-repo") for status, name in results),
+          "setup ends with doctor passing", first.output)
+    check("runtime:acme/widgets: .python-version declares 3, installed 3." in first.output,
+          "doctor read the runtime the repo declares on its base branch", first.output)
 
     before = host.snapshot()
     second = host.setup(setup)  # a new container on the same volume

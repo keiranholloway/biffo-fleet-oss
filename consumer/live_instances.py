@@ -107,10 +107,14 @@ def _latest_deploy_conclusion(repo: str) -> str | None:
         runs = json.loads(result.stdout)
     except json.JSONDecodeError:
         return None
+    latest: dict[str, str] = {}  # each deploy workflow's newest completed run: one succeeding hides no other's failure
     for run in runs:  # newest first
         if is_deploy_workflow(run.get("name")) and run.get("status") == "completed":
-            return run.get("conclusion") or ""
-    return ""
+            latest.setdefault(run.get("name"), run.get("conclusion") or "")
+    bad = [c for c in latest.values() if c not in ("success", "skipped")]
+    if bad:
+        return bad[0]
+    return "success" if "success" in latest.values() else next(iter(latest.values()), "")
 
 
 def check_instance(instance: LiveInstance) -> InstanceResult:

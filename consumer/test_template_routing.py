@@ -230,6 +230,97 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(res.routed)
         file_issue.assert_called_once()
 
+    def _upgradeable(self, current="0.1.0", latest="0.2.0", target=None, filed=9):
+        """An instance on core `current` with `latest` released; the (wait, file) mocks."""
+        (self.wd / "biffo.core.json").write_text(json.dumps({"version": current}))
+        git(self.wd, "add", "-A")
+        git(self.wd, "commit", "-qm", "core")
+        mocks = []
+        for name, value in (("consumer.waiting.wait_or_keep", True),
+                            ("consumer.extensions.biffo.core_wait._file_staleness_issue", filed),
+                            ("consumer.extensions.biffo.core_wait._core_upgrade_target", target),
+                            ("consumer.extensions.biffo.core_upgrade.latest_core_release", latest)):
+            p = patch(name, return_value=value)
+            mocks.append(p.start())
+            self.addCleanup(p.stop)
+        real = tr._run
+        p = patch("consumer.extensions.biffo.template_routing._run",
+                  side_effect=lambda args, **kw: subprocess.CompletedProcess(args, 0, "", "") if args[0] == "gh"
+                  else real(args, **kw))
+        p.start()
+        self.addCleanup(p.stop)
+        return mocks[0], mocks[1]
+
+    @patch("consumer.extensions.biffo.template_routing.file_cross_repo_issue")
+    def test_content_the_template_already_has_waits_on_a_core_upgrade(self, file_issue):  # biffo-fleet#1354
+        wait, filed = self._upgradeable()
+        self._edit("_skeletons/uv.lock")
+        self._edit("app/uv.lock")
+        with self._template_tree({"_skeletons/uv.lock": "urllib3 2.8.0\n"}):
+            res = tr.route_template_owned(self.wd, "o/inst", 7, "Upgrade core")
+        self.assertEqual((res.error, res.routed, res.target_repo, res.template_issue), ("", True, "o/inst", 9))
+        self.assertEqual(res.user_paths, ["app/uv.lock"])  # still committed
+        self.assertEqual(self._status().split(), ["M", "app/uv.lock"])
+        self.assertEqual(wait.call_args[0][1], [("o/inst", 9)])
+        filed.assert_called_once()
+        file_issue.assert_not_called()
+
+    @patch("consumer.extensions.biffo.template_routing.file_cross_repo_issue")
+    def test_a_removal_the_template_already_made_waits_on_a_core_upgrade(self, file_issue):
+        self._upgradeable()
+        (self.wd / "_skeletons/uv.lock").unlink()
+        with self._template_tree({"core/x": "x\n"}):
+            res = tr.route_template_owned(self.wd, "o/inst", 7, "Upgrade core")
+        self.assertEqual((res.error, res.routed), ("", True))
+        file_issue.assert_not_called()
+
+    @patch("consumer.extensions.biffo.template_routing.file_cross_repo_issue")
+    def test_an_upgrade_to_an_older_release_than_dev_waits_on_the_open_upgrade(self, file_issue):
+        wait, filed = self._upgradeable(target=("o/inst", 5))
+        self._edit("_skeletons/uv.lock")
+        self._edit("app/uv.lock")
+        (self.wd / "biffo.core.json").write_text(json.dumps({"version": "0.1.5"}))
+        with self._template_tree({"_skeletons/uv.lock": "urllib3 3.0.0\n"}):
+            res = tr.route_template_owned(self.wd, "o/inst", 7, "Upgrade core")
+        self.assertEqual((res.error, res.routed, res.template_issue, res.user_paths), ("", True, 5, []))
+        self.assertEqual(self._status(), "")  # a core version is never committed without its files
+        filed.assert_not_called()
+        file_issue.assert_not_called()
+
+    @patch("consumer.extensions.biffo.template_routing.file_cross_repo_issue")
+    def test_on_the_newest_release_it_is_an_error_not_another_wait(self, file_issue):
+        wait, filed = self._upgradeable(current="0.2.0")
+        self._edit("_skeletons/uv.lock")
+        with self._template_tree({"_skeletons/uv.lock": "urllib3 2.8.0\n"}):
+            res = tr.route_template_owned(self.wd, "o/inst", 7, "Upgrade core")
+        self.assertIn("newest core release", res.error)
+        self.assertFalse(res.routed)
+        wait.assert_not_called()
+        filed.assert_not_called()
+
+    def test_an_unreadable_newest_release_defers(self):
+        wait, _ = self._upgradeable(latest=None)
+        self._edit("_skeletons/uv.lock")
+        with self._template_tree({"_skeletons/uv.lock": "urllib3 2.8.0\n"}), self.assertRaises(tr.pool.AgentDeferred):
+            tr.route_template_owned(self.wd, "o/inst", 7, "Upgrade core")
+        wait.assert_not_called()
+
+    @patch("consumer.extensions.biffo.template_routing.file_cross_repo_issue", return_value=42)
+    def test_only_what_the_template_lacks_is_filed(self, file_issue):
+        wait, _ = self._upgradeable()
+        (self.wd / "core").mkdir()
+        (self.wd / "core/x").write_text("old\n")
+        git(self.wd, "add", "-A")
+        git(self.wd, "commit", "-qm", "x")
+        (self.wd / "core/x").write_text("new\n")
+        self._edit("_skeletons/uv.lock")
+        with self._template_tree({"_skeletons/uv.lock": "urllib3 2.8.0\n", "core/x": "old\n"}):
+            res = tr.route_template_owned(self.wd, "o/inst", 7, "t")
+        self.assertEqual((res.error, res.routed, res.template_paths), ("", True, ["core/x"]))
+        self.assertNotIn("urllib3", file_issue.call_args[0][4])
+        self.assertEqual(self._status(), "")
+        wait.assert_not_called()
+
     def test_no_manifest_is_noop(self):
         (self.wd / "core-manifest.json").unlink()
         self._edit("_skeletons/uv.lock")

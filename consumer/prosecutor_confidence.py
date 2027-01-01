@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+from consumer import fences
+
 CONFIDENCE_HEADER = re.compile(r"^### Confidence\s*$", re.MULTILINE)
 ANY_HEADER = re.compile(r"^### \S.*$", re.MULTILINE)
 VALID_LEVELS = ("HIGH", "LOW")
@@ -23,9 +25,7 @@ def parse_confidence_block(text: str | None) -> tuple[str, str] | None:
     matches = list(CONFIDENCE_HEADER.finditer(text))
     if len(matches) != 1:
         return None
-    start = matches[0].end()
-    end = next((m.start() for m in ANY_HEADER.finditer(text) if m.start() >= start), len(text))
-    block = re.sub(r"\n?VERDICT:\s*\S+\s*$", "", text[start:end]).strip()
+    block = re.sub(r"\n?VERDICT:\s*\S+\s*$", "", fences.block_after(matches[0], ANY_HEADER)).strip()
     lines = block.splitlines()
     if not lines:
         return None

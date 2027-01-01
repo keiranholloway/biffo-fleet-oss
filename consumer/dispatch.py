@@ -19,14 +19,14 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from consumer import config, fleet_events, pool, run_item, usage_limit
+from consumer import config, could_not_run, fleet_events, missing_tool, pool, review_round, run_item, usage_limit
 from consumer.environment_brief import with_safety_rule
 from consumer.credentials import agent_env_for, env_for
 from consumer.tmp_hygiene import agent_tmp_env, make_fleet_dir, remove_dir, is_npx_rename_fault
 from consumer.environment_brief import build_environment_section
 from consumer.issue_ref import find_referenced_issue
 from consumer.owner_comments import owner_input
-from consumer.pool import agent_slot
+from consumer.pool import agent_slot, work_slot
 from consumer.prosecutor_defects import dispatch_prosecutor_defects
 from consumer.prosecutor_remaining_scope import dispatch_prosecutor_remaining_scope
 
@@ -408,14 +408,23 @@ def configure_private_registry(workdir: Path, repo_full_name: str, env: dict | N
     return new_env
 
 
-def install_dependencies(workdir: Path, env: dict | None = None, timeout: int = 300, repo_full_name: str | None = None) -> str:
+def install_dependencies(workdir: Path, env: dict | None = None, timeout: int = 300, repo_full_name: str | None = None,
+                         number: int | None = None, output: list[str] | None = None) -> str:
     """Best-effort: an agent that can't run tests/typecheck can only ever report
     UNVERIFIED/COULD_NOT_COMPLETE, however correct its actual fix is -- agents have been
-    blocked on nothing more than a missing `npm ci`. Never raises and never blocks
-    the checkout on failure: a private-registry auth gap or a slow install degrades to "no
+    blocked on nothing more than a missing `npm ci`. Never blocks the checkout on a failed install: a private-registry auth gap or a slow install degrades to "no
     deps installed" (the status quo before this existed), not a failed dispatch. The
     returned status is stated in the agent's own brief so it knows upfront whether it can
     trust test/typecheck output, rather than discovering a broken toolchain mid-task.
+
+    The install holds one of the poller's FLEET_MAX_CONCURRENCY slots, like an agent: every caller installs before
+    its agent starts, so without it N events would run N installs at once.
+
+    Raises pool.AgentDeferred when no work may start (drain, usage pause, no disk headroom), and
+    missing_tool.ToolMissing when the package manager itself is not installed: that is reported on
+    `repo_full_name`#`number` and the work is deferred, as no run of it could use the repo's toolchain.
+
+    `output`, when given, receives what a failed install printed.
     """
     command = detect_install_command(workdir)
     if command is None:
@@ -429,11 +438,17 @@ def install_dependencies(workdir: Path, env: dict | None = None, timeout: int = 
     try:
         # Per-run TMPDIR (removed afterwards) and the shared bounded caches, as for an agent run: otherwise the
         # install's temp files and a pnpm store on a /tmp checkout land in shared /tmp, unbounded.
-        with agent_tmp_env(env) as install_env:
+        with work_slot(), agent_tmp_env(env) as install_env:
             result = _run(command, cwd=install_dir, env=install_env, timeout=timeout)
     except subprocess.TimeoutExpired:
         return f"`{' '.join(command)}` timed out after {timeout}s -- proceeding without installed deps"
+    except FileNotFoundError as e:
+        if not missing_tool.is_missing(e, command):
+            raise
+        missing_tool.stop(command, repo_full_name, number)
     if result.returncode != 0:
+        if output is not None:
+            output.append(f"{result.stdout}\n{result.stderr}")
         return f"`{' '.join(command)}` failed (exit {result.returncode}) -- proceeding without installed deps"
     return f"`{' '.join(command)}` succeeded"
 
@@ -703,13 +718,31 @@ def post_comment(repo_full_name: str, pr_number: int, body: str) -> bool:
     return result.returncode == 0
 
 
-def format_comment(token: str | None, full_text: str) -> str:
+def format_comment(token: str | None, full_text: str, changes_requested: bool = False) -> str:
     verdict_line = f"Prosecutor verdict: **{token}**" if token is not None else "Prosecutor verdict: **NONE** (no progress -- see reasoning below)"
+    if changes_requested:
+        verdict_line += ", but **changes requested**: not ready to merge while that review is open"
     return (
         f"{verdict_line}\n\n"
         f"<details><summary>Full reasoning</summary>\n\n{full_text}\n\n</details>\n\n"
         f"(via {PRODUCT_NAME}'s webhook-triggered pipeline)"
     )
+
+
+def _changes_requested(repo_full_name: str, pr_number: int) -> bool:
+    """A reviewer's request for changes is open on the PR. False when it cannot be read: decide() reads it again
+    before anything is merged."""
+    from consumer import decide  # lazy: decide imports this module
+
+    try:
+        state = decide.read_merge_state(repo_full_name, pr_number)
+        if state is not decide.COULD_NOT_READ and state[1] == "CHANGES_REQUESTED":
+            return True
+        standing = decide.standing_rejections(repo_full_name, pr_number)  # no decision where no review is required
+    except Exception as e:  # noqa: BLE001 -- the line is context: never the reason a verdict is not posted
+        log(f"dispatch: could not read the reviews of {repo_full_name}#{pr_number}: {e!r}")
+        return False
+    return standing is not decide.COULD_NOT_READ and bool(standing)
 
 
 def fetch_issue(repo_full_name: str, issue_number: int) -> dict | None:
@@ -832,6 +865,7 @@ def build_brief(pr_title: str, workdir: Path, install_status: str = "", issue_te
         "it for real without guessing:\n\n"
         "### Unrelated defect found\n"
         "<a short, specific title for the new issue>\n"
+        "Severity: <Critical, High, Standard or Low (ADR-0021), alone on this line>\n"
         "<the body to file there -- state the actual defect, not just a restatement of "
         "this claim's own text>\n\n"
         "One block per distinct defect found, if there's more than one. Before writing a block, search the "
@@ -901,7 +935,8 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
     workdir = checkout_pr(repo_full_name, head_sha)
     write_dispatch_status(workdir, repo_full_name, pr_number, "prosecuting")
     try:
-        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
+        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name,
+                                              number=pr_number)
         claim = fetch_claim_text(repo_full_name, pr_title, pr_body)
         owner_comments_text = pr_owner_input_section(repo_full_name, pr_number)
         from consumer.ci_evidence import pr_head_ci_evidence  # lazy: ci_evidence imports this module
@@ -913,6 +948,8 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
                                                timeout=max(no_verdict.run_timeout(item, key, head_sha)
                                                            for key in ("prosecutor", no_verdict.SCOPE_RERUN)),
                                                result=result)
+        # Before the merge decision and whatever the verdict (none included): it never changes it.
+        could_not_run.report(repo_full_name, pr_number, full_text, "prosecutor")
         if token is not None:
             no_verdict.forget_after_verdict(item, "prosecutor")
             if scope_rerun or token != "SURVIVES-INCOMPLETE":
@@ -927,7 +964,7 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
                 if result is not None:
                     result["waiting"] = second["waiting"]
                 post_comment(repo_full_name, pr_number, format_comment(token, f"{full_text}\n\n---\n\n{second['waiting']}"))
-                dispatch_prosecutor_defects(repo_full_name, pr_number, full_text)
+                dispatch_prosecutor_defects(repo_full_name, pr_number, full_text, review_round.sources_of(pr_body))
                 return None
             if overridden:
                 token = "SURVIVES"
@@ -940,9 +977,12 @@ def prosecute_pr(repo_full_name: str, pr_number: int, head_sha: str, pr_title: s
                 )
         if result is not None:
             result["full_text"] = full_text
-        post_comment(repo_full_name, pr_number, format_comment(token, full_text))
-        dispatch_prosecutor_defects(repo_full_name, pr_number, full_text)
-        dispatch_prosecutor_remaining_scope(repo_full_name, pr_number, full_text, claim, find_referenced_issue(pr_body))
+        rejected = token in ("SURVIVES", "SURVIVES-INCOMPLETE", "UNVERIFIED") and _changes_requested(
+            repo_full_name, pr_number)
+        post_comment(repo_full_name, pr_number, format_comment(token, full_text, rejected))
+        dispatch_prosecutor_defects(repo_full_name, pr_number, full_text, review_round.sources_of(pr_body))
+        dispatch_prosecutor_remaining_scope(repo_full_name, pr_number, full_text, claim, find_referenced_issue(pr_body),
+                                            review_round.sources_of(pr_body))
         return token
     finally:
         cleanup(workdir)
@@ -974,17 +1014,18 @@ def verify_broken_verdict_independently(repo_full_name: str, claim: str, workdir
     the PR waiting, result["waiting"] says so.
     """
     from consumer import no_verdict
-    from consumer.closure import build_closure_brief, run_closure_check
+    from consumer.closure import basis_gate, build_closure_brief, run_closure_check
     from consumer.transition import Item
 
     brief = build_closure_brief(
         "Claim under independent review (prosecutor verdict: BROKEN)", claim, workdir, install_status,
         owner_comments_text=owner_comments_text,
     )
-    settled = no_verdict.settle(
-        Item(repo_full_name, pr_number, "pr"), "closer", head_sha,
-        lambda timeout, run: run_closure_check(workdir, brief, repo_full_name, timeout=timeout, result=run))
+    with run_item.triggered_by(run_item.BROKEN_REVIEW):
+        settled = no_verdict.settle(
+            Item(repo_full_name, pr_number, "pr"), "closer", head_sha,
+            lambda timeout, run: run_closure_check(workdir, brief, repo_full_name, timeout=timeout, result=run))
     if settled.waiting and result is not None:
         result["waiting"] = settled.waiting
-    token, full_text = settled.value
+    token, full_text = basis_gate(*settled.value)  # a CLOSE on unobserved items never overrides a BROKEN
     return token == "CLOSE", full_text

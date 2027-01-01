@@ -4,12 +4,15 @@ with nothing noticing. Triggered from two event sources (a merged `pull_request:
 and a late `check_suite: completed`) that both call check_merged_pr(), so they converge on
 identical, dedup-safe behaviour. A red non-required check produces one `ready` issue (per
 check per repo while open), which the normal implement pipeline picks up; its own
-MAX_ATTEMPTS -> needs-human escalation is the fallback.
+MAX_ATTEMPTS -> needs-human escalation is the fallback. red_check_met() is what close_by_code.py reads to close
+such an issue with no closer run (ADR-0026).
 """
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+from urllib.parse import quote
 
 from consumer import intake, just_filed
 from consumer.credentials import env_for
@@ -26,6 +29,11 @@ from consumer.reads import COULD_NOT_READ
 
 MARKER_TEMPLATE = "<!-- fleet-merged-red-check: repo={repo} check={check} -->"
 OPEN_ISSUE_LIMIT = 500
+# How far down the default branch the named check's latest completed run is looked for.
+COMMIT_LIMIT = 20
+
+_MARKER_RE = re.compile(r"<!-- fleet-merged-red-check: repo=(\S+) check=(.*?) -->")
+_WORKFLOW_RE = re.compile(r"^Failure detail: conclusion: \w+, workflow: (.+?)(?:, details: \S+)?$", re.MULTILINE)
 
 
 def log(msg: str) -> None:
@@ -38,6 +46,69 @@ def _run(args: list[str], env: dict | None = None) -> subprocess.CompletedProces
 
 def marker_for(repo_full_name: str, check_name: str) -> str:
     return MARKER_TEMPLATE.format(repo=repo_full_name, check=check_name)
+
+
+def _filed_check(repo: str, title: str, body: str) -> str | None:
+    """The check name a red-check issue of `repo` was filed for: its marker and its title name the same one."""
+    markers = _MARKER_RE.findall(body)
+    if len(markers) != 1 or markers[0][0] != repo:
+        return None
+    name = markers[0][1]
+    return name if re.fullmatch(rf"Non-required check '{re.escape(name)}' is red on merged PR #\d+", title) else None
+
+
+def is_cut_name(name: str) -> bool:
+    """True when GitHub's name is visibly part of a longer one (`JS Dependency Audit (non-blocking,`): it ends in a
+    comma or an ellipsis, or leaves a bracket open."""
+    return name.rstrip().endswith((",", "...", "\u2026")) or any(
+        name.count(a) != name.count(b) for a, b in ("()", "[]", "{}"))
+
+
+def red_check_met(repo: str, number: int, title: str, body: str) -> str | None:
+    """What was read, when `repo`'s red-check issue is done: the named check's latest completed run on the default
+    branch passed, on a commit that includes every merged PR referencing the issue. None when it is not, the name is
+    cut or matches more than one check, no fix is found, or anything cannot be read (close_by_code.close_if_met(),
+    which has checked the author)."""
+    name = _filed_check(repo, title, body)
+    if name is None or is_cut_name(name):
+        return None
+    # Lazy: the wait engine imports the poller's half of the fleet.
+    from consumer import checks, escalate, waiting
+
+    branch = escalate._default_branch(repo)
+    prs = waiting._referencing_prs(repo, number) if branch else None
+    fixes = [sha for sha, base in prs or [] if base == branch]
+    if not fixes:
+        return None
+    commits = waiting._gh_json(repo, ["api", f"repos/{repo}/commits?sha={branch}&per_page={COMMIT_LIMIT}"])
+    if not isinstance(commits, list):
+        return None
+    for commit in commits:
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        if not sha:
+            return None
+        path = f"repos/{repo}/commits/{sha}/check-runs?per_page=100&check_name={quote(name, safe='')}"
+        page = waiting._gh_json(repo, ["api", path])
+        runs = page.get("check_runs") if isinstance(page, dict) else None
+        if not isinstance(runs, list) or page.get("total_count") != len(runs):
+            return None
+        if len(runs) > 1:  # more than one check of this name: which one was red is a guess
+            return None
+        if not runs or runs[0].get("status") != "completed":
+            continue
+        run = runs[0]
+        if run.get("name") != name or run.get("conclusion") != "success":
+            return None
+        workflow = _WORKFLOW_RE.search(body.replace("\r\n", "\n"))
+        if workflow:  # the same job name in another workflow is another check
+            job = waiting._gh_json(repo, ["api", f"repos/{repo}/actions/jobs/{run.get('id')}"])
+            if not isinstance(job, dict) or job.get("workflow_name") != workflow.group(1):
+                return None
+        if not all(checks._compare(repo, fix, sha) is True for fix in fixes):
+            return None
+        return (f"The check `{name}` passed on `{sha}`, its latest completed run on `{branch}`. That commit includes "
+                f"the fix ({', '.join(f'`{fix}`' for fix in fixes)}, the merged PRs referencing this issue).")
+    return None
 
 
 def non_required_failures(failed: list[dict], required: set[str] | None) -> list[dict]:

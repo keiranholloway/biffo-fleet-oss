@@ -73,6 +73,7 @@ class QuickstartTest(unittest.TestCase):
                 convert=lambda code: {"id": 42, "slug": "acme-fleet", "pem": "PEM", "webhook_secret": "s"},
                 bot_user_id=lambda slug: 777)
             probes = doctor.Probes(
+                declared_runtimes=lambda repo: {},
                 which=lambda t: f"/usr/bin/{t}", version=lambda t: f"{t} 1.0", claude_logged_in=lambda: True,
                 installation_permissions=lambda: {"acme": dict(app_spec.PERMISSIONS)},
                 http_status=lambda url: 200, sqs_attributes=lambda q: {}, delivery_log=lambda: None,
@@ -103,6 +104,7 @@ class QuickstartTest(unittest.TestCase):
             convert=lambda code: {"id": 42, "slug": "acme-fleet", "pem": "PEM", "webhook_secret": "s"},
             bot_user_id=lambda slug: 777)
         probes = doctor.Probes(
+            declared_runtimes=lambda repo: {},
             which=lambda t: f"/usr/bin/{t}", version=lambda t: f"{t} 1.0", claude_logged_in=lambda: True,
             installation_permissions=lambda: {"acme": dict(app_spec.PERMISSIONS)},
             http_status=lambda url: 200, sqs_attributes=lambda q: {},

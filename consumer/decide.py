@@ -10,9 +10,9 @@ import subprocess
 import time
 from typing import NamedTuple
 
-from consumer import owner_comments
+from consumer import fences, owner_comments
 from consumer.approval_trailers import collect_trailers, format_trailers
-from consumer import fleet_events, pool, reads
+from consumer import config, fleet_events, pool, reads
 from consumer.credentials import env_for
 from consumer import reads
 from consumer.reads import COULD_NOT_READ
@@ -38,6 +38,11 @@ class Decision(NamedTuple):
     action: str | None
     reason: str
     text: str = ""  # the reasoning work_on() posted: the builder's brief when action is FIX
+    review_ids: tuple[str, ...] = ()  # ADDRESS_REVIEW: the reviews in that brief, recorded once the builder has run
+    # WAIT: the re-check only looks for something the verdict does not depend on (a review, another go at the merge,
+    # a readable diff, the CodeQL results), so it reuses the verdict of this head, an UNVERIFIED one too
+    # (poll.cached_verdict()).
+    keep_verdict: bool = False
 
 ACTION_NEEDS_HUMAN = "needs-human"
 
@@ -48,6 +53,7 @@ ACTION_REBASE = "rebase"
 ACTION_WAIT = "wait"
 ACTION_BEHIND = "behind"
 ACTION_REVIEW = "review"
+ACTION_ADDRESS_REVIEW = "address-review"  # a reviewer requested changes: the builder reworks them
 ACTION_RERUN = "rerun"  # a required check whose runner died: re-run the job, not a code defect
 ACTION_RETRY_MERGE = "retry-merge"  # mergeStateStatus was UNKNOWN and settled to CLEAN: merge again now
 ACTION_BLOCKED = "blocked"  # GitHub refuses the merge with no check left to finish: a person decides
@@ -205,8 +211,8 @@ def bounds_change_section(pr_body: str | None) -> str | None:
     for i, line in enumerate(lines):
         if line.strip().lower().rstrip(":") == "### bounds change":
             out = []
-            for nxt in lines[i + 1:]:
-                if nxt.startswith("#"):
+            for nxt, seen in fences.lines_after(pr_body, i):
+                if seen.startswith("#"):
                     break
                 out.append(nxt)
             text = "\n".join(out).strip()
@@ -320,11 +326,251 @@ def owner_approval(repo_full_name: str, pr_number: int, head_sha: str):
                  if r["state"] == "APPROVED" and str(r.get("commit_id") or "").lower() == head_sha.lower()), "")
 
 
-def merge(repo_full_name: str, pr_number: int, head_sha: str, body: str | None = None) -> bool:
+# Who besides a bot may put words in the builder's brief: anyone can submit a "request changes" review on a public repo.
+_REVIEWER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+REVIEW_TEXT_CHARS = 4000
+REVIEW_COMMENTS = 30
+
+
+def _listing(reader: str, repo_full_name: str, pr_number: int, what: str):
+    """The objects of the PR's `reviews` or `comments` listing; COULD_NOT_READ when it cannot be read."""
+    return reads.read(
+        f"decide.{reader}", f"{repo_full_name}#{pr_number}",
+        lambda: _run(["gh", "api", "--paginate", f"repos/{repo_full_name}/pulls/{pr_number}/{what}?per_page=100",
+                      "--jq", ".[]"], env=env_for(repo_full_name)),
+        _json_rows)
+
+
+def standing_rejections(repo_full_name: str, pr_number: int):
+    """Each trusted reviewer's standing request for changes (their newest review that approves, requests changes or was
+    dismissed). COULD_NOT_READ when the reviews cannot be read."""
+    reviews = _listing("standing_rejections", repo_full_name, pr_number, "reviews")
+    if reviews is COULD_NOT_READ:
+        return COULD_NOT_READ
+    newest: dict[str, dict] = {}
+    for review in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
+        user = review.get("user") or {}
+        trusted = user.get("type") == "Bot" or review.get("author_association") in _REVIEWER_ASSOCIATIONS
+        if trusted and review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            newest[(user.get("login") or "").lower()] = review
+    return [r for r in newest.values() if r["state"] == "CHANGES_REQUESTED"]
+
+
+def review_feedback(repo_full_name: str, pr_number: int, standing: list):
+    """The "Review feedback" section of the builder's brief: each standing request for changes (standing_rejections()),
+    its body and its line comments. COULD_NOT_READ when the comments cannot be read."""
+    comments = _listing("review_comments", repo_full_name, pr_number, "comments")
+    if comments is COULD_NOT_READ:
+        return COULD_NOT_READ
+    parts = ["## Review feedback",
+             "A reviewer requested changes. Fix what the review names and nothing else."]
+    for review in standing:
+        parts += ["", f"### {(review.get('user') or {}).get('login')} on commit "
+                      f"{str(review.get('commit_id') or '')[:8]}",
+                  str(review.get("body") or "").strip()[:REVIEW_TEXT_CHARS]]
+        # Every comment by this reviewer's standing review and the ones before it that are still attached to a line.
+        login = (review.get("user") or {}).get("login")
+        mine = [c for c in comments if (c.get("user") or {}).get("login") == login
+                and (c.get("pull_request_review_id") == review.get("id") or c.get("line"))]
+        for c in mine[-REVIEW_COMMENTS:]:
+            parts += ["", f"* `{c.get('path')}` line {c.get('line') or c.get('original_line')}:",
+                      str(c.get("body") or "").strip()[:REVIEW_TEXT_CHARS]]
+    if not standing:
+        parts += ["", f"Read the review with `gh pr view {pr_number} --repo {repo_full_name} --comments`."]
+    return "\n".join(parts)
+
+
+REVIEW_RECHECK_SECONDS = 30 * 60  # a review older than the head is looked at again after this long
+REVIEW_WAIT_SECONDS = 24 * 60 * 60  # and after this long with no new review, the owner is asked to resolve it
+
+
+def record_review_sent(repo_full_name: str, pr_number: int, review_ids) -> None:
+    """Records in the PR's fleet record that the builder has run with these reviews in its brief, and starts the wait
+    for the reviewer (REVIEW_WAIT_SECONDS). A write that fails is logged: the builder is then sent with them again."""
+    from consumer import waiting  # lazy: waiting imports transition, which imports this module
+    from consumer.transition import Item
+
+    if not waiting.update_record(Item(repo_full_name, pr_number, "pr"),
+                                 review_sent={"reviews": list(review_ids), "at": time.time()}):
+        log(f"decide: {repo_full_name}#{pr_number}: could not record the reviews the builder was sent")
+
+
+def _review_sent(repo_full_name: str, pr_number: int):
+    """record_review_sent()'s entry, {} when the builder has not been sent; COULD_NOT_READ when the PR's record
+    cannot be read."""
+    from consumer import waiting  # lazy, as above
+    from consumer.transition import Item
+
+    _, rec = waiting.find_record(Item(repo_full_name, pr_number, "pr"))
+    if waiting.unknown(rec):
+        return COULD_NOT_READ
+    return (rec or {}).get("review_sent") or {}
+
+
+def rework_review(repo_full_name: str, pr_number: int, head_sha: str, token: str, situation: str) -> Decision:
+    """The builder is sent with the review's findings (CI still running comes first, as for any builder run), whatever
+    commit the review is on: a push that did not address it (a base update, a CI fix, a rebase) does not answer it.
+    Only when the builder has already been sent with every standing review, and they are all on an older commit than
+    the head, does the PR wait for the reviewer to look again, for REVIEW_WAIT_SECONDS at most: then the owner is
+    asked to resolve the review."""
+    def unread(what: str):  # not "never sent" or "no review": nothing is decided on an unread answer
+        pool.defer(f"{repo_full_name}#{pr_number}: its {what} could not be read", pool.RecordUnread)
+
+    standing = standing_rejections(repo_full_name, pr_number)
+    if standing is COULD_NOT_READ:
+        unread("reviews")
+    ids = tuple(str(r.get("id")) for r in standing)
+    overdue = False
+    if standing and all(str(r.get("commit_id") or "").lower() != head_sha.lower() for r in standing):
+        sent = _review_sent(repo_full_name, pr_number)
+        if sent is COULD_NOT_READ:
+            unread("record")
+        if set(ids) <= {str(i) for i in sent.get("reviews") or []}:  # a record may hold them as numbers
+            if time.time() - (sent.get("at") or 0) < REVIEW_WAIT_SECONDS:
+                return wait_for_reviewer(repo_full_name, pr_number, head_sha, situation)
+            overdue = True
+    feedback = review_feedback(repo_full_name, pr_number, standing)
+    if feedback is COULD_NOT_READ:  # the builder is never sent without the review it is to address
+        unread("review comments")
+    if overdue:
+        cause = f"the reviewer has not looked again in {REVIEW_WAIT_SECONDS // 3600} hours"
+        ok = review_unresolved(repo_full_name, pr_number, cause,
+                               f"The builder was sent with this review, and {cause}.\n\n{feedback}")
+        # A push or an answer after the ask gives the reviewer the same time again, not an immediate second ask.
+        record_review_sent(repo_full_name, pr_number, ids)
+        return Decision(merged=False, action=ACTION_NEEDS_HUMAN,
+                        reason=f"{situation}: {cause}: {'needs-human' if ok else 'label FAILED'}, not merged")
+    comment = f"Prosecutor verdict **{token}**, but changes requested, sent for rework: not ready to merge."
+    decision = work_on(repo_full_name, pr_number, ACTION_ADDRESS_REVIEW, situation, comment=comment)
+    if decision.action != ACTION_ADDRESS_REVIEW:
+        return decision
+    return decision._replace(text=f"{comment}\n\n{feedback}", review_ids=ids)
+
+
+def review_rejected(repo_full_name: str, pr_number: int) -> bool:
+    """A request for changes is open on the PR, by GitHub's reviewDecision or a trusted reviewer's standing one (a
+    repository that requires no review reports no decision). Read before a PR is merged or put to a person. Defers
+    when either cannot be read."""
+    state = read_merge_state(repo_full_name, pr_number)
+    standing = standing_rejections(repo_full_name, pr_number)
+    if state is COULD_NOT_READ or standing is COULD_NOT_READ:
+        pool.defer(f"{repo_full_name}#{pr_number}: its reviews could not be read", pool.RecordUnread)
+    return state[1] == "CHANGES_REQUESTED" or bool(standing)
+
+
+def rework_if_rejected(repo_full_name: str, pr_number: int, token: str) -> Decision | None:
+    """rework_review() in place of putting a rejected PR to a person; None when no request for changes is open."""
+    if not review_rejected(repo_full_name, pr_number):
+        return None
+    head = current_head_sha(repo_full_name, pr_number)
+    if head is None:
+        pool.defer(f"{repo_full_name}#{pr_number}: its head could not be read", pool.RecordUnread)
+    return rework_review(repo_full_name, pr_number, head, token, f"{token}: {REVIEW_REJECTED}")
+
+
+def wait_for_reviewer(repo_full_name: str, pr_number: int, head_sha: str, situation: str) -> Decision:
+    """`waiting` on a timed re-check (waiting.wait_for_timer()): a review is not an event the fleet handles, so the
+    check pass re-dispatches the PR and decide() reads the reviews again."""
+    from consumer import waiting  # lazy: waiting imports transition, which imports this module
+    from consumer.transition import Item
+
+    situation = f"{situation}: the requested changes are on an older commit than {head_sha[:8]}"
+    waited = waiting.wait_for_timer(Item(repo_full_name, pr_number, "pr"),
+                                    f"{situation}, waiting for the reviewer to look again", REVIEW_RECHECK_SECONDS)
+    state = "waiting for the reviewer to look again" if waited else "wait FAILED"
+    return Decision(merged=False, action=ACTION_WAIT, reason=f"{situation}: {state}, not merged", keep_verdict=True)
+
+
+LATE_REVIEW_RECHECK_SECONDS = 5 * 60  # under the check pass's interval, so each pass reads the reviews again
+
+
+def _approved_on_head(repo_full_name: str, pr_number: int, head_sha: str):
+    """A trusted reviewer has approved `head_sha` (and the approval was not dismissed). COULD_NOT_READ when the
+    reviews cannot be read."""
+    reviews = _listing("approved_on_head", repo_full_name, pr_number, "reviews")
+    if reviews is COULD_NOT_READ:
+        return COULD_NOT_READ
+    return any(r.get("state") == "APPROVED" and str(r.get("commit_id") or "").lower() == head_sha.lower()
+               and ((r.get("user") or {}).get("type") == "Bot"
+                    or r.get("author_association") in _REVIEWER_ASSOCIATIONS)
+               for r in reviews)
+
+
+def await_review(repo_full_name: str, pr_number: int, head_sha: str, token: str, situation: str,
+                 reason: str) -> Decision:
+    """A required review is missing. While the head has no approval, the review is only late: the PR is `waiting` on
+    a timed re-check (a review is not an event the fleet handles) for `[pr.review_wait_minutes]` from the first time
+    it was found missing on this head, and only then is a person asked. A person is asked at once when that is 0 (no
+    reviewer is expected) or the head is approved and GitHub still requires a review."""
+    from consumer import waiting  # lazy: waiting imports transition, which imports this module
+    from consumer.transition import Item
+
+    def unread(what: str):  # not "no review" or "not waited yet": nothing is decided on an unread answer
+        pool.defer(f"{repo_full_name}#{pr_number}: its {what} could not be read", pool.RecordUnread)
+
+    def ask(why: str) -> Decision:
+        return needs_human(repo_full_name, pr_number, situation, "merge", "REVIEW_REQUIRED", why,
+                           f"Prosecutor verdict **{token}**, but could not merge: {why}.")
+
+    def recheck(seconds: float, note: str) -> Decision:
+        waited = waiting.wait_for_timer(item, f"{situation}: {note}", seconds)
+        state = note if waited else "wait FAILED"
+        return Decision(merged=False, action=ACTION_WAIT, reason=f"{situation}: {state}, not merged",
+                        keep_verdict=True)
+
+    minutes = config.get().review_wait_minutes_for(repo_full_name)
+    if not minutes:
+        return ask(reason)
+    item = Item(repo_full_name, pr_number, "pr")
+    approved = _approved_on_head(repo_full_name, pr_number, head_sha)
+    if approved is COULD_NOT_READ:
+        unread("reviews")
+    if approved:
+        state = read_merge_state(repo_full_name, pr_number)
+        if state is COULD_NOT_READ:
+            unread("merge state")
+        if state[1] in REVIEW_MISSING:  # approved, and it is not enough: waiting for the same review will not help
+            return ask(reason)
+        return recheck(0, "the review arrived while it was being read, merging on the re-check")
+    _, rec = waiting.find_record(item)
+    if waiting.unknown(rec):
+        unread("record")
+    entry = (rec or {}).get("review_wait") or {}
+    since = entry.get("since") if entry.get("head") == head_sha else None
+    now = time.time()
+    left = minutes * 60 - (now - (since or now))
+    if left <= 0:
+        cause = f"no reviewer has responded: no approving review has arrived in {minutes} minutes"
+        decision = ask(cause)
+        # A reply or a dismissed review after the ask gives the reviewer the same time again.
+        waiting.update_record(item, review_wait=None)
+        return decision
+    if not since and not waiting.update_record(item, review_wait={"head": head_sha, "since": now}):
+        unread("record")  # without the start time the wait would never time out
+    return recheck(min(LATE_REVIEW_RECHECK_SECONDS, left), "waiting for a review")
+
+
+REVIEW_UNRESOLVED = "CHANGES_REQUESTED"
+REVIEW_REJECTED = "a reviewer requested changes"
+
+
+def review_unresolved(repo_full_name: str, pr_number: int, cause: str, detail: str) -> bool:
+    """The rework of a requested change is over without success: the owner is asked to resolve the review
+    (escalate.APPROVAL_ASKS), never to approve."""
+    from consumer.escalate import fail
+    from consumer.transition import Item
+
+    return fail(Item(repo_full_name, pr_number, "pr"), "merge", REVIEW_UNRESOLVED, cause, detail)
+
+
+def merge(repo_full_name: str, pr_number: int, head_sha: str, body: str | None = None, title: str = "") -> bool:
     """Squash-merges the PR only while its head is still `head_sha`, the commit the verdict and checks were read for:
-    GitHub refuses the merge of a head that moved since."""
+    GitHub refuses the merge of a head that moved since. `title`, the PR's, is the squash commit's subject: GitHub's
+    default takes a one-commit PR's commit subject instead."""
     args = ["gh", "pr", "merge", str(pr_number), "--repo", repo_full_name, "--squash", "--delete-branch",
             "--match-head-commit", head_sha]
+    if title:
+        args += ["--subject", f"{title} (#{pr_number})"]
     if body is not None:
         args += ["--body", body]
     result = _run(args, env=env_for(repo_full_name))
@@ -644,7 +890,7 @@ def base_branch_name(repo_full_name: str, pr_number: int) -> str | None:
     return name or None
 
 
-REVIEW_MISSING = frozenset({"REVIEW_REQUIRED", "CHANGES_REQUESTED"})
+REVIEW_MISSING = frozenset({"REVIEW_REQUIRED"})  # no review yet: await_review(); CHANGES_REQUESTED is rework
 
 
 def read_merge_state(repo_full_name: str, pr_number: int):
@@ -880,11 +1126,12 @@ def merge_block_reason(repo_full_name: str, pr_number: int, owner_sign_off: bool
     """Diagnoses why a SURVIVES PR failed to actually merge, from GitHub's own
     mergeStateStatus (and reviewDecision), as (action, reason): what the fleet does next.
     ACTION_REBASE for a real conflict, ACTION_FIX for required checks that already failed or never reported,
-    ACTION_BEHIND for a branch behind its base (the caller updates it), ACTION_REVIEW when a
-    required review is missing (a DECISION), ACTION_BLOCKED when GitHub still refuses with no check left
-    to finish (a DECISION), ACTION_WAIT for everything else (a check that may
+    ACTION_BEHIND for a branch behind its base (the caller updates it), ACTION_ADDRESS_REVIEW when a
+    reviewer requested changes (the builder's work), ACTION_REVIEW when a required review is missing (await_review()),
+    ACTION_BLOCKED when GitHub still refuses with no check left to finish (a DECISION),
+    ACTION_WAIT for everything else (a check that may
     still complete, or an unreadable block): the PR waits on its head sha's check suite.
-    `owner_sign_off`: a bounds PR, whose missing review is the sign-off decide() asks for, so it is not
+    `owner_sign_off`: a bounds PR, whose missing (not rejecting) review is the sign-off decide() asks for, so it is not
     reported as the block and the checks are judged as if it were not missing.
     """
     def unread(what: str):  # an unreadable block is not "may resolve": the PR is not left waiting on it
@@ -907,6 +1154,8 @@ def merge_block_reason(repo_full_name: str, pr_number: int, owner_sign_off: bool
         if status == "CLEAN":
             return ACTION_RETRY_MERGE, "GitHub's mergeability was still being computed and is now CLEAN -- merging again"
     review_msg = f"a required review is missing (reviewDecision={review}) -- a person has to review this PR"
+
+    rework_msg = "a reviewer requested changes (reviewDecision=CHANGES_REQUESTED)"
 
     if status == "DIRTY":
         return ACTION_REBASE, "real git merge conflicts -- needs a rebase or merge from the base branch"
@@ -983,6 +1232,8 @@ def merge_block_reason(repo_full_name: str, pr_number: int, owner_sign_off: bool
             # Only non-required checks failed: they are not the cause of the block.
         if status == "BEHIND":
             return ACTION_BEHIND, "branch protection requires this PR to be up to date with its base branch first"
+        if review == "CHANGES_REQUESTED":
+            return ACTION_ADDRESS_REVIEW, rework_msg
         if review in REVIEW_MISSING and not owner_sign_off:
             return ACTION_REVIEW, review_msg
         if status == "BLOCKED" and (missing := never_reported_required_checks(repo_full_name, pr_number)):
@@ -993,6 +1244,8 @@ def merge_block_reason(repo_full_name: str, pr_number: int, owner_sign_off: bool
         if settled := _block_with_nothing_pending(repo_full_name, pr_number, status):
             return settled
         return ACTION_WAIT, "a required status check is not yet satisfied -- may resolve once checks complete"
+    if review == "CHANGES_REQUESTED":
+        return ACTION_ADDRESS_REVIEW, rework_msg
     if review in REVIEW_MISSING and not owner_sign_off:
         return ACTION_REVIEW, review_msg
     # CLEAN and UNKNOWN are retried after a delay instead (retry_clean_merge()).
@@ -1208,7 +1461,7 @@ def work_on(repo_full_name: str, pr_number: int, action: str, situation: str, co
     The builder runs only on the finished CI of the head it would change: while a check suite on that head is still
     running, the PR waits on it instead, and its completion re-dispatches the PR (otherwise several builder runs in minutes, each push cancelling the CI of the one before, so no builder saw the test the
     second run broke)."""
-    head = _head_with_ci_running(repo_full_name, pr_number) if action == ACTION_FIX else None
+    head = _head_with_ci_running(repo_full_name, pr_number) if action in (ACTION_FIX, ACTION_ADDRESS_REVIEW) else None
     if head is COULD_NOT_READ:  # not "no CI running": the builder is not sent over a suite that may still be running
         _defer_unread_ci(repo_full_name, pr_number)
     if head:
@@ -1240,18 +1493,19 @@ def wait_for_diff(repo_full_name: str, pr_number: int, situation: str) -> Decisi
 
     waited = waiting.wait_for_diff_retry(Item(repo_full_name, pr_number, "pr"), situation)
     state = "waiting to read it again" if waited else "wait FAILED"
-    return Decision(merged=False, action=ACTION_WAIT, reason=f"{situation}: {state}, not merged")
+    return Decision(merged=False, action=ACTION_WAIT, reason=f"{situation}: {state}, not merged", keep_verdict=True)
 
 
 def wait_for_code_scanning(repo_full_name: str, pr_number: int, situation: str) -> Decision:
     """`waiting` on a timed re-check (waiting.wait_for_code_scanning_retry()), which re-dispatches the PR once the
-    CodeQL gate can judge its head. Re-reads that keep failing end on the retry path's fleet gap."""
+    CodeQL gate can judge its head. Re-reads that keep failing end on the retry path's fleet gap. The gate is the
+    fleet's own, not the prosecutor's, so the re-check reuses the verdict."""
     from consumer import waiting  # lazy: waiting imports transition, which imports this module
     from consumer.transition import Item
 
     waited = waiting.wait_for_code_scanning_retry(Item(repo_full_name, pr_number, "pr"), situation)
     state = "waiting to read them again" if waited else "wait FAILED"
-    return Decision(merged=False, action=ACTION_WAIT, reason=f"{situation}: {state}, not merged")
+    return Decision(merged=False, action=ACTION_WAIT, reason=f"{situation}: {state}, not merged", keep_verdict=True)
 
 
 def unreadable_diff(repo_full_name: str, pr_number: int, situation: str) -> Decision:
@@ -1270,9 +1524,12 @@ def unreadable_diff(repo_full_name: str, pr_number: int, situation: str) -> Deci
 def route_verdict(repo_full_name: str, pr_number: int, route, token: str, prosecutor_text: str = "",
                   pr_title: str = "") -> Decision:
     """The next step a verdict's route names. A KEEP route (BROKEN, INERT) is WORKING. UNVERIFIED below HIGH
-    confidence (the prosecutor could not verify the claim, or lacks an ability) goes to `needs-human`."""
+    confidence (the prosecutor could not verify the claim, or lacks an ability) goes to `needs-human`, unless a
+    reviewer requested changes: that is the builder's work first."""
     if route.state == KEEP:
         return work_on(repo_full_name, pr_number, ACTION_FIX, token)
+    if reworked := rework_if_rejected(repo_full_name, pr_number, token):
+        return reworked
     from consumer.abilities import parse_missing
     from consumer.escalate import item_cause
     from consumer.prosecutor_confidence import parse_confidence_block
@@ -1377,6 +1634,8 @@ def decide(
                     pool.defer(f"{repo_full_name}#{pr_number}: its filed-scope comment could not be read",
                                pool.RecordUnread)
                 if fork_links is None:
+                    if reworked := rework_if_rejected(repo_full_name, pr_number, token):
+                        return reworked
                     reason = "the re-prosecution produced no fileable '### Remaining scope' block, or filing it failed"
                     return needs_human(
                         repo_full_name, pr_number, f"{token}: remaining scope could not be forked",
@@ -1427,20 +1686,23 @@ def decide(
         if approval is COULD_NOT_READ:  # not "not approved": never merged, and never asked for again
             pool.defer(f"{repo_full_name}#{pr_number}: its reviews could not be read", pool.RecordUnread)
     held = bool(touched) and not approval  # an approved bounds PR is merged, and routed, as any other
+    # Before the merge, not only after a failed one: a review the branch protection does not require blocks nothing.
+    rejected = review_rejected(repo_full_name, pr_number)
 
     if held:
         held_state = read_merge_state(repo_full_name, pr_number)
         if held_state is COULD_NOT_READ:  # not "not mergeable": the bounds hold decides on it
             pool.defer(f"{repo_full_name}#{pr_number}: its merge state could not be read", pool.RecordUnread)
-        if held_state[0] in ("CLEAN", "UNSTABLE", "HAS_HOOKS"):
+        if held_state[0] in ("CLEAN", "UNSTABLE", "HAS_HOOKS") and not rejected:
             return bounds_hold()
 
     def try_merge() -> bool:
-        if held:
-            return False  # the ratchet: no merge of a bounds PR without the owner's approval
-        if squash_body is None:
-            return merge(repo_full_name, pr_number, verdict_head_sha)
-        return merge(repo_full_name, pr_number, verdict_head_sha, body=squash_body)
+        if held or rejected:
+            return False  # the ratchet (a bounds PR without the owner's approval), or changes requested
+        extra = {"title": pr_title} if pr_title else {}
+        if squash_body is not None:
+            extra["body"] = squash_body
+        return merge(repo_full_name, pr_number, verdict_head_sha, **extra)
 
     if try_merge():
         return _merged(repo_full_name, pr_number, label_token, fork_links)
@@ -1449,10 +1711,13 @@ def decide(
         return stale(moved_to)
 
     action, reason = merge_block_reason(repo_full_name, pr_number, owner_sign_off=held)
+    # A conflict, a failed check or a branch behind its base comes first; anything else is the review's rework.
+    if rejected and action not in (ACTION_REBASE, ACTION_FIX, ACTION_RERUN, ACTION_BEHIND, ACTION_ADDRESS_REVIEW):
+        action, reason = ACTION_ADDRESS_REVIEW, REVIEW_REJECTED
     situation = f"{label_token}: merge failed ({reason})"
     # A bounds PR is BLOCKED until the code owner approves it, so mergeStateStatus cannot gate the hold: only a
     # conflict, a failed required check, a branch behind its base or CI still running comes before it.
-    if held and action not in (ACTION_REBASE, ACTION_FIX, ACTION_RERUN, ACTION_BEHIND):
+    if held and action not in (ACTION_REBASE, ACTION_FIX, ACTION_RERUN, ACTION_BEHIND, ACTION_ADDRESS_REVIEW):
         ci_head = _head_with_ci_running(repo_full_name, pr_number) if action == ACTION_WAIT else None
         if ci_head is COULD_NOT_READ:
             _defer_unread_ci(repo_full_name, pr_number)
@@ -1498,8 +1763,10 @@ def decide(
         return rerun_lost_runners(repo_full_name, pr_number, live_sha, situation, comment)
     if action in (ACTION_FIX, ACTION_REBASE):
         return work_on(repo_full_name, pr_number, action, situation, comment=comment)
+    if action == ACTION_ADDRESS_REVIEW:
+        return rework_review(repo_full_name, pr_number, live_sha, token, situation)
     if action == ACTION_REVIEW:
-        return needs_human(repo_full_name, pr_number, situation, "merge", "REVIEW_REQUIRED", reason, comment)
+        return await_review(repo_full_name, pr_number, live_sha, token, situation, reason)
     if action == ACTION_BLOCKED:
         return needs_human(repo_full_name, pr_number, situation, "merge", "MERGE_FAILED", reason, comment)
     if reason.startswith((UNKNOWN_MERGE_FAILED, CLEAN_MERGE_FAILED)):
@@ -1553,9 +1820,10 @@ def retry_clean_merge(repo_full_name: str, pr_number: int, live_sha: str, token:
             fleet_side=True,
         )
     if not waiting.wait_for_merge_retry(item, live_sha, situation):
-        return Decision(merged=False, action=ACTION_WAIT, reason=f"{situation}: wait FAILED, not merged")
+        return Decision(merged=False, action=ACTION_WAIT, reason=f"{situation}: wait FAILED, not merged",
+                        keep_verdict=True)
     submit_background(waiting.release_merge_retry, repo_full_name, pr_number)
-    return Decision(merged=False, action=ACTION_WAIT,
+    return Decision(merged=False, action=ACTION_WAIT, keep_verdict=True,
                     reason=f"{situation}: waiting, re-dispatched once after a short delay, not merged")
 
 

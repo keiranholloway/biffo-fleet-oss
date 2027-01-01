@@ -70,6 +70,19 @@ def held_names(prefix: str = "") -> list[str]:
             if held_since(p.name[: -len(".lock")]) is not None]
 
 
+def taken_at(name: str) -> float | None:
+    """Epoch seconds at which the lease `name` was last taken, held or not; None when it never was (or unreadable)."""
+    try:
+        return float((state_dir() / "leases" / f"{name}.lock").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def restamp(name: str, at: float) -> None:
+    """Sets the taken-at time of the lease `name` back to `at`. Only for the holder, before it lets go."""
+    (state_dir() / "leases" / f"{name}.lock").write_text(str(at))
+
+
 def held_since(name: str) -> float | None:
     """Epoch seconds at which the lease `name` was taken, or None when nobody holds it (or the
     time is unreadable). Reads only: a probe never takes or changes the lease."""

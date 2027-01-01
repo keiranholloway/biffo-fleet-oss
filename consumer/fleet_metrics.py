@@ -11,6 +11,13 @@ bucket, and from the last local write (WRITTEN_FILE) without one.
     generated_at  when the file was built (UTC, ISO 8601)
     window_days   WINDOW_DAYS
     skipped       records that could not be read and were left out (a line of a log, or a whole file)
+    unreadable    the parts of the buckets that were not read in full, sorted: any of `runs`, `pauses`, `stages`,
+                  `usage`, `item_usage` and `closer_triggers`; always present, `[]` when every part was. A figure from a part named here
+                  is unknown, not zero. A failed event directory or day file names `runs`, `pauses`, `stages` and
+                  `item_usage`; a failed usage log names `usage`, `item_usage` (item costs come from it) and
+                  `closer_triggers`; a part
+                  whose own calculation fails names itself. A single bad line only adds to `skipped`, and a log that
+                  does not exist yet is not a failure.
     buckets       one per hour of the last WINDOW_DAYS days, oldest first, the last one the hour in progress:
       hour        the start of the hour
       runs        {agent: {verdict, no_verdict, interrupted, retried}} -- counts (fleet_events.RUN_OUTCOMES)
@@ -23,6 +30,10 @@ bucket, and from the last local write (WRITTEN_FILE) without one.
                   `run_id` (consumer/run_item.py); a run the fleet retried is `retried`, not also `no_verdict`. A run
                   with no item or no run id (one from before they were recorded) is left out here and still counted
                   in `usage`. No titles: nothing is read from GitHub.
+      closer_triggers
+                  {trigger: {runs, cost_usd}}: the closer runs in `usage` by what started them (run_item.TRIGGERS), a run
+                  of two models counted once. A run with no recorded trigger (one from before it was recorded) is
+                  `unknown`.
       pauses      the pauses that began in the hour: {reason, start, end}; `end` is null while one holds
       stages      the steps items took in the hour: {repo, number, kind, stage, at} (and `pr` for pr_opened): stage is
                   triaged, waiting_started, waiting_ended, claimed, pr_opened, merged or closed
@@ -50,6 +61,8 @@ WINDOW_DAYS = 30
 PUBLISH_EVERY = timedelta(hours=1)
 RETRY_AFTER = timedelta(minutes=10)
 USAGE_NUMBERS = ("cost_usd", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
+EVENT_PARTS = ("runs", "pauses", "stages", "item_usage")  # the parts built from the event log
+USAGE_PARTS = ("usage", "item_usage", "closer_triggers")  # the parts built from the usage log
 WAITING = "waiting"
 IN_PROGRESS = "fleet-in-progress"
 CLOSED = "closed"
@@ -73,7 +86,7 @@ def _hour(when: datetime) -> datetime:
 # ------------------------------------------------------------------ building the file
 
 def _empty_bucket(hour: datetime) -> dict:
-    return {"hour": fleet_events.iso(hour), "runs": {}, "usage": {}, "item_usage": [], "pauses": [], "stages": []}
+    return {"hour": fleet_events.iso(hour), "runs": {}, "usage": {}, "item_usage": [], "closer_triggers": {}, "pauses": [], "stages": []}
 
 
 def _buckets(now: datetime) -> dict[datetime, dict]:
@@ -157,16 +170,14 @@ def _timestamp(value) -> datetime | None:
 
 
 def _usage(buckets: dict[datetime, dict], since: datetime, run_costs: dict[str, float] | None = None) -> int:
-    """Adds the usage log's records to their hour. Returns how many lines could not be read. `run_costs` is filled
-    with each record's cost by its run id (for _item_usage())."""
+    """Adds the usage log's records to their hour. Returns how many lines could not be read; raises OSError when the
+    log exists and cannot be read. `run_costs` is filled with each record's cost by its run id (for _item_usage())."""
     skipped = 0
     path = usage.usage_log_path()
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return 0
-    except OSError:
-        return 1
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -185,6 +196,8 @@ def _usage(buckets: dict[datetime, dict], since: datetime, run_costs: dict[str, 
         bucket = buckets.get(_hour(at))
         if bucket is None or at < since or not rec.get("has_usage"):
             continue
+        if rec["agent"] == "closer":
+            _closer_trigger(bucket, rec)
         models = rec.get("models")
         model = "+".join(m for m in models if isinstance(m, str)) if isinstance(models, list) else ""
         total = bucket["usage"].setdefault(rec["agent"], {}).setdefault(
@@ -195,6 +208,19 @@ def _usage(buckets: dict[datetime, dict], since: datetime, run_costs: dict[str, 
             if usage.finite_number(value) and math.isfinite(total[field] + value):
                 total[field] += value
     return skipped
+
+
+UNKNOWN_TRIGGER = "unknown"  # a run recorded without a trigger, or with a name outside run_item.TRIGGERS
+
+
+def _closer_trigger(bucket: dict, rec: dict) -> None:
+    """Adds one closer run and its cost to the bucket's total for the run's trigger."""
+    trigger = run_item.valid_trigger(rec.get("trigger")) or UNKNOWN_TRIGGER
+    total = bucket["closer_triggers"].setdefault(trigger, {"runs": 0, "cost_usd": 0})
+    total["runs"] += 1
+    cost = rec.get("cost_usd")
+    if usage.finite_number(cost) and math.isfinite(total["cost_usd"] + cost):
+        total["cost_usd"] += cost
 
 
 def _item_usage(events: list[dict], run_costs: dict[str, float], buckets: dict[datetime, dict]) -> None:
@@ -228,42 +254,51 @@ def _item_usage(events: list[dict], run_costs: dict[str, float], buckets: dict[d
 
 
 def build(now: datetime | None = None) -> dict:
-    """The file's content. A source that cannot be read at all leaves its part of every bucket empty and is counted in
-    `skipped`; it never stops the others."""
+    """The file's content. A source that cannot be read at all leaves its part of every bucket empty, is counted in
+    `skipped` and names its parts in `unreadable`; it never stops the others."""
     now = now or _now()
     buckets = _buckets(now)
     since = min(buckets)
     skipped = 0
+    unreadable: set[str] = set()
     events: list[dict] = []
     try:
-        events, skipped_events = fleet_events.read(since)
-        skipped += skipped_events
-        for part in (_runs, _pauses, _stages):
+        events, skipped_lines, failed_sources = fleet_events.read(since)
+        skipped += skipped_lines + failed_sources
+        if failed_sources:
+            unreadable.update(EVENT_PARTS)
+        for name, part in (("runs", _runs), ("pauses", _pauses), ("stages", _stages)):
             try:
                 part(events, buckets)
             except Exception as e:  # noqa: BLE001 -- one part must not cost the others
                 skipped += 1
-                log(f"fleet-metrics: {getattr(part, '__name__', 'a part')} left out: {e!r}")
+                unreadable.add(name)
+                log(f"fleet-metrics: _{name} left out: {e!r}")
     except Exception as e:  # noqa: BLE001
         skipped += 1
+        unreadable.update(EVENT_PARTS)
         log(f"fleet-metrics: the event log could not be read: {e!r}")
     run_costs: dict[str, float] = {}
     try:
         skipped += _usage(buckets, since, run_costs)
     except Exception as e:  # noqa: BLE001
         skipped += 1
+        unreadable.update(USAGE_PARTS)
         log(f"fleet-metrics: the usage log could not be read: {e!r}")
     try:
         _item_usage(events, run_costs, buckets)
     except Exception as e:  # noqa: BLE001
         skipped += 1
+        unreadable.add("item_usage")
         log(f"fleet-metrics: _item_usage left out: {e!r}")
     for bucket in buckets.values():
         for rows in bucket["usage"].values():
             for row in rows.values():
                 row["cost_usd"] = round(row["cost_usd"], 6)
+        for total in bucket["closer_triggers"].values():
+            total["cost_usd"] = round(total["cost_usd"], 6)
     return {"generated_at": fleet_events.iso(now), "window_days": WINDOW_DAYS, "skipped": skipped,
-            "buckets": [buckets[h] for h in sorted(buckets)]}
+            "unreadable": sorted(unreadable), "buckets": [buckets[h] for h in sorted(buckets)]}
 
 
 # ------------------------------------------------------------------ writing and uploading it

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from consumer import decide as D
 from consumer import deploy_watch, poll
+from consumer._testing import no_review_open_module
 
 REPO, PR, SHA = "o/r", 7, "abc123"
 LOST_MSG = "The self-hosted runner lost communication with the server."
@@ -43,6 +44,7 @@ def _reason(status, details, required, behind=False):
 
 
 def setUpModule():
+    no_review_open_module()
     for target in ("consumer.decide.env_for", "consumer.poll.env_for"):
         patcher = patch(target, return_value={})
         patcher.start()

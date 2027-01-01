@@ -28,17 +28,34 @@ issue you notice in your final reasoning instead of touching it.
 
 ## Plugin authoring: Core-side state is reconciled, never hand-seeded
 
-When the repo is a plugin (`biffo.plugin.json` at the root), anything it keeps in Core's database (workflow
-definitions, seeded agent rows, catalog rows) must be reconciled on startup, never seeded once by a hand-run script:
-a deploy never updates hand-seeded state, so the change is "delivered" yet not live. Report the reconcile by
-declaring `{"reconcile": {"status_url": "<endpoint>"}}` in `biffo.plugin.json`; the endpoint returns JSON
-`{"sha": "<plugin sha last reconciled>"}`. `delivered()` then needs a reconcile at or after the deployed sha.
+When the repo is a plugin (`biffo.plugin.json` at the root), state the plugin seeds in Core's database (workflow
+definitions, agent rows, catalog rows) is reconciled on startup, never seeded by a hand-run script: a deploy does
+not update hand-seeded state, so the change is "delivered" yet not live.
+
+Report the reconcile with both of these:
+
+- declare `{"reconcile": {"status_url": "https://<domain>/api/v1/plugins/<name>/reconcile-status"}}` in
+  `biffo.plugin.json`;
+- call the SDK's `report_reconciled()` (`biffo-plugin-sdk` 1.10 or later) only after every reconcile step has
+  succeeded.
+
+The shared plugin host serves that endpoint, not the plugin: do not write the route yourself. It returns
+`{"sha": "<plugin sha last reconciled>"}` once reported and 503 until then. `delivered()` then needs a reconcile at
+or after the deployed sha. The full contract is "Reconcile status" in `packages/python-sdk/README.md` of the
+template repo.
 
 ## Failed CI comes first
 
 When the brief has a "Failed CI on this head" section, read each failed log in full first (the `gh run view ...
 --log-failed` command it gives) and fix what it shows, alongside the prosecutor's findings. A FIXED that leaves a
 failing test from that section failing is not a fix.
+
+## Review feedback
+
+When the brief has a "Review feedback" section, a reviewer rejected the PR: fix what the review names and nothing
+else. Check each finding against the current code, since a review of an earlier commit may already be addressed. A
+finding you judge wrong is not implemented: return COULD_NOT_FIX and give the reason (also when nothing is left to
+change), so a person resolves the review.
 
 ## Verify your own fix before claiming it
 
@@ -93,6 +110,21 @@ Check: <the failing check name, if any>
 Evidence: <what you observed>
 Proposed fix: <what should change>
 ```
+
+## Could not run tests
+
+If the environment stopped the tests from running (a missing library or tool, a wrong runtime version), add this
+section to your final message, before the VERDICT line, whatever your verdict. The fleet files it as a fleet fault.
+
+```
+### Could not run tests
+Cause: <the missing library, tool or version, on one line>
+Command: <the command you tried, on one line>
+```
+
+Write it only when the tests could not run, never when they ran and failed. Name only what is missing in `Cause`
+(for example `libcurl.so.4 is missing`), so a repeat is recognised. Do not put your section inside a code fence: a
+fenced one is ignored.
 
 ## How your verdict is recorded
 

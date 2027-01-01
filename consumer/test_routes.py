@@ -2,12 +2,16 @@ import unittest
 from unittest.mock import patch
 
 from consumer import decide as D
-from consumer._testing import labels_written, no_decider, pr_names_no_issue
+from consumer._testing import labels_written, no_decider, no_review_open_module, pr_names_no_issue
 from consumer.transition import Item
 from consumer.routes import DECISION, FAILURE, CLOSED, ROUTES, apply_route, route_for
 from verdict.tokens import TOKENS
 
 SHA = "abc"
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class ProsecutorRoutesTest(unittest.TestCase):

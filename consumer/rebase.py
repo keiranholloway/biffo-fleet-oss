@@ -297,7 +297,8 @@ def resolve_conflict(repo_full_name: str, pr_number: int, head_ref: str, base_re
             # list it was not given, and nothing is committed or pushed.
             raise RuntimeError(f"resolve_conflict: {repo_full_name}#{pr_number}: the merge's unmerged files "
                                f"{'could not be listed' if conflicted_files is COULD_NOT_READ else 'are none'}")
-        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
+        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name,
+                                              number=pr_number)
         from consumer.build import _head_of
 
         head = _head_of(repo_full_name, pr_number) or head_ref

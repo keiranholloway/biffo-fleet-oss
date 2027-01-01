@@ -35,7 +35,7 @@ CONFIG_DESCRIPTIONS = {
     "app.key_path": "Path of the App's private key (PEM, mode 0600).",
     "owners.logins": "Human logins whose comments count as the owner's. The first is the primary owner.",
     "owners.legacy_fleet_logins": "Logins the fleet wrote as before it was a GitHub App, kept so old history is still recognised.",
-    "repos.fleet": "The repo holding this fleet's own code: self-deploy, fleet faults, edge deploy, temp hygiene. Empty (the default, and what `setup` leaves): the liveness report is one \"Fleet liveness\" issue per enabled repo, listing only that repo's stuck items; the lost-login notice and other install-wide notices are one issue in the first enabled private repo (else the first enabled one), in name order; a fleet fault is filed nowhere, and the item goes to `needs-human` with its cause in a comment; self-deploy, the edge-deploy issue and the `agent_ran` check do not run. A report that cannot be written is logged.",
+    "repos.fleet": "The repo holding this fleet's own code: self-deploy, fleet faults, edge deploy, temp hygiene. Empty (the default, and what `setup` leaves): the liveness report is one \"Fleet liveness\" issue per enabled repo, listing only that repo's stuck items, and the held list one \"Fleet held items\" issue per enabled repo, listing only that repo's held items; the lost-login notice and other install-wide notices are one issue in the first enabled private repo (else the first enabled one), in name order; a fleet fault is filed nowhere, and the item goes to `needs-human` with its cause in a comment; so does an item whose fleet gap was recorded before the setting was removed, when its runs or retries next reach that gap; self-deploy, the edge-deploy issue and the `agent_ran` check do not run. A report that cannot be written is logged.",
     "repos.template": "Optional upstream template repo that template-owned changes are routed to. Setting it enables the `biffo` extension unless `[extensions] enabled` says otherwise.",
     "repos.enabled": "List of `owner/repo` the fleet acts on.",
     "repos.enabled_file": "File with one `owner/repo` per line, read fresh each time. Used when `enabled` is not given.",
@@ -45,8 +45,23 @@ CONFIG_DESCRIPTIONS = {
     "aws.edge_log_group": "CloudWatch log group of that Lambda (default `/aws/lambda/<edge_lambda_name>`).",
     "aws.ingress_url": "Public webhook URL GitHub delivers to; `biffo-fleet doctor` probes it (default unset).",
     "aws.dashboard_bucket": "S3 bucket the poller writes the public usage-limit status (`fleet-status.json`) and the hourly `fleet-metrics.json` to; unset, nothing is published (`fleet-metrics.json` is still written to the state directory).",
+    "smoke.commands": "Table of `owner/repo` = a short command `doctor` and each poller start run on a fresh checkout of the base branch, after installing dependencies, in the environment agents get. Only enabled repos are run. Default: none, so no repo code is run.",
+    "smoke.timeout_seconds": "Time limit in seconds for each smoke command (default 300). The dependency install has its own 300 second limit.",
     "agents.heavy_hook_repos": "Repos whose pre-push hook legitimately runs for minutes.",
+    "pr.title_format": "Table of repo to the title of the PRs the fleet opens there, also the commit and squash subject: "
+                       "`{title}` (as written), `{type}` (its Conventional Commit prefix, else `feat`), `{subject}` "
+                       "(the title without it), `{issue}`. Unset: the title written to the repo's `CONTRIBUTING.md`, "
+                       "else `type: summary`.",
+    "pr.template": "Table of repo to the path of its PR template, when it is not at a usual place such as "
+                   "`.github/pull_request_template.md`. The PR body follows the template.",
+    "pr.review_wait_minutes": "Table of `owner/repo = minutes`: how long a PR whose required review has not arrived "
+                              "waits for it before a person is asked (default 30; `0`: no reviewer is expected, ask "
+                              "at once).",
     "agents.max_consecutive_rebases": "Rebases of one PR the rebaser may resolve in a row before the PR waits on the merge order (default 5, at least 1).",
+    "agents.claim_grace_minutes": "The liveness scan releases an in-progress issue back to `ready` when no run holds it and it was claimed more than this many minutes ago (default 10, at least 1).",
+    "agents.headroom_percent": "Dispatch is deferred while the filesystem holding the work root (`[paths] work_dir`) has more than this percentage of its space or inodes used (default 85; above 0, at most 100). It is the whole filesystem, not only the fleet's files; in a container, the data volume's.",
+    "agents.headroom_min_free_gb": "Judge space by free room instead of percentage: dispatch is deferred while that filesystem has fewer than this many GB (10^9 bytes) free (default `0`: use `headroom_percent`). When set, `headroom_percent` applies to inodes only.",
+    "agents.readonly_extra_permissions": "Table of `owner` or `owner/repo` = list of extra permissions, read level only, added to the agents' read-only token (default: none). Allowed: `administration`, `deployments`, `discussions`, `environments`, `merge_queues`, `packages`, `pages`, `repository_projects`, `security_events`, `vulnerability_alerts`. The token covers every repo of the owner's installation.",
     "agents.timeouts": "Table of `owner/repo = seconds`: per-repo agent wall-clock cap (default 600).",
     "self_deploy.restart_window_minutes": "Longest a merged fleet release waits for a moment with no agent running before the poller restarts onto it (default 60; `0` restarts after each merge).",
     "retries.per_item": "Retries a step gets on an item the fleet could not read or write, at the following check passes, before the item waits on a fleet-gap issue (default 3; `0` allows none).",

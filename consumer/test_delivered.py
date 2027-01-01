@@ -1,10 +1,12 @@
 """checks.delivered(repo, sha): when is a merged change running where the repo's code runs; and the closer and live
 verifier never run a live check (or a paid run) while it is not."""
 import dataclasses
+import io
 import json
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -44,7 +46,7 @@ class Base(unittest.TestCase):
 class InstanceTest(Base):
     def delivered(self, deploy):
         with patch("consumer.checks._read_file", return_value=("absent", None)), \
-             patch("consumer.deploy_gate.deploy_workflow", return_value="deploy.yml"), \
+             patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]), \
              patch("consumer.checks.workflow_succeeded", return_value=deploy), \
              patch("consumer.dev_dispatch.will_run", return_value=True):
             return checks.delivered("o/app", SHA)
@@ -60,9 +62,21 @@ class InstanceTest(Base):
     def test_a_failed_deploy_is_failed(self):
         self.assertTrue(self.delivered({**pending("failure"), "failed": True}).get("failed"))
 
+    def test_a_change_with_nothing_to_deploy_does_not_fail_with_an_earlier_deploy(self):
+        def deploy(repo, workflow, sha):
+            return pending() if sha == SHA else {**pending("failure"), "failed": True}
+
+        with patch("consumer.checks._read_file", return_value=("absent", None)), \
+             patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]), \
+             patch("consumer.checks.workflow_succeeded", side_effect=deploy), \
+             patch("consumer.dev_dispatch.will_run", return_value=False), \
+             patch("consumer.dev_dispatch._trigger_events", return_value={"push": {}}), \
+             patch("consumer.dev_dispatch._deploy_matching_ancestor", return_value="b" * 40):
+            self.assertTrue(checks.delivered("o/app", SHA)["ok"])
+
     def test_no_running_system_is_met_at_merge(self):
         with patch("consumer.checks._read_file", return_value=("absent", None)), \
-             patch("consumer.deploy_gate.deploy_workflow", return_value=None):
+             patch("consumer.deploy_gate.deploy_workflows", return_value=[]):
             r = checks.delivered("o/lib", SHA)
         self.assertTrue(r["ok"])
         self.assertIn("at merge", r["evidence"])
@@ -83,7 +97,7 @@ class PluginTest(Base):
              patch("consumer.repos.load_enabled_repos", return_value=frozenset({PLUGIN, INSTANCE, "o/other"})), \
              patch("consumer.checks._compare", return_value=contains), \
              patch("consumer.checks._last_commit_touching", return_value="d" * 40), \
-             patch("consumer.deploy_gate.deploy_workflow", return_value="deploy.yml"), \
+             patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]), \
              patch("consumer.checks.workflow_succeeded", return_value=deploy), \
              patch("consumer.checks._gh", return_value=MagicMock(returncode=0, stdout="", stderr="")) as gh:
             r = checks.delivered(PLUGIN, SHA)
@@ -188,7 +202,7 @@ class PluginTest(Base):
 class NonPluginTest(Base):
     def test_a_non_plugin_repo_never_dispatches(self):
         with patch("consumer.checks._read_file", return_value=("absent", None)), \
-             patch("consumer.deploy_gate.deploy_workflow", return_value="deploy.yml"), \
+             patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]), \
              patch("consumer.checks.workflow_succeeded", return_value=pending()), \
              patch("consumer.dev_dispatch.will_run", return_value=True), \
              patch("consumer.checks._gh", return_value=MagicMock(returncode=0, stdout="", stderr="")) as gh:
@@ -213,7 +227,7 @@ class ReconcileTest(PluginTest):
              patch("consumer.repos.load_enabled_repos", return_value=frozenset({PLUGIN, INSTANCE})), \
              patch("consumer.checks._compare", return_value=contains), \
              patch("consumer.checks._last_commit_touching", return_value="d" * 40), \
-             patch("consumer.deploy_gate.deploy_workflow", return_value="deploy.yml"), \
+             patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]), \
              patch("consumer.checks.workflow_succeeded", return_value=ok()), \
              patch("consumer.checks._dir_exists", return_value=False), \
              patch("consumer.checks._fetch_reconcile", return_value=reported):
@@ -242,6 +256,96 @@ class ReconcileTest(PluginTest):
         with patch("consumer.waiting._merged_referencing_pr_commits", return_value=[SHA]), \
              patch("consumer.checks.delivered", return_value=ok()):
             self.assertEqual(verify.core_state_note(PLUGIN, 5), "")
+
+
+class MergedPrMarkerTest(unittest.TestCase):
+    def test_the_merged_pr_path_marks_the_posted_record_and_the_closer_evidence(self):
+        from consumer import verify
+        from consumer.owner_comments import OwnerInput
+
+        record = ("<!-- biffo-verification-record v1 -->\n### Verification record\n\n"
+                  "- [pass] the page works live in production\n  - evidence: saw it\n")
+        body = "## Done when\n- the page works live in production\n"
+        stubs = {"fetch_issue": {"title": "t", "body": body}, "already_verified": "", "delivery_gate": None,
+                 "checkout_pr": WORKDIR, "write_dispatch_status": None, "install_dependencies": "", "env_for": {},
+                 "cleanup": None, "owner_input": OwnerInput([], ""), "fleet_evidence_for": "",
+                 "run_verifier": (record, "full"), "post_issue_comment": True, "check_issue_closure": "CLOSE"}
+        mocks = {}
+        for name, value in stubs.items():
+            p = patch(f"consumer.verify.{name}", return_value=value)
+            mocks[name] = p.start()
+            self.addCleanup(p.stop)
+        with patch("consumer.waiting._merged_referencing_pr_commits", return_value=[SHA]), \
+             patch("consumer.checks.delivered", return_value={**ok(), "core_state": "unverified"}):
+            verify.verify_from_merged_pr(PLUGIN, 9, "Refs #5", "main")
+        self.assertIn("Core-side state unverified", mocks["post_issue_comment"].call_args.args[2])
+        self.assertIn("Core-side state unverified",
+                      mocks["check_issue_closure"].call_args.kwargs["extra_evidence"])
+
+
+class ReconcileReadTest(Base):
+    """The real _fetch_reconcile against the plugin host's answers."""
+
+    URL = "https://x/reconcile"
+    MANIFEST = json.dumps({"name": "scout", "reconcile": {"status_url": URL}})
+    NOT_YET = "Plugin 'scout' has not reported a successful reconcile."
+
+    def answer(self, code, detail):
+        err = urllib.error.HTTPError(self.URL, code, "x", {}, io.BytesIO(json.dumps({"detail": detail}).encode()))
+        return patch("urllib.request.urlopen", side_effect=err)
+
+    def core_state(self):
+        return checks._core_state(PLUGIN, SHA, "delivered", self.MANIFEST)
+
+    def test_the_hosts_not_reconciled_503_is_not_met_and_not_an_error(self):
+        with self.answer(503, self.NOT_YET):
+            state, why = self.core_state()
+        self.assertEqual(state, "stale")
+        self.assertFalse(why.startswith("error:"), why)
+
+    def test_any_other_failure_is_unreadable(self):
+        for code, detail in ((503, "Service Unavailable"),
+                             (503, "Plugin 'scout' reconciled, but its vendored sha is not recorded."),
+                             (500, self.NOT_YET), (404, "Not Found")):
+            with self.answer(code, detail):
+                self.assertEqual(self.core_state()[0], "unreadable", (code, detail))
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+            self.assertEqual(self.core_state()[0], "unreadable")
+
+    def gate(self, code, detail):
+        from consumer import pool, verify
+
+        prov = json.dumps({"origin": f"https://github.com/{PLUGIN}", "sha": SHA})
+
+        def read(repo, path, ref=None):
+            if repo == PLUGIN:
+                return "ok", self.MANIFEST
+            return ("ok", prov) if (repo, path) == (INSTANCE, PROV) else ("absent", None)
+
+        with self.answer(code, detail), patch("consumer.checks._read_file", side_effect=read), \
+             patch("consumer.repos.load_enabled_repos", return_value=frozenset({PLUGIN, INSTANCE})), \
+             patch("consumer.checks._dir_exists", return_value=False), \
+             patch("consumer.checks._last_commit_touching", return_value="d" * 40), \
+             patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]), \
+             patch("consumer.checks.workflow_succeeded", return_value=ok()), \
+             patch("consumer.waiting._merged_referencing_pr_commits", return_value=[SHA]), \
+             patch("consumer.waiting.wait_or_keep", return_value=True) as wait:
+            try:
+                return verify.delivery_gate(PLUGIN, 5), wait
+            except pool.RecordUnread:
+                return pool.RecordUnread, wait
+
+    def test_the_gate_waits_on_delivered_while_not_reconciled(self):
+        out, wait = self.gate(503, self.NOT_YET)
+        self.assertIn("WAITING", out)
+        self.assertEqual(wait.call_args.kwargs["checks"], [("delivered", (PLUGIN, SHA))])
+
+    def test_the_gate_still_defers_on_a_real_read_failure(self):
+        out, wait = self.gate(503, "Service Unavailable")
+        from consumer import pool
+
+        self.assertIs(out, pool.RecordUnread)
+        wait.assert_not_called()
 
 
 class LocalTest(Base):
@@ -291,6 +395,7 @@ class CloserTest(CloserBase):
              patch("consumer.closure.default_branch_ci_evidence", return_value=""), \
              patch("consumer.closure.live_instance_gate", return_value=None), \
              patch("consumer.closure.owner_blocks_close", return_value=None), \
+             patch("consumer.closure.unanswered_owner_scope", return_value=[]), \
              patch("consumer.closure.run_closure_check",
                    return_value=("UNVERIFIED", "could not observe\nVERDICT: UNVERIFIED")), \
              patch("consumer.waiting._merged_referencing_pr_commits", return_value=[SHA]), \
@@ -370,7 +475,7 @@ class LocalOriginTest(Base):
              patch("consumer.repos.load_enabled_repos", return_value=frozenset({self.REPO, INSTANCE})), \
              patch("consumer.checks._compare", return_value=contains), \
              patch("consumer.checks._last_commit_touching", return_value="d" * 40), \
-             patch("consumer.deploy_gate.deploy_workflow", return_value="deploy.yml"), \
+             patch("consumer.deploy_gate.deploy_workflows", return_value=["deploy.yml"]), \
              patch("consumer.checks.workflow_succeeded", return_value=deploy or ok()), \
              patch("consumer.checks._gh", side_effect=gh_call) as gh, \
              patch("consumer.checks._start_resync", return_value="resync started") as resync:

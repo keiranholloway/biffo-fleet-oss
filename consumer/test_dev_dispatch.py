@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer._testing import no_decider
 from consumer import closure, dev_dispatch, issue_state, waiting
 from consumer.owner_comments import OwnerInput
@@ -234,7 +235,7 @@ class WaitOutcomeTest(unittest.TestCase):
 
     def test_a_successful_run_reruns_the_closer(self):
         out, fault, rerun = self.recheck(True, False)
-        rerun.assert_called_once_with("o/r", 212)
+        rerun.assert_called_once_with("o/r", 212, trigger=run_item.MET_WAIT)
         fault.assert_not_called()
 
     def test_a_failed_run_goes_to_needs_human_naming_the_dispatch(self):
@@ -326,3 +327,63 @@ class MultiEnvironmentWorkflowTest(unittest.TestCase):
         gated = PINNED_STAGING.replace("    environment: staging\n",
                                        "    environment: staging\n    if: github.ref == 'refs/heads/staging'\n")
         self.assertIsNone(self.check(gated, {}, path="deploy.yml")[0])
+
+
+class PathFilterGlobTest(unittest.TestCase):
+    """`**/` matches zero or more directories, as GitHub's filter syntax does."""
+
+    def test_double_star_slash_matches_no_directory(self):
+        for pattern, name in (("**/*.tf", "main.tf"), ("modules/**/*.tf", "modules/main.tf"),
+                              ("**/README.md", "README.md"), ("**/docs/**", "docs/hello.md")):
+            self.assertTrue(dev_dispatch._matches([pattern], name), (pattern, name))
+
+    def test_double_star_slash_still_matches_directories(self):
+        for pattern, name in (("**/*.tf", "a/b/main.tf"), ("modules/**/*.tf", "modules/x/y/main.tf"),
+                              ("**/README.md", "a/README.md"), ("docs**/x.md", "docs/a/x.md")):
+            self.assertTrue(dev_dispatch._matches([pattern], name), (pattern, name))
+
+    def test_double_star_slash_keeps_the_directory_boundary(self):
+        for pattern, name in (("**/README.md", "OLD-README.md"), ("modules/**/*.tf", "modulesmain.tf"),
+                              ("modules/**/*.tf", "other/modules/main.tf"), ("docs**/x.md", "docsx.md")):
+            self.assertFalse(dev_dispatch._matches([pattern], name), (pattern, name))
+
+    def test_a_negated_pattern_takes_back_a_file_at_the_root(self):
+        self.assertFalse(dev_dispatch._matches(["**", "!**/*.md"], "README.md"))
+
+    def test_a_push_of_a_root_file_triggers_and_is_ignored_accordingly(self):
+        self.assertTrue(dev_dispatch._push_runs({"paths": ["**/*.tf"]}, "dev", ["main.tf"]))
+        self.assertFalse(dev_dispatch._push_runs({"paths-ignore": ["**/*.md"]}, "dev", ["README.md"]))
+
+
+class FilterSyntaxTest(unittest.TestCase):
+    """`[]`, `+`, `?` and `\\` follow GitHub's filter syntax."""
+
+    def check(self, cases, expected):
+        for pattern, name in cases:
+            self.assertIs(dev_dispatch._matches([pattern], name), expected, (pattern, name))
+
+    def test_ranges_and_repeats_match(self):
+        self.check((("v[0-9]+.[0-9]+.[0-9]+", "v1.2.3"), ("v[0-9]+.[0-9]+.[0-9]+", "v10.20.30"),
+                    ("v[0-9]*", "v1"), ("v[0-9]+.*", "v2.0"), ("releases/[0-9]+", "releases/10"),
+                    ("**/*.[jt]s", "src/a.ts"), ("**/*.[jt]s", "a.js"), ("[CB]at", "Cat"),
+                    ("[0-9a-f]+", "3fa"), ("[._-]x", "-x"), ("ab+c", "abbbc")), True)
+
+    def test_ranges_and_repeats_do_not_match_more_than_github_does(self):
+        self.check((("v[0-9]+.[0-9]+.[0-9]+", "v1.2"), ("v[0-9]*", "va"), ("releases/[0-9]+", "releases/"),
+                    ("**/*.[jt]s", "src/a.cs"), ("[CB]at", "CBat"), ("ab+c", "ac"), ("[0-9]", "-")), False)
+
+    def test_question_mark_is_zero_or_one_of_the_preceding_character(self):
+        self.check((("*.jsx?", "page.js"), ("*.jsx?", "page.jsx"), ("v[0-9]?", "v"), ("v[0-9]?", "v1")), True)
+        self.check((("*.jsx?", "page.jsxx"), ("*.jsx?", "page.jsa"), ("v[0-9]?", "v12"), ("a?", "ab")), False)
+
+    def test_a_backslash_makes_the_next_character_literal(self):
+        self.check(((r"a\+b", "a+b"), (r"a\?", "a?"), (r"\[x]", "[x]"), (r"a\*", "a*"), (r"\!x", "!x"),
+                    (r"a\++", "a++")), True)
+        self.check(((r"a\+b", "aab"), (r"a\*", "ab"), (r"\[x]", "x")), False)
+
+    def test_syntax_with_nothing_to_act_on_is_literal(self):
+        self.check((("+a", "+a"), ("a[", "a["), ("a[]", "a[]"), ("[9-0]", "9"), ("*+", "x+"), ("a+?", "a?")), True)
+
+    def test_a_version_tag_filter_and_a_path_filter_trigger_a_push(self):
+        self.assertTrue(dev_dispatch._push_runs({"branches": ["releases/[0-9]+"], "paths": ["*.jsx?"]},
+                                                "releases/10", ["page.js"]))

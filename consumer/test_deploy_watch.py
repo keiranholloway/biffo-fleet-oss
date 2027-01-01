@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 from consumer import deploy_watch
 from consumer.test_no_verdict import Fake
 from consumer import no_verdict
+from consumer.owner_comments import OwnerInput
 
 SAMPLE = (
     "Looked at the run.\n\n"
@@ -177,6 +178,14 @@ class WatchPipelineTest(unittest.TestCase):
         self.assertIn("failed", self.call())
 
 
+def never_checked(cls):
+    """Every issue reads as not checked before, so each green run reaches the closer (test_later_green.py covers the
+    record of the last check)."""
+    cls = patch("consumer.later_green.owner_input", new=lambda item: OwnerInput([], ""))(cls)
+    return patch("consumer.later_green._fixes", new=lambda item: None)(cls)
+
+
+@never_checked
 class ClearOnSuccessTest(unittest.TestCase):
     ISSUE = {"number": 9, "title": "t", "body": "Deploy failure diagnosed from workflow run u.\n\nWorkflow: Deploy\nBranch: main\n\nTransient 500."}
 
@@ -209,6 +218,7 @@ class ClearOnSuccessTest(unittest.TestCase):
         chk.assert_not_called()
 
 
+@never_checked
 class ClearOnSuccessUnreadTest(unittest.TestCase):
     """The first issue whose closure check cannot read its record defers the delivery and ends the loop (#1202).
     The delivery is redelivered, and every redelivery re-runs the closer on each issue it reached: one that skipped
@@ -249,6 +259,7 @@ class ClearOnSuccessUnreadTest(unittest.TestCase):
             self.assertEqual(self.run_deliveries(finder, clear, workflow, bad=4), [3, 4, 3, 4, 3, 4], finder)
 
 
+@never_checked
 class CiWatchTest(unittest.TestCase):
     OPEN = {"number": 9, "title": "t", "body": "Deploy failure diagnosed from workflow run u.\n\nWorkflow: CI\nBranch: dev\n\nx"}
 

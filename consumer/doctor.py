@@ -6,6 +6,7 @@ Exit status is 1 when any check failed (warnings do not fail).
 """
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import stat
@@ -13,10 +14,11 @@ import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable
 
-from consumer import app_spec, config
+from consumer import app_spec, config, could_not_run, runtimes, smoke
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 TOOL_FIXES = {
@@ -109,6 +111,10 @@ class Probes:
     sqs_attributes: Callable[[str], dict] = _sqs_attributes
     repo_labels: Callable[[str], set] = _repo_labels
     delivery_log: Callable[[], None] = _delivery_log
+    declared_runtimes: Callable[[str], dict] = runtimes.read_declarations
+    agent_runtime: Callable[..., str | None] = runtimes.installed_version
+    agent_path: Callable[[], tuple[str | None, str]] = runtimes.agent_path_source
+    smoke: Callable[[str, str, int], str | None] = smoke.run
     environ: dict = field(default_factory=lambda: dict(os.environ))
 
 
@@ -161,6 +167,37 @@ def check_config(path: Path) -> tuple[Result, config.Config | None]:
     return Result("config", OK, str(path)), cfg
 
 
+def check_fleet_repo(cfg: config.Config) -> Result:
+    """Says where fleet faults go. A warning with no `[repos] fleet`: some faults then reach nobody but the log.
+    `setup` prints this as part of its doctor step."""
+    if cfg.fleet_repo:
+        return Result("fleet-repo", OK, f"fleet faults are filed as issues in {cfg.fleet_repo}")
+    return Result(
+        "fleet-repo", WARN,
+        "[repos] fleet is empty, so no fleet fault issue is filed: a fault that stops an issue or pull request puts "
+        "it at `needs-human` with the cause in a comment, and any other fault (low disk space, or a read-only token "
+        "that cannot be minted, say) is only written to the fleet's log",
+        "to have faults filed as issues, set [repos] fleet in config.toml to the repo holding this fleet's own code "
+        "(your copy of biffo-fleet, not a product repo) with the App installed on it; to leave it empty, watch the log")
+
+
+def check_could_not_run(cfg: config.Config) -> list[Result]:
+    """Agents' recent "could not run tests" reports, one line per repo: with no `[repos] fleet` they are filed
+    nowhere."""
+    entries = sorted(could_not_run.recorded(cfg.state_dir).values(), key=lambda r: r["repo"])
+    return [
+        Result(
+            "could-not-run",
+            WARN,
+            f"{r['repo']}: tests could not run: {'; '.join(r['causes'])} "
+            f"(last reported {datetime.fromtimestamp(r['at'], UTC):%Y-%m-%d} on {r['link']})",
+            "add the missing library, tool or version to the fleet's environment; the line goes when the repo's "
+            "smoke command next passes, or 14 days after the last report",
+        )
+        for r in entries
+    ]
+
+
 def check_app_permissions(p: Probes) -> Result:
     try:
         installs = p.installation_permissions()
@@ -177,6 +214,37 @@ def check_app_permissions(p: Probes) -> Result:
                       "; ".join(f"{o} lacks {', '.join(m)}" for o, m in sorted(bad.items())),
                       "add the missing permissions in the App's settings, then accept them on the installation")
     return Result("app-permissions", OK, f"{len(installs)} installation(s) grant the declared permissions")
+
+
+def check_readonly_extra_permissions(p: Probes, cfg: config.Config) -> Result | None:
+    """The opted-in extra read permissions of the agents' token, and any an installation does not grant. None (no
+    line in the report) when nothing is opted in."""
+    extras = {key: names for key, names in sorted(cfg.readonly_extra_permissions.items()) if names}
+    if not extras:
+        return None
+    name = "agent-extra-permissions"
+    in_use = "; ".join(f"{key}: {', '.join(names)}" for key, names in extras.items())
+    try:
+        installs = {owner.casefold(): granted for owner, granted in p.installation_permissions().items()}
+    except Exception as e:  # noqa: BLE001
+        return Result(name, FAIL, f"in use: {in_use}; could not read the App's installations: {e}",
+                      "check [app] id and key_path, and that the App is installed on your account")
+    bad = []
+    for key, names in extras.items():
+        granted = installs.get(key.split("/", 1)[0].casefold())
+        if granted is None:
+            bad.append(f"{key}: the App has no installation for this owner")
+            continue
+        missing = [n for n in names if granted.get(n) not in ("read", "write", "admin")]
+        if missing:
+            bad.append(f"{key}: the installation does not grant {', '.join(missing)}")
+    if bad:
+        return Result(name, FAIL, f"in use: {in_use}. Configuration error: {'; '.join(bad)} (the agents' read-only "
+                                  "token cannot be minted while this stands)",
+                      "grant the permission (read) in the App's settings and accept it on the installation, or remove "
+                      "it from [agents.readonly_extra_permissions]")
+    return Result(name, OK, f"agents' read-only tokens also read {in_use} (each token covers every repo of the "
+                            "owner's installation)")
 
 
 def check_ingress(p: Probes, cfg: config.Config | None) -> Result:
@@ -240,6 +308,78 @@ def check_labels(p: Probes, cfg: config.Config | None, wanted: set[str]) -> list
     return out
 
 
+def check_agent_path(p: Probes) -> Result:
+    """Which PATH the runtime and smoke checks search. Without the poller unit's, it is this process's, which may
+    not be the agents'. No unit at all is normal under another supervisor; a unit whose PATH cannot be told is only
+    ever a warning."""
+    path, source = p.agent_path()
+    if path:
+        return Result("agent-path", OK, f"agents' PATH read from {source}")
+    detail = f"{source}: runtimes and smoke commands are checked on this process's PATH"
+    if source.startswith(runtimes.NO_UNIT):
+        return Result("agent-path", OK, detail)
+    return Result("agent-path", WARN, detail,
+                  "leave one poller service with an `Environment=PATH=` line in that directory (`biffo-fleet service "
+                  "install` writes one); under another supervisor, run doctor with the PATH it gives the poller")
+
+
+def check_runtimes(p: Probes, cfg: config.Config | None) -> list[Result]:
+    """A repo declaring a Node or Python the fleet's agents do not run: they cannot test it as its CI does. Only
+    ever a warning."""
+    if cfg is None:
+        return []
+    out = []
+    installed = functools.cache(p.agent_runtime)
+    for repo in sorted(cfg.enabled_repo_list()):
+        try:
+            found = runtimes.compare_repo(p.declared_runtimes(repo), installed)
+        except Exception as e:  # noqa: BLE001
+            out.append(Result(f"runtime:{repo}", WARN, f"{repo}: could not be checked: {e}",
+                              "check the App is installed on the repo with contents permission, then run doctor again"))
+            continue
+        warned = [_runtime_warning(repo, f) for f in found if f.status != runtimes.MATCH]
+        if warned:
+            out.extend(warned)
+            continue
+        detail = "; ".join(f"{f.file} declares {f.declared}, installed {f.installed}" for f in found)
+        out.append(Result(f"runtime:{repo}", OK, detail or "declares no Node or Python version"))
+    return out
+
+
+def _runtime_warning(repo: str, f: runtimes.Finding) -> Result:
+    name, tool = f"runtime:{repo}", runtimes.TOOLS[f.runtime]
+    if f.status == runtimes.UNCHECKED:
+        probe = "uv python find" if f.uv else f"{tool} --version"
+        return Result(name, WARN, f"{repo}: {f.file} could not be checked: {f.reason}",
+                      f"check {f.file} on the repo's base branch and that `{probe}` works, then run doctor again")
+    fix = (f"run `uv python install {f.declared.split()[0]}` as the user the fleet's agents run as" if f.uv else
+           f"install the declared {f.runtime} where the fleet's agents find `{tool}` on PATH")
+    return Result(name, WARN, f"{repo}: {f.file} declares {f.runtime} {f.declared}, but {f.have()}",
+                  f"{fix} (in a container, build a derived image)")
+
+
+def check_smoke(p: Probes, cfg: config.Config | None) -> list[Result]:
+    """Each enabled repo's configured smoke command, run as an agent would run it. A repo without one runs nothing."""
+    if cfg is None:
+        return []
+    out = []
+    for repo in sorted(cfg.enabled_repo_list()):
+        command = cfg.smoke_commands.get(repo, "").strip()
+        if not command:
+            continue
+        try:
+            cause = p.smoke(repo, command, cfg.smoke_timeout_seconds)
+        except Exception as e:  # noqa: BLE001
+            cause = f"could not be run: {e}"
+        if cause is None:
+            out.append(Result(f"smoke:{repo}", OK, "the smoke command passed"))
+            continue
+        out.append(Result(f"smoke:{repo}", FAIL, " ".join(cause.split()),
+                          "add the missing library, tool or version where the fleet's agents run (see Extra tools in "
+                          "docs/operating/organisation.md), or correct [smoke.commands] in config.toml"))
+    return out
+
+
 def run_checks(p: Probes | None = None, path: Path | None = None) -> list[Result]:
     from consumer.onboard import canonical_labels
 
@@ -248,13 +388,23 @@ def run_checks(p: Probes | None = None, path: Path | None = None) -> list[Result
     results.append(check_claude_login(p))
     cfg_result, cfg = check_config(path or config.config_path())
     results.append(cfg_result)
+    if cfg is not None:
+        results.append(check_fleet_repo(cfg))
     results.append(check_app_permissions(p))
+    if cfg is not None and (extra := check_readonly_extra_permissions(p, cfg)):
+        results.append(extra)
     if cfg is not None and cfg.event_source == "delivery-log":  # no AWS: neither ingress nor queue to check
         results.append(check_delivery_log(p))
     else:
         results.append(check_ingress(p, cfg))
         results.append(check_sqs(p))
     results.extend(check_labels(p, cfg, set(canonical_labels())))
+    if cfg is not None:
+        results.append(check_agent_path(p))
+    results.extend(check_runtimes(p, cfg))
+    results.extend(check_smoke(p, cfg))
+    if cfg is not None:
+        results.extend(check_could_not_run(cfg))  # after the smoke commands: a pass drops the repo's reports
     return results
 
 

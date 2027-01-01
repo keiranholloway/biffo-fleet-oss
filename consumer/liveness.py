@@ -6,6 +6,8 @@ it looks for:
 * an issue `ready` and unclaimed for over READY_UNCLAIMED_SECONDS while the repo is below its
   in-progress cap;
 * a claim (an issue lease) held for over CLAIM_HELD_SECONDS;
+* an in-progress issue with no lease holder, claimed over `[agents] claim_grace_minutes` ago: it is also
+  released to `ready`, as startup does (poll.release_unheld_claim());
 * an open PR authored by the fleet with no state label, no lease and no update for over
   PR_NO_STATE_SECONDS (it is stranded: nothing will ever run for it);
 * a `waiting` item none of whose conditions can still flip (every one is an item that is a closed-unmerged PR,
@@ -37,7 +39,7 @@ from consumer import capability_gap, config, intake, lease, reports, usage_limit
 from consumer.credentials import env_for
 from consumer import waiting
 from consumer.issue_state import (
-    RECOGNISED_STATE_LABELS, STATE_NEEDS_HUMAN, STATE_READY, STATE_WAITING, in_progress_count,
+    IN_PROGRESS_LABELS, RECOGNISED_STATE_LABELS, STATE_NEEDS_HUMAN, STATE_READY, STATE_WAITING, in_progress_count,
     max_in_progress_per_repo,
 )
 from consumer.model_state import _is_decision_ask
@@ -108,7 +110,7 @@ def _gh_list(repo: str, args: list[str]):
 def _list(repo: str, label: str):
     """The repo's open issues with `label`; COULD_NOT_READ when they cannot be listed (never "none")."""
     return _gh_list(repo, ["issue", "list", "--repo", repo, "--state", "open", "--label", label, "--limit", "200",
-                           "--json", "number,title,updatedAt"])
+                           "--json", "number,title,body,updatedAt"])
 
 
 def _list_prs(repo: str):
@@ -123,7 +125,7 @@ def _list_items(repo: str, label: str) -> list[dict]:
     out: list[dict] = []
     for kind in ("issue", "pr"):
         rows = _gh_list(repo, [kind, "list", "--repo", repo, "--state", "open", "--label", label, "--limit", "200",
-                               "--json", "number,labels,author" if kind == "pr" else "number,labels"])
+                               "--json", "number,labels,author" if kind == "pr" else "number,labels,title,body"])
         if rows is COULD_NOT_READ:
             _note_unread(repo, f"its `{label}` {kind}s")
             continue
@@ -156,8 +158,8 @@ def is_decision(comments) -> bool:
 
 
 def _target_info(target) -> dict | None:
-    """{state, labels, is_pr, merged, comments} of a wait target; None when unreadable. `comments` is COULD_NOT_READ
-    when they alone could not be read (never "none")."""
+    """{state, labels, is_pr, fault, merged, comments} of a wait target; None when unreadable. `comments` is
+    COULD_NOT_READ when they alone could not be read (never "none")."""
     repo, number = target
     data = waiting._gh_json(repo, ["api", f"repos/{repo}/issues/{number}"])
     if not isinstance(data, dict):
@@ -166,7 +168,8 @@ def _target_info(target) -> dict | None:
     pr = data.get("pull_request")
     return {"state": str(data.get("state") or "").lower(),
             "labels": [l.get("name") for l in data.get("labels") or [] if isinstance(l, dict)],
-            "is_pr": bool(pr), "merged": bool(isinstance(pr, dict) and pr.get("merged_at")),
+            "is_pr": bool(pr), "fault": capability_gap.is_fault_row(repo, data),
+            "merged": bool(isinstance(pr, dict) and pr.get("merged_at")),
             "comments": comments if isinstance(comments, list) else COULD_NOT_READ}
 
 
@@ -180,7 +183,7 @@ def _target_dead(target) -> str | None:
         if info["is_pr"] and not info["merged"]:
             return "a closed-unmerged PR"
         return None
-    if STATE_NEEDS_HUMAN not in info["labels"]:
+    if STATE_NEEDS_HUMAN not in info["labels"] or info.get("fault"):
         return None
     if info["comments"] is COULD_NOT_READ:  # not "no question": the scan does not report the repo clear
         _note_unread(target[0], f"the comments of the wait target #{target[1]}")
@@ -203,8 +206,49 @@ def stuck_waits_and_parks(repo: str) -> list[str]:
             names = ", ".join(f"{t[0]}#{t[1]} ({w})" for t, w in zip(rec["targets"], why))
             lines.append(f"- {repo}#{row['number']} -- `waiting` on conditions that can never flip: {names}")
     for row in _list_items(repo, STATE_NEEDS_HUMAN):
+        if capability_gap.is_fault_row(repo, row):
+            continue
         if not is_decision(row.get("comments")):
             lines.append(f"- {repo}#{row['number']} -- `needs-human` but not a DECISION (no question and options)")
+    return lines
+
+
+def unheld_claims(repo: str, now: float) -> list[str]:
+    """Releases each in-progress issue of `repo` that has no lease holder and was claimed (its lease last taken; with
+    no lease file, the issue last updated) longer ago than the grace period, and returns one line for each."""
+    from consumer import poll  # lazy: poll imports this module
+
+    grace = config.get().claim_grace_minutes * 60
+    lines: list[str] = []
+    for label in sorted(IN_PROGRESS_LABELS):
+        rows = _list(repo, label)
+        if rows is COULD_NOT_READ:
+            _note_unread(repo, f"its `{label}` issues")
+            continue
+        for row in rows:
+            number = int(row["number"])
+            name = lease.issue_lease(repo, number)
+            if lease.held_since(name) is not None:
+                continue
+            taken = lease.taken_at(name)
+            age = _age(row.get("updatedAt") if taken is None else taken, now)
+            if age is None or age <= grace:
+                continue
+            found = f"claimed {age / 60:.0f} minutes ago with no holder"
+            try:
+                allowed = intake.may_work_issue(repo, number)
+                if allowed is False:  # not the fleet's to write, as at startup
+                    continue
+                released = None if allowed is not True else poll.release_unheld_claim(
+                    repo, number, "liveness scan", f"liveness scan -- {repo}#{number} {found}, releasing",
+                    f"The liveness scan found this issue {found}. Re-queued as `ready`; it will be claimed again.",
+                    claimed_at=now - age)  # kept if the release fails, so the next scan still finds it
+            except Exception as e:  # noqa: BLE001
+                log(f"liveness: could not release {repo}#{number}: {e!r}")
+                released = None
+            if released is not False:
+                lines.append(f"- {repo}#{number} -- {found}, "
+                             + ("released to `ready`" if released else "could not be released"))
     return lines
 
 
@@ -258,6 +302,8 @@ def _find_stuck(repos, now: float, lines: list[str]) -> list[str]:
                 if ready is COULD_NOT_READ:
                     _note_unread(repo, "its `ready` issues")
                 for row in [] if ready is COULD_NOT_READ else ready:
+                    if capability_gap.is_fault_row(repo, row):
+                        continue
                     age = _age(row.get("updatedAt"), now)
                     if age is not None and age > READY_UNCLAIMED_SECONDS:
                         lines.append(f"- {repo}#{row['number']} -- `ready` and unclaimed for {_hours(age)} "
@@ -273,6 +319,8 @@ def _find_stuck(repos, now: float, lines: list[str]) -> list[str]:
                         and age is not None and age > PR_NO_STATE_SECONDS):
                     lines.append(f"- {repo}#{row['number']} -- open fleet PR with no state label, no lease and "
                                  f"no event for {_hours(age)}")
+            if running:  # None (unreadable) is already noted as not scanned
+                lines.extend(unheld_claims(repo, now))
             lines.extend(stuck_waits_and_parks(repo))
         except Exception as e:  # noqa: BLE001
             log(f"liveness: scan of {repo} failed: {e!r}")

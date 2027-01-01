@@ -22,6 +22,9 @@ behaviour it must touch. Triage reads the issue as written. Items that are ambig
 - An issue that points at another with `Part of #N` or a referenced spec is built against that
   spec's text.
 
+An issue that is clear but too large for one run is split into two to six issues, which the fleet works in order. The
+original waits for them, then is checked against its own done-when. A part is not split again.
+
 ## Label-only intake
 
 An install can name one intake label ([how to set it](../operating/install.md#label-only-intake)). With
@@ -98,6 +101,17 @@ head. The fleet picks the approval up within 15 minutes; an approval of an earli
 who is not an owner login, does not count. After merge the closer checks the need was met
 and the verifier checks the live done-when items. See [Concepts](../concepts/index.md) for the full
 rules, and for concurrency and cost.
+
+A pull request whose review requests changes is not merged: the builder is sent the review's text to
+rework it, within the same attempt budget. If that does not clear it, you are asked to resolve the
+review. A pull request whose required review has not arrived yet waits for it, and is merged once it is
+approved (the reviews are read again at each check pass). If no approval arrives on its head within
+30 minutes (`[pr.review_wait_minutes]`, per repo; `0` where no reviewer is expected), or the head is
+approved and GitHub still requires a review, it comes to you to approve, as a bounds sign-off does; if
+changes are requested after that, the fleet picks it up within 15 minutes. A push that did not come from that
+rework (a base update, a CI fix, a rebase) does not clear the request: the builder is still sent its
+text. Once the builder has been sent and the request is on an older commit than the head, the pull
+request waits for the reviewer to look again, and after 24 hours you are asked to resolve the review.
 
 ## Bounds changes
 

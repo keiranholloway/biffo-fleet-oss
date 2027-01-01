@@ -233,7 +233,7 @@ class ReleaseEscalatedTest(unittest.TestCase):
                 patch("consumer.waiting.env_for", lambda r: {}), \
                 patch("consumer.waiting._stall_is_current", lambda i: current), \
                 patch("consumer.epic_state.current_issue_labels", lambda r, n: labels), \
-                patch("consumer.epic.run_epic_closure", lambda r, n: calls.append(("epic_closer", n)) or "closed"), \
+                patch("consumer.epic.run_epic_closure", lambda r, n, **kw: calls.append(("epic_closer", n)) or "closed"), \
                 patch("consumer.epic.closer_inputs", lambda *a: "inputs"), \
                 patch("consumer.waiting.update_record", lambda i, **ch: calls.append(("update", ch)) or True), \
                 patch("consumer.waiting.current_issue_view", lambda r, n: (False, {"needs-human"})):

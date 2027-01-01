@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from consumer import run_item
 from consumer import implement, waiting
 from consumer.extensions.biffo import core_upgrade, template_routing
 from consumer.owner_comments import OwnerInput
@@ -419,7 +420,7 @@ class RecheckHandOffTest(unittest.TestCase):
                 patch("consumer.waiting._clear"), patch("consumer.closure.recheck_closure", return_value="ok") as closer:
             waiting.recheck(Item(BP, 266))
         trans.assert_not_called()  # the closer re-runs with the issue still `waiting`
-        closer.assert_called_once_with(BP, 266)
+        closer.assert_called_once_with(BP, 266, trigger=run_item.MET_WAIT)
 
 
 class LinkDependencyTest(unittest.TestCase):

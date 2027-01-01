@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from consumer import app_spec, gh_app, reads, retry, waiting
+from consumer._testing import no_review_open_module
 from consumer.decide import (
     ACTION_FIX,
     ACTION_WAIT,
@@ -58,6 +59,10 @@ def _analysis(sha=HEAD, ref=f"refs/pull/{PR}/head"):
 
 def _run_row(status="completed", conclusion="success", number=1, path=WORKFLOW):
     return {"path": path, "event": "pull_request", "status": status, "conclusion": conclusion, "run_number": number}
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class FakeGitHub:
@@ -185,8 +190,8 @@ class GateReadTest(_Case):
         self.assertEqual(self.gate(), [])
 
 
-class GateMergeTest(_Case):
-    """Through decide() and the timed re-check."""
+class _MergeCase(_Case):
+    """A PR run through decide() with its record and state kept here."""
 
     def setUp(self):
         super().setUp()
@@ -240,6 +245,10 @@ class GateMergeTest(_Case):
         self.assertIn(waiting.CODE_SCANNING_RETRY_MARK, self.record["reason"])
         self.assertIn("recheck_at", self.record)
 
+
+class GateMergeTest(_MergeCase):
+    """Through decide() and the timed re-check."""
+
     def test_an_unauthorised_alerts_read_does_not_merge(self):
         self.gh.alerts = NO_PERMISSION
         self.assert_held()
@@ -292,6 +301,66 @@ class GateMergeTest(_Case):
         self.redispatch.assert_not_called()
         self.merge.assert_not_called()
         self.fail.assert_not_called()
+
+
+class CheckSuiteWakeTest(_MergeCase):
+    """A completed check suite on the head re-checks a code-scanning wait before its timer is due."""
+
+    def setUp(self):
+        super().setUp()
+        self.gh.pr_analyses = []  # CodeQL is still running
+        self.assert_held()
+        self.due = self.record["recheck_at"]
+        self.assertGreater(self.due, time.time())
+        self.labels = [waiting.STATE_WAITING]
+        self.patched("consumer.waiting._open_prs_at_head",
+                     side_effect=lambda repo, sha: [(PR, self.labels, self.record)] if sha == HEAD else [])
+
+    def suite(self, sha=HEAD):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return waiting.recheck_check_suite(REPO, sha)
+
+    def test_it_is_redispatched_once_the_analysis_is_in(self):
+        self.gh.pr_analyses = [_analysis()]
+        self.assertEqual(len(self.suite()), 1)
+        self.redispatch.assert_called_once()
+        self.assertNotIn("recheck_at", self.record)
+        self.assertIsNone(self.state)
+        self.assertEqual(self.suite(), [])  # released: a later suite finds no wait
+        self.redispatch.assert_called_once()
+
+    def test_a_suite_that_completes_before_the_analysis_leaves_it_waiting(self):
+        for _ in range(10):
+            self.suite()
+        self.redispatch.assert_not_called()
+        self.assertEqual(self.state, "waiting")
+        self.assertEqual(self.record["recheck_at"], self.due)
+        self.assertIsNone(retry.get(ITEM))
+
+    def test_a_failed_read_on_the_event_is_not_counted(self):
+        self.gh.pr_analyses = NO_PERMISSION
+        self.suite()
+        self.redispatch.assert_not_called()
+        self.assertIsNone(retry.get(ITEM))
+
+    def test_a_suite_at_another_head_reads_nothing(self):
+        self.gh.pr_analyses = [_analysis()]
+        self.gh.calls.clear()
+        self.assertEqual(self.suite("f" * 40), [])
+        self.assertEqual(self.gh.calls, [])
+        self.redispatch.assert_not_called()
+
+    def test_a_pr_no_longer_waiting_is_left_alone(self):
+        self.gh.pr_analyses = [_analysis()]
+        self.labels = []
+        self.assertEqual(self.suite(), [])
+        self.redispatch.assert_not_called()
+
+    def test_the_lease_holder_runs_a_wait_the_event_met(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(waiting.take_met_pr_wait(ITEM))
+            self.gh.pr_analyses = [_analysis()]
+            self.assertTrue(waiting.take_met_pr_wait(ITEM))
 
 
 class PermissionDeclaredTest(unittest.TestCase):

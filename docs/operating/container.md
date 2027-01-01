@@ -132,6 +132,35 @@ the poller, with no swap. There is no per-agent cap, so one runaway agent can us
 the kernel then kills a process in the container. On a smaller host, lower the limit and run fewer
 events at once, for example `--memory 8g --memory-swap 8g -e FLEET_MAX_CONCURRENCY=1`.
 
+## Disk headroom
+
+The poller starts no agent while the disk is short. It measures the **whole filesystem that holds the
+data volume** (its work directory, under `/data`), not what the fleet has filled. A named volume
+normally sits on the filesystem of Docker's data directory, which is often the host's root disk, so
+other files on the host count too.
+
+By default, dispatch is deferred above 85% of that filesystem's space or inodes. The deferral is logged
+(`tmp-headroom: deferring dispatch, ...`) with the filesystem's mount point and device as the
+container sees them. Either free space on the host, or change the limit with one of these keys in
+`[agents]` ([Config keys](../reference/config.md)):
+
+- `headroom_min_free_gb = 10`: require that many GB free instead of a percentage. Suits a large
+  shared disk. Inodes are still judged by `headroom_percent`.
+- `headroom_percent = 95`: keep the percentage and raise it.
+
+The image has no text editor, and `setup` writes no `[agents]` table, so append one:
+
+```sh
+docker run --rm -v biffo-fleet-data:/data --entrypoint sh biffo-fleet -c 'printf "\n[agents]\nheadroom_min_free_gb = 10\n" >> /data/.config/biffo-fleet/config.toml'
+```
+
+If the file already has an `[agents]` table, add the line under it instead: a second `[agents]` header
+makes the file invalid. The running poller reads the new limit without a restart.
+
+Work directories that no live run holds are removed when the poller starts, and at most hourly after
+that once they have been untouched for an hour. A deferral logs the largest fleet-owned and other
+entries in the work directory.
+
 ## Stopping
 
 `docker stop biffo-fleet` sends SIGTERM. The poller stops taking new agent work, waits for the agents
@@ -184,6 +213,115 @@ container. Labels the fleet created in your repos are left alone.
 
 ## What the image does not include
 
-Only the tools listed above. A repo whose tests or hooks need another toolchain (Node, Terraform, a
-browser, a database) needs an image of your own built `FROM biffo-fleet`; switch to `USER root` to
-install it, then back to `USER 10001:10001`.
+Only the tools listed above. A repo whose tests or hooks need another toolchain (Node, `make`, `uv`,
+Terraform, a browser, a database) needs an image of your own built `FROM biffo-fleet`; switch to
+`USER root` to install it, then back to `USER 10001:10001`. For Debian packages, follow the example under
+[Extra tools](organisation.md#extra-tools).
+
+The commands the fleet itself runs for a repo, beyond what the image holds:
+
+| Repo contents | Command |
+| --- | --- |
+| `pnpm-lock.yaml` | `pnpm` |
+| `yarn.lock` | `yarn` |
+| `package-lock.json` or `package.json` | `npm` |
+| a `check(npm_published, ...)` wait | `npm` |
+| a core upgrade (biffo template instances) | `npx` |
+
+Your repo's own tests and hooks may need more (`make`, `uv`). This recipe adds Node, `make` and `uv`:
+
+```dockerfile
+FROM biffo-fleet
+USER root
+RUN set -eu; \
+    apt-get -o Acquire::Check-Valid-Until=false update; \
+    apt-get install -y --no-install-recommends make nodejs npm; \
+    rm -rf /var/lib/apt/lists/*; \
+    npm install --global pnpm yarn; \
+    pip install --no-cache-dir uv
+USER 10001:10001
+```
+
+When a package manager the fleet needs is missing, it comments `Fleet fault: ... is not installed
+where the fleet runs` on the issue or PR, naming the command, and keeps the work to try again later.
+Nothing needs relabelling: run your new image on the same volume.
+
+### A system library and another Node major
+
+Say a repo pins Node 24 and its tests load `libcurl.so.4`. Debian's `nodejs` is Node 20, so this recipe takes a
+pinned Node 24 from the official Node image, and installs the library with apt. Save it as `Dockerfile` in an
+empty directory:
+
+```dockerfile
+FROM node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS node
+FROM biffo-fleet
+USER root
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN set -eu; \
+    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    apt-get -o Acquire::Check-Valid-Until=false update; \
+    apt-get install -y --no-install-recommends libcurl4t64; \
+    rm -rf /var/lib/apt/lists/*
+USER 10001:10001
+```
+
+For another major, use that version's `-trixie-slim` tag and its digest, so that Node is built for the same
+Debian release as the fleet image. Do not also install Debian's `nodejs` or `npm`. On why `apt-get update` carries
+`Check-Valid-Until`, see [Extra tools](organisation.md#extra-tools).
+
+#### Finding the package for a missing library
+
+An error such as `libcurl.so.4: cannot open shared object file` names a file, not a package. Search Debian's
+[package contents](https://packages.debian.org/search?searchon=contents&mode=filename&suite=trixie&keywords=libcurl.so.4)
+for the file name, or ask the image's own archive:
+
+```sh
+docker run --rm --user root --entrypoint sh biffo-fleet -c 'apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y apt-file && apt-file -o Acquire::Check-Valid-Until=false update && apt-file search /libcurl.so.4'
+```
+
+Each result reads `package: path`. Here the package is `libcurl4t64`.
+
+#### Checking the new image before using it
+
+1. Build it under its own name, so the running container and `biffo-fleet` stay as they are:
+
+    ```sh
+    docker build -t biffo-fleet-tools .
+    ```
+
+2. Give the repo a smoke command: a short command that fails when the toolchain is wrong, such as the unit tests
+   of one small package. The image has no text editor, so append it to the config in the volume, with your repo
+   and command:
+
+    ```sh
+    docker run --rm -v biffo-fleet-data:/data --entrypoint sh biffo-fleet -c 'printf "\n[smoke.commands]\n\"acme/widgets\" = \"npm test\"\n" >> /data/.config/biffo-fleet/config.toml'
+    ```
+
+    If the file already has a `[smoke.commands]` table, add the line under it instead: a second header makes the
+    file invalid.
+
+3. Run `doctor` in the new image. It checks out the repo's base branch, installs its dependencies and runs the
+   command:
+
+    ```sh
+    docker run --rm --cap-drop ALL --security-opt no-new-privileges --memory 20g --memory-swap 20g -v biffo-fleet-data:/data biffo-fleet-tools doctor
+    ```
+
+4. When the `smoke:` and `runtime:` lines for the repo are `OK`, replace the container as in
+   [Upgrading](#upgrading), with `biffo-fleet-tools` as the image name in its `docker run` commands. Build it
+   again after each upgrade of `biffo-fleet`.
+
+#### Toolchain warnings and faults
+
+| What you see | What it means |
+| --- | --- |
+| `doctor`: `[WARN] runtime:<repo>` | The repo's `.nvmrc`, `.python-version` or `engines.node` declares a version the agents do not run, or it could not be checked. `doctor` still passes. |
+| `doctor`: `[FAIL] smoke:<repo>` | The smoke command did not pass. The line gives the cause, such as the missing shared library or the failed install. |
+| `doctor`: `[WARN] could-not-run` | An agent reported that it could not run the repo's tests. See [Troubleshooting](troubleshooting.md). |
+| An issue titled `FLEET FAULT (Critical)` | The smoke command failed when the poller started. |
+| An issue titled `FLEET FAULT (Standard): runtime mismatch ...` | A declared version differs, with no smoke command failure. |
+
+The poller makes these checks at each start and files the issues in the `[repos] fleet` repo; with none set, the
+cause is only in `docker logs`.

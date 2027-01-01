@@ -211,14 +211,18 @@ class AncestorSubstitutionTest(unittest.TestCase):
         self.assertEqual(outcome, dev_dispatch.MOVED)
         self.assertEqual(check, ("workflow_succeeded", ("o/r", "deploy-app.yml", ANC)))
 
-    def test_a_sha_not_on_the_default_branch_is_refused(self):
-        class Off(AncestorGh):
-            def __call__(self, args, repo, stdin=None):
-                if args[-1] == f"repos/o/r/compare/{DOCS}...dev":
-                    return subprocess.CompletedProcess(args, 0, json.dumps({"status": "ahead"}), "")
-                return super().__call__(args, repo, stdin)
+    def test_a_sha_is_on_the_default_branch_when_that_branch_is_ahead_of_it(self):
+        """GitHub's compare of `<sha>...<branch>` says where the branch is: `ahead` once more has merged after it."""
+        for status, outcome in (("ahead", dev_dispatch.MOVED), ("behind", dev_dispatch.REFUSED),
+                                ("diverged", dev_dispatch.REFUSED)):
+            class Placed(AncestorGh):
+                def __call__(self, args, repo, stdin=None, status=status):
+                    if args[-1] == f"repos/o/r/compare/{DOCS}...dev":
+                        return subprocess.CompletedProcess(args, 0, json.dumps({"status": status}), "")
+                    return super().__call__(args, repo, stdin)
 
-        self.assertEqual(decide_docs(Off(DEPLOY, file="deploy-app.yml"))[0], dev_dispatch.REFUSED)
+            with self.subTest(status=status):
+                self.assertEqual(decide_docs(Placed(DEPLOY, file="deploy-app.yml"))[0], outcome)
 
     def test_no_matching_ancestor_is_refused(self):
         gh = AncestorGh("on:\n  push:\n    branches: [dev]\n    paths: ['nothing/**']\n", file="deploy-app.yml")

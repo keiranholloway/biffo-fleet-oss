@@ -3,9 +3,14 @@ import unittest
 from unittest.mock import patch
 
 from consumer import waiting
+from consumer._testing import no_review_open_module
 from consumer.decide import ACTION_WAIT, CLEAN_MERGE_FAILED, decide
 
 REPO, PR, SHA = "owner/repo", 422, "abc1234"
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class MergeRetryTest(unittest.TestCase):

@@ -73,14 +73,14 @@ class FailedReadTable(Cfg):
         # 2. checks._delivery_path / delivered: "error:" evidence, never "delivered at merge"
         def delivered_instance_root():
             with patch("consumer.checks._read_file", return_value=("absent", None)), \
-                 patch("consumer.deploy_gate.deploy_workflow", return_value=COULD_NOT_READ):
+                 patch("consumer.deploy_gate.deploy_workflows", return_value=COULD_NOT_READ):
                 res = checks.delivered(REPO_, SHA)
             return error_evidence(res) and "at merge" not in res["evidence"]
         cases["delivered: deploy workflows unreadable"] = delivered_instance_root
 
         def delivery_path():
             with patch("consumer.checks._read_file", return_value=("absent", None)), \
-                 patch("consumer.deploy_gate.deploy_workflow", return_value=COULD_NOT_READ):
+                 patch("consumer.deploy_gate.deploy_workflows", return_value=COULD_NOT_READ):
                 return checks.delivery_path(REPO_) == "error"
         cases["delivery_path: deploy workflows unreadable"] = delivery_path
 
@@ -96,7 +96,7 @@ class FailedReadTable(Cfg):
             with patch("consumer.checks._read_file", side_effect=read), \
                  patch("consumer.repos.load_enabled_repos", return_value=frozenset({PLUGIN, INSTANCE})), \
                  patch("consumer.checks._last_commit_touching", return_value="d" * 40), \
-                 patch("consumer.deploy_gate.deploy_workflow", return_value=COULD_NOT_READ):
+                 patch("consumer.deploy_gate.deploy_workflows", return_value=COULD_NOT_READ):
                 return error_evidence(checks.delivered(PLUGIN, SHA))
         cases["delivered (plugin): an instance's workflows unreadable"] = delivered_plugin
 
@@ -105,7 +105,7 @@ class FailedReadTable(Cfg):
             with patch("consumer.repos.load_enabled_repos", return_value={"o/template", "o/platform"}), \
                  patch("consumer.extensions.biffo.core_wait._core_version", return_value="0.4.0"), \
                  patch("consumer.extensions.biffo.core_wait._is_template", side_effect=lambda r: r == "o/template"), \
-                 patch("consumer.deploy_gate.deploy_workflow", return_value=COULD_NOT_READ):
+                 patch("consumer.deploy_gate.deploy_workflows", return_value=COULD_NOT_READ):
                 return template_delivery.delivery_route("o/template", 5, "") is COULD_NOT_READ
         cases["delivery_route: an instance's workflows unreadable"] = route
 
@@ -115,7 +115,7 @@ class FailedReadTable(Cfg):
             with patch("consumer.deploy_gate.fetch_issue", return_value={"body": "## Done when\n- [ ] works live on dev\n"}), \
                  patch("consumer.verify.fetch_raw_comments", return_value=[]), \
                  patch("consumer.self_verify.is_fleet_repo", return_value=False), \
-                 patch("consumer.deploy_gate.deploy_workflow", return_value=COULD_NOT_READ), \
+                 patch("consumer.deploy_gate.deploy_workflows", return_value=COULD_NOT_READ), \
                  patch("consumer.waiting.wait_on") as wait:
                 return defers(lambda: deploy_gate.wait_for_deploy(REPO_, pr)) and not wait.called
         cases["wait_for_deploy: workflows unreadable defers"] = wait_for_deploy

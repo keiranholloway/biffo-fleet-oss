@@ -159,11 +159,12 @@ class PrStateWriteTest(unittest.TestCase):
         self.assertNotIn("--remove-label", args)
         self.assertIn("needs-human", args)
 
+    @patch("consumer.transition._warned_missing_label", return_value=False)
     @patch("consumer.transition._repo_has_label", return_value=False)
     @patch("consumer.transition.current_labels")
     @patch("consumer.transition.env_for")
     @patch("consumer.issue_state._run")
-    def test_label_missing_after_edit_posts_loud_comment_and_returns_false(self, mock_run, mock_env, mock_current, _has):
+    def test_label_missing_after_edit_posts_loud_comment_and_returns_false(self, mock_run, mock_env, mock_current, _has, _warned):
         mock_env.return_value = {**os.environ, "GH_TOKEN": "fake"}
         mock_current.side_effect = [{"needs-human"}, set()]
         mock_run.return_value = MagicMock(returncode=0)
@@ -245,8 +246,76 @@ class ReleaseRacesWriteTest(unittest.TestCase):
                 out = "[]"
             elif args[1:3] == ["pr", "comment"]:
                 comments.append(args)
+            elif args[1] == "api":
+                out = "[]"
             return subprocess.CompletedProcess(args, 0, out, "")
 
         with patch("subprocess.run", side_effect=run), patch("consumer.credentials.gh_token_for", return_value="t"):
             self.assertFalse(transition(Item(R, 5, "pr"), "waiting"))
         self.assertEqual(len(comments), 1)
+
+
+class MissingLabelWarnedOnceTest(unittest.TestCase):
+    def _retry(self, kind: str, labels: list[str], *, readable: bool = True, author: str | None = None):
+        """Writes each of `labels` in turn to a repo lacking it; the comments posted are kept and read back."""
+        import json
+        import subprocess
+
+        from consumer import gh_app
+        from consumer.transition import _write_issue_locked
+
+        posted = []
+        sub = "pr" if kind == "pr" else "issue"
+
+        def run(args, *a, **k):
+            args = list(args)
+            if args[1:3] == [sub, "comment"]:
+                posted.append(args[args.index("--body") + 1])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[1:3] == [sub, "edit"]:
+                return subprocess.CompletedProcess(args, 1, "", "label not found")
+            if args[1] == "api":
+                rows = [{"body": b, "user": {"login": author or gh_app.BOT_LOGIN, "type": "Bot"}} for b in posted]
+                return subprocess.CompletedProcess(args, 0 if readable else 1, json.dumps(rows), "")
+            out = json.dumps([{"name": "bug"}]) if args[1:3] == ["label", "list"] else "[]"
+            return subprocess.CompletedProcess(args, 0, out, "")
+
+        with patch("subprocess.run", side_effect=run), patch("consumer.credentials.gh_token_for", return_value="t"), \
+                patch("consumer.transition._labels_of", return_value=set()):
+            for label in labels:
+                self.assertFalse(_write_issue_locked(Item(R, 5, kind), label))
+        return posted
+
+    def test_retries_post_one_warning_per_label(self):
+        for kind in ("issue", "pr"):
+            with self.subTest(kind=kind):
+                posted = self._retry(kind, ["needs-human"] * 4 + ["waiting"] * 4)
+                self.assertEqual(len(posted), 2)
+                self.assertIn("`needs-human`", posted[0])
+                self.assertIn("`waiting`", posted[1])
+
+    def test_someone_elses_copy_of_the_warning_does_not_count(self):
+        self.assertEqual(len(self._retry("issue", ["ready"] * 2, author="stranger")), 2)
+
+    def test_unreadable_comments_post_nothing(self):
+        self.assertEqual(self._retry("issue", ["ready"] * 2, readable=False), [])
+
+
+class FailedWritePostsNoCommentTest(unittest.TestCase):
+    def test_a_park_whose_label_write_fails_posts_no_question(self):
+        from consumer import waiting
+
+        with patch("consumer.waiting.transition", return_value=False), patch("consumer.waiting._run") as run:
+            self.assertFalse(waiting._park(Item("o/r", 4), "why"))
+        run.assert_not_called()
+
+    def test_an_owner_ask_whose_label_write_fails_is_not_posted(self):
+        from consumer import owner_only
+
+        with patch("consumer.owner_only.current_issue_labels", return_value=set()), \
+                patch("consumer.owner_only.owner_steps.work_out", return_value="steps"), \
+                patch("consumer.owner_only.apply_route", return_value=False), \
+                patch("consumer.owner_only.post_issue_comment") as post:
+            outcome = owner_only._ask(Item("o/r", 4), "t", "b", "main", [], "closed", False)
+        self.assertIn("label FAILED", outcome)
+        post.assert_not_called()

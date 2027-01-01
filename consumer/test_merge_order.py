@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from consumer import decide as D
 from consumer import merge_order, waiting
+from consumer._testing import no_review_open_module
 
 REPO = "owner/service"
 
@@ -23,6 +24,10 @@ def pr_row(number, status, created, head=None, labels=(), comments=()):
     return {"number": number, "createdAt": created, "headRefOid": head or f"sha{number}",
             "mergeStateStatus": status, "mergeable": "MERGEABLE",
             "labels": [{"name": l} for l in labels], "comments": list(comments)}
+
+
+def setUpModule():
+    no_review_open_module()
 
 
 class FakeGh:
@@ -196,6 +201,9 @@ class NoStatelessExitTest(unittest.TestCase):
             patch(P + "required_check_contexts", return_value={"c"}), patch(P + "base_branch_name", return_value="dev"),
             patch("consumer.merge_order.ahead_of", return_value=None),
             patch("consumer.waiting.wait_on", side_effect=lambda *a, **k: states.append("waiting") or True),
+            patch("consumer.waiting.wait_for_timer", side_effect=lambda *a, **k: states.append("waiting") or True),
+            patch("consumer.waiting.update_record", return_value=True),
+            patch(P + "_approved_on_head", return_value=False),
             patch("consumer.waiting.wait_for_merge_retry", side_effect=lambda *a, **k: states.append("waiting") or True),
             patch("consumer.waiting.wait_for_diff_retry", side_effect=lambda *a, **k: states.append("waiting") or True),
             patch("consumer.pool.submit_background"), patch("consumer.waiting.find_record", return_value=(None, None)),

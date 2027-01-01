@@ -3,9 +3,10 @@ import contextlib
 import unittest
 from unittest.mock import patch
 
-from consumer import owner_only, poll, triage
+from consumer import no_verdict, owner_only, poll, triage
 from consumer.decision_options import parse_decision_options
 from consumer.decision_reply import PROPOSAL_MARKER
+from consumer.transition import Item
 
 # The three live bodies this was written for.
 PROBE = ("Part of #910\n\nThis is an owner action with no code to build. Agents do not hold the App key, so do not "
@@ -123,6 +124,15 @@ class TriageTest(_Fleet):
         self.assert_nothing_built()
         self.mocks["cold_closer"].assert_not_called()
         self.mocks["closer"].assert_called_once()
+
+    def test_a_resumed_intake_still_checks_an_owner_item(self):
+        self.labels = set()
+        with patch("consumer.closure.fetch_issue", return_value={"title": "Owner runs the probe", "body": PROBE}), \
+                patch("consumer.escalate._default_branch", return_value="main"):
+            outcome = no_verdict._run_resume(Item("o/r", 914), no_verdict.RESUME_INTAKE)
+        self.assertTrue(outcome.startswith("OWNER_ONLY:"), outcome)
+        self.mocks["closer"].assert_called_once()
+        self.assertTrue(self.mocks["closer"].call_args.kwargs["quiet"])
 
     def test_owner_activity_on_a_parked_item_rechecks_without_asking_again(self):
         self.labels = {"needs-human"}

@@ -7,7 +7,7 @@ An attempt is one automatic dispatch of an agent on an issue or a PR, recorded a
 in the `attempts` of the issue's one fleet-record comment (consumer/waiting.py), read and written
 in place. allow() only checks the limit; the attempt is recorded when its agent actually starts
 (pool.agent_slot), and its outcome is filled in by its route (routes.apply_route) or by returned(). A
-dispatch deferred before its agent starts (a self-deploy drain, no /tmp headroom) records nothing, so nothing
+dispatch deferred before its agent starts (a self-deploy drain, no disk headroom) records nothing, so nothing
 needs refunding: per-cause refund hooks missed cases, and an item was parked "budget spent" by a
 retry deferred by a drain. A run that started and was cut off (a restart, an OOM kill) is charged: a run that
 kills its process every time is a loop like any other, and only the budget stops it. An attempt whose outcome was
@@ -178,7 +178,9 @@ COUNTED_AGENTS = frozenset({"implementer", "builder", "rebaser", "verifier", "cl
 
 def is_release(attempt: dict) -> bool:
     """A startup release entry: it resets the budget (the attempts before it were spent under the fault the
-    release undoes) and is never itself an attempt."""
+    release undoes) and is never itself an attempt. A release that keeps the attempts (begin_release()) is none."""
+    if attempt.get("keeps_attempts"):
+        return False
     return (attempt.get("outcome") == ANSWER_RELEASE or bool(attempt.get("release"))
             or attempt.get("agent") in _RELEASE_AGENTS)
 
@@ -191,11 +193,12 @@ def _since_release(attempts: list[dict]) -> list[dict]:
             and not a.get("fault") and not a.get("progress")]
 
 
-def begin_release(item, key: str, agent: str = "release", legacy=None) -> bool:
+def begin_release(item, key: str, agent: str = "release", legacy=None, keeps_attempts: bool = False) -> bool:
     """Starts the one-time startup release `key` of `item`: records the entry that resets its budget (once) and
     returns True, or False when the release already finished (`legacy(attempt)` recognises one an earlier
     version recorded) or the record cannot be written. The release is finished only by finish_release(),
-    after its dispatch returned a decision, so one the poller was stopped in the middle of runs again."""
+    after its dispatch returned a decision, so one the poller was stopped in the middle of runs again.
+    `keeps_attempts`: the release only marks itself done once; the attempts already spent stay charged."""
     comment_id, rec, attempts = _load(item)
     if any(a.get("release") == key and a.get("done") for a in attempts):
         return False
@@ -203,7 +206,9 @@ def begin_release(item, key: str, agent: str = "release", legacy=None) -> bool:
         return False
     if any(a.get("release") == key for a in attempts):
         return True
-    attempts.append({"at": _now().isoformat(), "agent": agent, "outcome": ANSWER_RELEASE, "release": key})
+    entry = {"at": _now().isoformat(), "agent": agent, "release": key}
+    entry.update({"keeps_attempts": True} if keeps_attempts else {"outcome": ANSWER_RELEASE})
+    attempts.append(entry)
     return _save(item, comment_id, rec, attempts)
 
 
@@ -233,7 +238,7 @@ def format_spent_comment(attempts: list[dict], budget: int, kind: str = "issue")
 
 
 def _escalate(repo: str, number: int, attempts: list[dict], budget: int, kind: str = "issue",
-              agent: str = "") -> None:
+              agent: str = "", on_spent=None) -> None:
     from consumer.issue_state import STATE_NEEDS_HUMAN, current_issue_labels
     if kind == "pr":
         from consumer.decide import current_labels as labels_of
@@ -243,10 +248,15 @@ def _escalate(repo: str, number: int, attempts: list[dict], budget: int, kind: s
     if labels is None:  # not "not parked yet": nothing is escalated now; the next allow() decides again
         log(f"budget: {repo}#{number} budget spent, not escalated now: its labels could not be read")
         return
-    if STATE_NEEDS_HUMAN in labels:
+    # `on_spent` replaces the ask of an already parked item (a review release); the same ask is not posted twice.
+    if STATE_NEEDS_HUMAN in labels and on_spent is None:
         log(f"budget: {repo}#{number} budget spent, already needs-human, refusing silently")
         return
     step = agent or next((a.get("agent") for a in reversed(attempts) if a.get("agent")), "budget")
+    if on_spent is not None:  # the caller knows what the person is to do, even after attempts that all succeeded
+        on_spent(f"{step}: its budget ({budget}) is spent", format_spent_comment(attempts, budget, kind))
+        log(f"budget: {repo}#{number} budget spent ({budget}), needs-human")
+        return
     if all_succeeded(attempts):
         from consumer.transition import Item
 
@@ -282,7 +292,13 @@ def all_succeeded(attempts: list[dict]) -> bool:
 
     ran = [a for a in attempts if a.get("outcome") and not a.get("fault") and not a.get("progress")
            and not is_release(a)]
-    return bool(ran) and all(ok(a) for a in ran)
+    return bool(ran) and all(ok(a) for a in ran) and _builder_fixes(ran) < 2
+
+
+def _builder_fixes(attempts: list[dict]) -> int:
+    """Builder runs that ended FIXED. A second one means the first was not enough: review or the PR's checks sent it
+    back, which the attempts themselves do not record."""
+    return sum(1 for a in attempts if (a.get("agent"), a.get("outcome")) == ("builder", "FIXED"))
 
 
 def _last_failure(repo: str, number: int, attempts: list[dict], kind: str) -> str:
@@ -300,6 +316,9 @@ def _last_failure(repo: str, number: int, attempts: list[dict], kind: str) -> st
         return f"{prev.get('agent', '')} {prev.get('outcome', '')}: {prev['cause']}".strip()
     last = next((a for a in reversed(attempts) if a.get("outcome") and not a.get("fault") and not a.get("progress")
                  and not is_release(a)), None)
+    fixes = _builder_fixes(attempts)
+    if fixes > 1:
+        return f"{fixes} builder runs did not get the PR through review and its checks"
     if last:
         return f"{last.get('agent', '')} {last['outcome']}".strip()
     return f"no recorded failure on '{_title(repo, number, kind)}'"
@@ -343,7 +362,7 @@ def _save(item, comment_id, rec, attempts: list[dict]) -> bool:
 
 
 def _is_attempt(a: dict) -> bool:
-    return not (a.get("progress") or a.get("triaged") or is_release(a))
+    return not (a.get("progress") or a.get("triaged") or a.get("release") or is_release(a))
 
 
 def _apply(attempts: list[dict], write: dict) -> bool:
@@ -423,10 +442,10 @@ def _make(item, write: dict, with_kept: bool = True) -> bool:
     return _save(item, comment_id, rec, attempts)
 
 
-def allow(repo: str, number: int, agent: str, kind: str = "issue"):
+def allow(repo: str, number: int, agent: str, kind: str = "issue", on_spent=None):
     """True if `agent` may be automatically dispatched on the issue (or, with kind="pr", the PR): the attempt is
     recorded when its agent starts (pool.on_agent_start). False if the budget is spent, after routing the item to
-    needs-human (once). COULD_NOT_READ when the item's record could not be read or parsed: its attempts are unknown,
+    needs-human (once; `on_spent(cause, detail)`, when given, does that routing). COULD_NOT_READ when the item's record could not be read or parsed: its attempts are unknown,
     so nothing is dispatched, written or escalated."""
     from consumer import waiting
     from consumer.transition import Item
@@ -451,7 +470,8 @@ def allow(repo: str, number: int, agent: str, kind: str = "issue"):
         pruned = len(counted) < budget
     if len(counted) < budget:
         if pruned:  # progress since the older attempts: drop them, keep the release marker (it makes the release once-only)
-            attempts = ([a for a in attempts if is_release(a) or a.get("agent") in UNCOUNTED_AGENTS or a.get("triaged")]
+            attempts = ([a for a in attempts if is_release(a) or a.get("release") or a.get("triaged")
+                         or a.get("agent") in UNCOUNTED_AGENTS or a.get("reviews")]
                         + _rebase_run(attempts) + counted)  # the run of rebases outlives the prune: its cap counts it
             _save(item, comment_id, rec, attempts)
         from consumer import pool
@@ -459,7 +479,7 @@ def allow(repo: str, number: int, agent: str, kind: str = "issue"):
         pool.on_agent_start(lambda: _start(item, agent))
         return True
     _save(item, comment_id, rec, attempts)
-    _escalate(repo, number, counted, budget, kind, agent)
+    _escalate(repo, number, counted, budget, kind, agent, on_spent)
     return False
 
 
@@ -515,6 +535,37 @@ def record_progress(repo: str, number: int, outcome: str, kind: str = "pr", agen
 
     entry = {"at": _now().isoformat(), "agent": agent, "progress": True, "outcome": outcome}
     _change(Item(repo, number, kind), {"op": "add", "entry": entry}, f"its progress ({outcome}) could not be recorded")
+
+
+# Entries that track a rejecting review on a PR, by its review ids. Neither an attempt nor progress.
+REVIEW_GIVEN = "review-given"  # the builder ran with the review in its brief
+REVIEW_WAIT = "review-wait"  # the PR began waiting for its reviewer to look again
+
+
+def review_marks(repo: str, number: int, agent: str):
+    """{review id: when it was first marked `agent` (REVIEW_GIVEN or REVIEW_WAIT)} on the PR. COULD_NOT_READ when the
+    PR's record cannot be read."""
+    from consumer import waiting
+    from consumer.transition import Item
+
+    _, rec, attempts = _load(Item(repo, number, "pr"))
+    if rec is waiting.RECORD_UNKNOWN:
+        return COULD_NOT_READ
+    marks: dict[str, datetime] = {}
+    for a in attempts:
+        if a.get("agent") == agent:
+            for review in a.get("reviews") or []:
+                marks.setdefault(review, _parse(a.get("at")) or _now())
+    return marks
+
+
+def mark_reviews(repo: str, number: int, agent: str, reviews) -> None:
+    """Records `agent` (REVIEW_GIVEN or REVIEW_WAIT) for the review ids. Never raises."""
+    from consumer.transition import Item
+
+    entry = {"at": _now().isoformat(), "agent": agent, "reviews": list(reviews),
+             "outcome": f"rejecting review(s) {', '.join(reviews)}"}
+    _change(Item(repo, number, "pr"), {"op": "add", "entry": entry}, f"its {agent} could not be recorded")
 
 
 def _rebase_run(attempts: list[dict]) -> list[dict]:
@@ -578,8 +629,8 @@ def charge(item, agent: str, outcome: str) -> bool:
 
 
 def _cut(item, agent: str, at: str, reason: str) -> None:
-    """The attempt `agent` started at `at` was cut short by the fleet itself (a self-deploy drain or the /tmp guard
-    deferred its dispatch): if it has no outcome yet, it is a fleet fault and not charged. Never raises."""
+    """The attempt `agent` started at `at` was cut short by the fleet itself (a self-deploy drain or the headroom
+    guard deferred its dispatch): if it has no outcome yet, it is a fleet fault and not charged. Never raises."""
     _change(item, {"op": "outcome", "agent": agent, "at": at, "outcome": f"cut short by the fleet ({reason})",
                    "fault": True, "before": _now().isoformat()}, f"the {agent}'s cut attempt could not be un-charged")
 

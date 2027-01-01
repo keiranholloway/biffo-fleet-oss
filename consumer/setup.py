@@ -182,10 +182,9 @@ def _unit_dir(env: Env) -> Path:
 def _queue_url(args: argparse.Namespace, env: Env) -> str:
     """From the flag, the environment or an already installed unit; asked for only when none has it."""
     found = args.queue_url or os.environ.get("QUEUE_URL")
-    unit = _unit_dir(env) / service_install.UNIT_NAME
-    if not found and unit.is_file():
-        prefix = "Environment=QUEUE_URL="
-        found = next((ln[len(prefix):] for ln in unit.read_text().splitlines() if ln.startswith(prefix)), None)
+    units = service_install.poller_units(_unit_dir(env))
+    if not found and len(units) == 1:
+        found = service_install.unit_environment(units[0]).get("QUEUE_URL", (None,))[0]
     return _required(env, found, "the ingress queue URL (Terraform output queue_url)", "--queue-url")
 
 
@@ -405,6 +404,10 @@ def step_service(args: argparse.Namespace, env: Env, cfg: config.Config, queue_u
         env.say(f"service: systemd user services are not available here; {run_it}")
         return
     dest = _unit_dir(env)
+    units = service_install.poller_units(dest)
+    if units and all(u.name != service_install.UNIT_NAME for u in units):  # never add a second poller
+        env.say(f"service: already installed in {dest} as {', '.join(u.name for u in units)}; not adding another")
+        return
     present = [(dest / name).exists() for name in (service_install.UNIT_NAME, service_install.SLICE_NAME)]
     start = f"systemctl --user daemon-reload && systemctl --user enable --now {service_install.UNIT_NAME}"
     if all(present):

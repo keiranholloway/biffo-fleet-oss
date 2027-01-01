@@ -58,7 +58,7 @@ class LoopBreakerDeferralTest(world.PausedDispatcherWorld):
 
     def test_a_tmp_guard_deferral_puts_the_claim_back(self):
         self.patched("consumer.tmp_hygiene.guard_dispatch", return_value=False)
-        self.assertEqual(self.dispatch_looped_issue(), "tmp headroom")
+        self.assertEqual(self.dispatch_looped_issue(), "disk headroom")
         self.assert_claim_put_back(runs=0)
 
     def test_a_drain_deferral_puts_the_claim_back(self):

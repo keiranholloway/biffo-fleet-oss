@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from consumer import run_item
 from consumer import ci_evidence, closure, implement, poll, triage
 from consumer.owner_comments import OwnerInput
 from consumer.transition import Item
@@ -53,7 +54,8 @@ class TriageLooksDoneUsesTheFullCloserTest(unittest.TestCase):
                         "NOT_CLOSE: 1 gap(s), re-queued as ready, left open"):
             with self.subTest(outcome):
                 out, closer, decide, label = self.run_triage(outcome)
-                closer.assert_called_once_with(R, 1596, "t", "b", "dev", extra_evidence="module 217 does this")
+                closer.assert_called_once_with(R, 1596, "t", "b", "dev", extra_evidence="module 217 does this",
+                                               trigger=run_item.LOOKS_DONE)
                 decide.assert_not_called()  # the closer routes its own outcome; triage adds no decision
                 label.assert_not_called()
                 self.assertEqual(out, f"LOOKS_DONE: {outcome}")
@@ -85,7 +87,8 @@ class ImplementerAlreadyDoneUsesTheFullCloserTest(unittest.TestCase):
 
     def test_the_closer_is_given_the_implementers_evidence(self):
         _, closer, _ = self.run_implement("CLOSE: closed", set())
-        closer.assert_called_once_with(R, 5, "t", "b", "main", extra_evidence="HEAD already has it")
+        closer.assert_called_once_with(R, 5, "t", "b", "main", extra_evidence="HEAD already has it",
+                                               trigger=run_item.ALREADY_DONE)
 
     def test_a_closer_that_moved_the_issue_keeps_its_state(self):
         _, _, route = self.run_implement("UNVERIFIED: pending, waiting on check(deploy_contains_commit)", {"waiting"})
@@ -96,26 +99,39 @@ class ImplementerAlreadyDoneUsesTheFullCloserTest(unittest.TestCase):
         route.assert_called_once_with("implementer", "ALREADY_DONE", R, 5)
 
 
-class NewIssueColdCheckTest(unittest.TestCase):
-    """A newly opened issue: the one closer runs quiet -- silent unless it confirms CLOSE -- and triage follows."""
+class NewIssueGoesToTriageTest(unittest.TestCase):
+    """A newly opened issue: no closer runs first. One already done is closed through triage's LOOKS_DONE."""
 
-    def run_opened(self, closer_outcome):
-        with patch("consumer.poll.check_issue_closure", return_value=closer_outcome) as closer, \
-                patch("consumer.poll._is_waiting", return_value=False), \
-                patch("consumer.poll.check_ready_for_triage", return_value="READY") as tri:
-            out = poll.dispatch_issue_triage(R, 9, "t", "b", "main", labels=[])
-        return out, closer, tri
+    def patched(self, target, **kwargs):
+        p = patch(target, **kwargs)
+        self.addCleanup(p.stop)
+        return p.start()
 
-    def test_not_confirmed_is_silent_and_goes_to_triage(self):
-        out, closer, tri = self.run_opened("UNVERIFIED: left untouched")
-        closer.assert_called_once_with(R, 9, "t", "b", "main", quiet=True)
-        tri.assert_called_once()
-        self.assertEqual(out, "READY")
-
-    def test_confirmed_close_skips_triage(self):
-        out, _, tri = self.run_opened("CLOSE: closed, labelled closed-by-fleet")
-        tri.assert_not_called()
-        self.assertTrue(out.startswith("CLOSE:"))
+    def test_an_already_done_issue_is_closed_through_looks_done(self):
+        for target, value in (("consumer.poll._is_waiting", False), ("consumer.waiting.migrate_issue", False),
+                              ("consumer.triage.route_to_open_pr", None), ("consumer.discard_pr.resolved_discards", ()),
+                              ("consumer.triage.epic_issue_labels", set()), ("consumer.triage._existing_labels", set()),
+                              ("consumer.triage.checkout_pr", Path("/w")), ("consumer.triage.cleanup", None),
+                              ("consumer.triage.run_triage_check", ("LOOKS_DONE", "module 217 does this")),
+                              ("consumer.triage.post_issue_comment", True), ("consumer.closure.checkout_pr", Path("/w")),
+                              ("consumer.closure.cleanup", None), ("consumer.closure.write_dispatch_status", None),
+                              ("consumer.closure.install_dependencies", ""), ("consumer.closure.env_for", {}),
+                              ("consumer.closure.default_branch_ci_evidence", ""),
+                              ("consumer.closure.live_instance_gate", None), ("consumer.closure.owner_blocks_close", None),
+                              ("consumer.closure.unanswered_owner_scope", []),
+                              ("consumer.closure.post_issue_comment", True), ("consumer.closure.apply_label", True)):
+            self.patched(target, return_value=value)
+        for target in ("consumer.triage.owner_input", "consumer.closure.owner_input"):
+            self.patched(target).return_value.section.return_value = ""
+        opened_closer = self.patched("consumer.poll.check_issue_closure")
+        closer = self.patched("consumer.closure.run_closure_check", return_value=("CLOSE", "it is there"))
+        route = self.patched("consumer.closure.apply_route", return_value=True)
+        out = poll.dispatch_issue_triage(R, 9, "t", "b", "main", labels=[])
+        opened_closer.assert_not_called()
+        closer.assert_called_once()
+        self.assertIn("module 217 does this", closer.call_args.args[1])  # triage's evidence is in the brief
+        self.assertEqual(route.call_args.args[:2], ("closer", "CLOSE"))
+        self.assertTrue(out.startswith("LOOKS_DONE: CLOSE:"), out)
 
     def test_the_old_cold_closer_is_gone(self):
         self.assertFalse(hasattr(closure, "check_if_secretly_done"))
@@ -134,6 +150,7 @@ class QuietModeTest(unittest.TestCase):
                 patch("consumer.closure.run_closure_check", return_value=(token, "reasoning")), \
                 patch("consumer.closure.live_instance_gate", return_value=gate), \
                 patch("consumer.closure.owner_blocks_close", return_value=owner_block), \
+                patch("consumer.closure.unanswered_owner_scope", return_value=[]), \
                 patch("consumer.closure.post_issue_comment") as comment, \
                 patch("consumer.escalate.decide") as decide, \
                 patch("consumer.closure.apply_route") as route:

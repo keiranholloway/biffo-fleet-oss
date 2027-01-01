@@ -25,7 +25,7 @@ from consumer.branding import PRODUCT_NAME
 import re
 import subprocess
 
-from consumer import intake, pool
+from consumer import fences, intake, pool
 from consumer.credentials import KNOWN_OWNERS, env_for
 from consumer.reads import COULD_NOT_READ
 from consumer.filing_failure import preserve_failed_filing
@@ -46,7 +46,7 @@ def parse_cross_repo_blocks(text: str) -> list[tuple[str, str, str]]:
     target repo, title, or body is dropped, never turned into a real issue with a blank
     field.
     """
-    matches = list(FILE_IN_HEADER.finditer(text))
+    matches = fences.headers(FILE_IN_HEADER, text)
     blocks: list[tuple[str, str, str]] = []
     for i, match in enumerate(matches):
         target_repo = match.group(1).strip()
@@ -156,7 +156,8 @@ def dispatch_cross_repo(source_repo: str, source_issue_number: int, full_text: s
 
 
 OOS_HEADER = re.compile(r"^### Out-of-scope blocker\s*$", re.MULTILINE)
-_OOS_END = re.compile(r"^(?:#{1,6} |VERDICT:)", re.MULTILINE)
+# A `VERDICT:` line ends a blocker only as the message's own: nothing but a heading (or a closing fence) follows it.
+_OOS_END = re.compile(r"^(?:#{1,6} |VERDICT:[^\n]*(?=\s*(?:\Z|#{1,6} |```|~~~)))", re.MULTILINE)
 _REPO_FIELD = re.compile(r"^Repo:\s*(\S+)\s*$")
 ELSEWHERE_PREFIX = "Filed the remaining work in the repo it belongs to; this issue waits on it:"
 
@@ -166,10 +167,8 @@ def parse_elsewhere_blocks(text: str) -> list[tuple[str, str, str]]:
     `Repo: owner/repo` names where the work belongs, and the remaining lines (evidence, proposed fix) are the body. A
     block without an `owner/repo`, a title or a body is dropped, never filed with a blank field."""
     blocks: list[tuple[str, str, str]] = []
-    for match in OOS_HEADER.finditer(text or ""):
-        rest = text[match.end():]
-        end = _OOS_END.search(rest)
-        lines = [line.rstrip() for line in (rest[:end.start()] if end else rest).strip().splitlines()]
+    for match in fences.headers(OOS_HEADER, text or ""):
+        lines = [line.rstrip() for line in fences.block_after(match, _OOS_END).strip().splitlines()]
         repo, kept = "", []
         for line in lines:
             m = _REPO_FIELD.match(line.strip())

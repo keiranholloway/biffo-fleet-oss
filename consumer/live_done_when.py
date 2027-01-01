@@ -324,7 +324,7 @@ def _own_evidence(full_text: str) -> list[tuple[str, str]]:
             bullets.append(line[1:].strip())
         elif bullets:
             bullets[-1] += "\n" + line
-        if line.strip().startswith("```"):
+        if line.strip().startswith(("```", "~~~")):
             fenced = not fenced
     out = []
     for bullet in bullets:

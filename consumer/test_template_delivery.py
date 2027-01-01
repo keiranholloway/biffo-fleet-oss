@@ -41,8 +41,8 @@ class TemplateFixDeliveryTest(unittest.TestCase):
             patch("consumer.repos.load_enabled_repos", return_value={TEMPLATE, INSTANCE}),
             patch("consumer.extensions.biffo.core_wait._core_version",
                   side_effect=lambda r: "0.400.0" if r == INSTANCE else "NOT_FOUND"),
-            patch("consumer.deploy_gate.deploy_workflow",
-                  side_effect=lambda r: "deploy-app.yml" if r == INSTANCE else None),
+            patch("consumer.deploy_gate.deploy_workflows",
+                  side_effect=lambda r: ["deploy-app.yml"] if r == INSTANCE else []),
             patch("consumer.deploy_gate.never_deploys", side_effect=lambda r: r == TEMPLATE),
             patch("consumer.waiting._gh_json", side_effect=self.world.gh_json),
             patch("consumer.self_verify.is_fleet_repo", return_value=False),
@@ -91,8 +91,8 @@ class TemplateFixDeliveryTest(unittest.TestCase):
         self.release.assert_not_called()
         # 17:20 upgrade PR 389 merges: the wait moves to the instance's deploy of that merge.
         self.world.upgrades = [UPGRADE_PR]
-        self.assertIn("waiting on deploy-app.yml succeeding in " + INSTANCE, self.recheck())
-        self.assertEqual(self.record["checks"], [("workflow_succeeded", (INSTANCE, "deploy-app.yml", UPGRADE_SHA))])
+        self.assertIn(f"waiting on delivered({INSTANCE}, ", self.recheck())
+        self.assertEqual(self.record["checks"], [("delivered", (INSTANCE, UPGRADE_SHA))])
         self.release.assert_not_called()
         # the instance's dev deploy succeeds: the closer runs.
         self.world.deploy_succeeded = True
@@ -101,6 +101,19 @@ class TemplateFixDeliveryTest(unittest.TestCase):
         self.assertEqual(self.release.call_args.args[1:], (2547, "dev"))
         for check in self.record["checks"]:
             self.assertNotEqual(check[1][0], TEMPLATE)
+
+    def test_an_upgrade_with_nothing_to_deploy_is_delivered_when_it_merges(self):
+        self.world.upgrades = [UPGRADE_PR]
+        deploy_gate.wait_for_deploy(TEMPLATE, MERGED_PR)
+        from consumer import checks
+
+        with patch("consumer.checks._read_file", return_value=("absent", None)), \
+             patch("consumer.checks.workflow_succeeded", return_value={"ok": False, "evidence": "no run"}), \
+             patch("consumer.dev_dispatch.will_run", return_value=False), \
+             patch("consumer.dev_dispatch._trigger_events", return_value={"push": {"paths": ["apps/**"]}}), \
+             patch("consumer.dev_dispatch._deploy_matching_ancestor", return_value=None):
+            name, args = self.record["checks"][0]
+            self.assertTrue(checks.CHECKS[name](*args)["ok"])
 
     def test_an_upgrade_that_does_not_carry_the_pr_does_not_release_the_wait(self):
         other = {**UPGRADE_PR, "body": "<!-- biffo:carries-template-prs:2540,25470 -->"}
@@ -112,6 +125,8 @@ class TemplateFixDeliveryTest(unittest.TestCase):
         self.world.upgrades = [UPGRADE_PR]
         deploy_gate.wait_for_deploy(TEMPLATE, MERGED_PR)
         with patch("consumer.waiting.check_met", return_value=waiting.FAILED), \
+             patch("consumer.checks.delivery_path", return_value="instance"), \
+             patch("consumer.deploy_watch.open_deploy_failure_issues", return_value=[]), \
              patch("consumer.deploy_gate.route_failed_deploy", return_value="deploy failed, needs-human") as failed:
             out = waiting.recheck(Item(TEMPLATE, 2546))
         self.assertEqual(out, "deploy failed, needs-human")
@@ -119,7 +134,7 @@ class TemplateFixDeliveryTest(unittest.TestCase):
         self.release.assert_not_called()
 
     def test_a_template_with_no_deploying_instance_verifies_at_merge_as_before(self):
-        with patch("consumer.deploy_gate.deploy_workflow", return_value=None):
+        with patch("consumer.deploy_gate.deploy_workflows", return_value=[]):
             self.assertIsNone(deploy_gate.wait_for_deploy(TEMPLATE, MERGED_PR))
 
     def test_marker_matching_is_exact(self):

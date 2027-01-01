@@ -18,6 +18,8 @@ anything not OK. It exits 1 when any check failed. The check names below are the
 | `config` | `App key ... is missing` | Put the App's private key at `[app] key_path`. |
 | `config` | `App key ... is readable by others` | `chmod 600` the key. |
 | `config` | a TOML or type error naming a key | Fix that key (compare `config.example.toml`). |
+| `fleet-repo` | `[repos] fleet is empty` (warning) | No fleet fault issue is filed. A fault that stops an issue or pull request puts it at `needs-human` with the cause in a comment; any other fault (low disk space, a read-only token that cannot be minted) is only in the fleet's log. To have faults filed as issues, set `[repos] fleet` to the repo holding this fleet's own code, with the App installed on it; otherwise watch the log. |
+| `could-not-run` | `<owner/repo>: tests could not run: ...` (warning) | Agents reported that they could not run that repo's tests for the named causes (one line per repo), last on the date and PR or issue shown. Add each missing library, tool or version to the fleet's environment. The line goes when the repo's `[smoke.commands]` command next passes, or 14 days after the last report. |
 | `app-permissions` | `could not read the App's installations` | Check `[app] id` and `key_path`; the key must belong to that App. |
 | `app-permissions` | `the App has no installations` | Install the App on your account or organisation. |
 | `app-permissions` | `<owner> lacks <permission>` | Add the permission in the App's settings, then accept it on the installation. `security_events` is "Code scanning alerts: read"; without it the CodeQL merge gate holds every merge it cannot judge; the poller still starts, and `doctor` reports it. |
@@ -28,11 +30,20 @@ anything not OK. It exits 1 when any check failed. The check names below are the
 | `delivery-log` | `could not read the App's webhook delivery log` | Only with `[events] source = "delivery-log"`, which runs this instead of `ingress` and `sqs`. Give the App a webhook URL (it need not answer) with **Active** ticked, and check `[app] id` and `key_path`. |
 | `labels:<owner/repo>` | `missing <labels>` | Run `biffo-fleet onboard owner/repo`. |
 | `labels:<owner/repo>` | `could not list labels` | Install the App on that repo with issues permission. |
+| `agent-path` | `several units in <dir> run the poller`, `<unit> could not be read` or `<unit> sets no PATH` (warning) | The runtime and smoke checks could not read the agents' `PATH`, so they use the `PATH` of the process running them, which may give other answers than the poller's. The poller unit is `biffo-fleet-poller.service`, or any other `.service` file in `~/.config/systemd/user` whose `ExecStart` runs the poller (enabled ones first). Its drop-ins (`<unit>.d/*.conf` and the like, in the same directory) apply over it, as in systemd; drop-ins in other directories are not read. Leave one, with an `Environment=PATH=` line; under another supervisor, run `doctor` with the `PATH` it gives the poller. `no unit in <dir> runs the poller` is reported as OK, being normal there; with systemd it means the poller service is not installed where `doctor` looks. |
+| `runtime:<owner/repo>` | `<file> declares <runtime> <version>, but installed is <version>` or `... is not installed` (warning) | The repo's `.nvmrc`, `.python-version` or `engines.node` (read on its base branch) names a runtime the agents do not have, so they cannot test it as its CI does. Node is compared by major, Python by feature release (3.12 is not 3.13), a range such as `>=20` by whether it admits the installed major. Install the declared version where the agents' `PATH` finds `node` or `python3` (the installed poller unit's `PATH`, when there is one). A repo with a `uv.lock`, at the root or in a subdirectory, is compared with the Python `uv` would choose for its `.python-version` without downloading one, not with `python3`; the warning then reads `uv has no matching Python installed`, fixed by `uv python install <version>`. |
+| `runtime:<owner/repo>` | `could not be checked` (warning) | A declaring file, the base branch or the installed version could not be read or parsed (an alias such as `lts/*` is not read). It is not a match. |
+| `smoke:<owner/repo>` | `missing shared library ...`, `<file> declares ...`, `dependency install: ...`, `missing package manager: ...`, `smoke command ...` or `could not be run` | Only for a repo in `[smoke.commands]`: the command did not pass on a fresh checkout of the base branch, in the environment agents get. Add what the cause names where the agents run (see [Extra tools](organisation.md#extra-tools)), or correct the command. |
 
 ## `biffo-fleet setup`
 
 `setup` runs the checks above as its `doctor` step. When it stops, apply what it prints and run it
 again; finished steps are skipped.
+
+A run that stops before it writes `config.toml` may still have created the App on GitHub. Look under Developer
+settings, GitHub Apps (in the organisation's settings if you used `--org`). If `setup` said the App WAS created,
+follow that message. Otherwise delete the App before running again, or give the new one another name with `--name`:
+App names are unique on GitHub.
 
 ## Other symptoms
 

@@ -21,6 +21,7 @@ from consumer import (
     retry,
     self_deploy,
     usage_limit,
+    waiting,
 )
 from consumer.transition import Item
 
@@ -49,6 +50,8 @@ class FakeGitHub:
         def opt(flag):
             return args[args.index(flag) + 1]
 
+        if args[:3] == ["gh", "api", "--paginate"] and "/comments?" in args[3]:
+            return done("")  # an item with no comments
         if args[:2] == ["gh", "api"]:
             path = args[2]
             repo = "/".join(path.split("?")[0].split("/")[1:3])
@@ -153,7 +156,6 @@ class LoginNoticeTest(NoFleetRepo):
     def setUp(self):
         super().setUp()
         self.patched("consumer.usage_limit.publish_status")
-        self.patched("consumer.transition.transition", return_value=True)
         usage_limit._save({})
         self.addCleanup(usage_limit._save, {})
 
@@ -164,7 +166,9 @@ class LoginNoticeTest(NoFleetRepo):
         self.assertEqual(notice["title"], usage_limit.AUTH_TITLE)
         self.assertNotIn(PUBLIC, notice["body"])
         self.assertEqual(self.gh.issues[PUBLIC], [])
-        usage_limit._close_notice(usage_limit.load()["auth_issue"])
+        with patch("consumer.usage_limit.probe_login", return_value=(True, "")):
+            self.assertTrue(usage_limit._login_returned(NOW + usage_limit.AUTH_PROBE_INTERVAL))
+        self.assertEqual(notice["state"], "CLOSED")
         self.assertTrue(
             [
                 c
@@ -172,6 +176,12 @@ class LoginNoticeTest(NoFleetRepo):
                 if c[:3] == ["gh", "issue", "comment"] and PRIVATE in c and "authenticates again" in " ".join(c)
             ]
         )
+
+    def test_the_answered_decision_issue_is_closed_in_the_repo_it_was_filed_in(self):
+        self.gh.issues[PRIVATE].append({"number": 100, "title": usage_limit.DECISION_TITLE, "state": "OPEN"})
+        usage_limit._save({"decision": {"number": 100, "asked": True, "repo": PRIVATE}})
+        self.assertTrue(usage_limit.close_answered(100, "Accept the pauses"))
+        self.assertEqual(self.gh.issues[PRIVATE][0]["state"], "CLOSED")
 
 
 class NeverWorkedTest(NoFleetRepo):
@@ -230,7 +240,7 @@ class NeverWorkedWithLabelTest(NeverWorkedTest):
         self.assertEqual(self.gh.issues[PUBLIC][0]["labels"], ["fleet"])
 
 
-class FleetFaultTest(NoFleetRepo):
+class ParkedFault(NoFleetRepo):
     def setUp(self):
         super().setUp()
         self.post = self.patched("consumer.escalate._post", return_value=True)
@@ -243,6 +253,8 @@ class FleetFaultTest(NoFleetRepo):
         self.label_write.assert_called_with(self.item, "needs-human")
         self.assertEqual(self.gh.issues, {PRIVATE: [], PUBLIC: []})
 
+
+class FleetFaultTest(ParkedFault):
     def test_no_verdict_twice(self):
         self.assertEqual(no_verdict._wait_on_gap(self.item, "builder", "timed out", {"builder": {}}), reports.PARKED)
         self.parked("timed out")
@@ -262,6 +274,102 @@ class FleetFaultTest(NoFleetRepo):
             reports.PARKED,
         )
         self.parked("twice on the same evidence")
+
+
+class RecordedGapTest(ParkedFault):
+    """A gap recorded while a fleet repo was set, which has since been removed: it cannot be read or waited on."""
+
+    def setUp(self):
+        super().setUp()
+        self.read = self.patched("consumer.waiting.read_target")
+
+    def test_no_verdict_gap_parks_the_item(self):
+        rec = {
+            "targets": [("acme/old-fleet", 5)],
+            "no_verdict": {"builder": {"input": "abc", "runs": 2, "gap": 5}},
+        }
+        self.patched("consumer.waiting.find_record", return_value=(1, rec))
+        self.addCleanup(no_verdict._SEEN.clear)
+        outcome = no_verdict.held_without_a_run(self.item, "builder", "abc")
+        self.assertIn(reports.PARKED, outcome)
+        self.parked(no_verdict.NO_VERDICT_LINE)
+        self.read.assert_not_called()
+
+    def test_retry_gap_parks_the_item(self):
+        self.addCleanup(retry.done, self.item)
+        entry = retry.schedule(self.item, "its record could not be read")
+        entry.spent, entry.gap = True, 5
+        retry.revisit(self.item.repo)
+        self.parked("its record could not be read")
+        self.assertIsNone(retry.get(self.item))
+        self.read.assert_not_called()
+
+
+class UnparseableRecordTest(NoFleetRepo):
+    """The item's newest fleet-record comment is not JSON: it is never written over, and the item is still parked."""
+
+    RECORD = "<!-- fleet-record {not json} -->"
+
+    def setUp(self):
+        super().setUp()
+        self.comments = [{"id": 1, "body": self.RECORD, "user": BOT, "author_association": "NONE"}]
+        self.writes: list[list[str]] = []
+        self.post_fails = False
+        self.patched("subprocess.run", side_effect=self.run_gh)
+        self.label_write = self.patched("consumer.escalate.transition", return_value=True)
+        self.item = Item(PUBLIC, 7)
+        self.assertIs(waiting.find_record(self.item)[1], waiting.RECORD_UNKNOWN)
+        retry.reset()
+        self.addCleanup(retry.reset)
+
+    def run_gh(self, args, *a, **k):
+        if args[:2] == ["gh", "api"] and "/issues/7/comments" in " ".join(args):
+            if "-f" in args:
+                self.writes.append(args)
+                return done("", 1)
+            return done("\n".join(json.dumps(c) for c in self.comments))
+        if args[:3] == ["gh", "issue", "comment"]:
+            if self.post_fails:
+                return done("", 1)
+            body = args[args.index("--body") + 1]
+            self.comments.append({"id": len(self.comments) + 1, "body": body, "user": BOT})
+            return done()
+        return self.gh.run(args, *a, **k)
+
+    def parked(self, cause):
+        record, posted = self.comments
+        self.assertEqual(record["body"], self.RECORD)
+        self.assertEqual(self.writes, [])
+        self.assertIn(cause, posted["body"])
+        self.label_write.assert_called_with(self.item, "needs-human")
+
+    def test_the_retry_path_parks_and_posts_once(self):
+        self.assertTrue(retry.fault(self.item, "its fleet record could not be read"))
+        self.assertTrue(retry.fault(self.item, "its fleet record could not be read"))
+        self.parked("its fleet record could not be read")
+
+    def test_a_kept_write_does_not_repost_on_each_check_pass(self):
+        retry.keep(self.item, {"kind": "fields", "changes": {"rerouted": True}, "expect": {}}, "not written")
+        self.assertTrue(retry.fault(self.item, "its fleet record could not be read"))
+        retry.revisit(PUBLIC)
+        retry.revisit(PUBLIC)
+        self.parked("its fleet record could not be read")
+
+    def test_the_no_verdict_path_parks(self):
+        def times_out(_timeout, result):
+            result["cause"] = no_verdict.TIMEOUT
+
+        for delivery in range(3):
+            settled = no_verdict.settle(self.item, "verifier", "a" * 40, times_out)
+            self.assertIn(reports.PARKED, settled.waiting, f"delivery {delivery}")
+        self.parked("without a verdict twice")
+
+    def test_a_failure_to_park_logs_the_cause(self):
+        self.post_fails = True
+        with patch("consumer.reports.log") as log:
+            self.assertFalse(retry.fault(self.item, "its fleet record could not be read"))
+        self.assertIn("its fleet record could not be read", log.call_args.args[0])
+        self.label_write.assert_not_called()
 
 
 class NoEmptyRepoTokenTest(NoFleetRepo):

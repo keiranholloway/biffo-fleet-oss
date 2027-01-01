@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from consumer import poll
+from consumer import poll, run_item
 from consumer.transition import Item
 from consumer.test_poll import SECRET, attrs, sign
 
@@ -153,7 +153,7 @@ class ParkedEpicCommentTest(unittest.TestCase):
         for text in ("Approved", "The export endpoint still lacks pagination"):
             with self.subTest(text=text):
                 closure, approve, planner = self._run(text)
-                closure.assert_called_once_with("owner/repo", 5)
+                closure.assert_called_once_with("owner/repo", 5, trigger=run_item.OWNER_COMMENT)
                 approve.assert_not_called()
                 planner.assert_not_called()
 

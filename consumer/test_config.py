@@ -322,6 +322,21 @@ class NoEstateLiteralsTest(unittest.TestCase):
         self.assertIsNone(ACCOUNT_ID.search(text))
 
 
+class HeadroomKeysTest(unittest.TestCase):
+    def test_default_and_accepted_values(self):
+        base = config.from_dict({})
+        self.assertEqual((base.headroom_percent, base.headroom_min_free_gb), (85, 0))
+        cfg = config.from_dict({"agents": {"headroom_percent": 92.5, "headroom_min_free_gb": 10}})
+        self.assertEqual((cfg.headroom_percent, cfg.headroom_min_free_gb), (92.5, 10))
+
+    def test_refused_values(self):
+        for key, value in (("headroom_percent", 0), ("headroom_percent", 101), ("headroom_percent", float("nan")),
+                           ("headroom_percent", "90"), ("headroom_percent", True), ("headroom_min_free_gb", -1),
+                           ("headroom_min_free_gb", float("inf")), ("headroom_min_free_gb", "10")):
+            with self.subTest(key=key, value=value), self.assertRaises(config.ConfigError):
+                config.from_dict({"agents": {key: value}})
+
+
 class IntakeLabelTest(unittest.TestCase):
     def load(self, value):
         return config.from_dict({"intake": {"label": value}}).intake_label

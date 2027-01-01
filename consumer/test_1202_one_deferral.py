@@ -78,7 +78,7 @@ class ClaimNextReadyTest(Case):
         for error in (pool.UsageLimited, pool.AgentDeferred):
             outcome, tried, logs = self._run(side_effect=unread_for(3, error))
             self.assertEqual((outcome, tried), (None, [3]), error)
-            self.assertIn("claim_next_ready error", logs)
+            self.assertIn("deferred, retried by the check pass", logs)
 
 
 class PushTest(Case):

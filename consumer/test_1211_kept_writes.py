@@ -615,7 +615,7 @@ class OtherWritersTest(Base):
         self.seed(recheck_at=1.0)
         self.fake.labels[(REPO, 1)] = {"waiting"}
 
-        def closer(item, key):
+        def closer(item, key, **kwargs):
             self.fake.write_down.add((REPO, 1))
             return "ran"
 

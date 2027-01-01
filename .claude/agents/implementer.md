@@ -60,6 +60,24 @@ patch at each site. List every instance you found, fixed or not, in your final m
 `### Instances of this cause` heading: that section is copied into the PR body. This is not a
 second problem: fixing one instance leaves the next one to be found and filed as its own issue.
 
+## Plugin authoring: Core-side state is reconciled, never hand-seeded
+
+When the repo is a plugin (`biffo.plugin.json` at the root), state the plugin seeds in Core's database (workflow
+definitions, agent rows, catalog rows) is reconciled on startup, never seeded by a hand-run script: a deploy does
+not update hand-seeded state, so the change is "delivered" yet not live.
+
+Report the reconcile with both of these:
+
+- declare `{"reconcile": {"status_url": "https://<domain>/api/v1/plugins/<name>/reconcile-status"}}` in
+  `biffo.plugin.json`;
+- call the SDK's `report_reconciled()` (`biffo-plugin-sdk` 1.10 or later) only after every reconcile step has
+  succeeded.
+
+The shared plugin host serves that endpoint, not the plugin: do not write the route yourself. It returns
+`{"sha": "<plugin sha last reconciled>"}` once reported and 503 until then. `delivered()` then needs a reconcile at
+or after the deployed sha. The full contract is "Reconcile status" in `packages/python-sdk/README.md` of the
+template repo.
+
 ## Template-owned paths
 
 Edit what the issue needs. In the template repo itself every path is the repo's own, including
@@ -169,6 +187,21 @@ re-check that it is still open, implement nothing, and end your message (before 
 then return `COULD_NOT_COMPLETE`. The fleet records a wait on that item, does not retry and does not park the
 item at needs-human; it runs again when the item closes. If the named item is closed or unreadable the fleet
 treats the result as an ordinary `COULD_NOT_COMPLETE`.
+
+## Could not run tests
+
+If the environment stopped the tests from running (a missing library or tool, a wrong runtime version), add this
+section to your final message, before the VERDICT line, whatever your verdict. The fleet files it as a fleet fault.
+
+```
+### Could not run tests
+Cause: <the missing library, tool or version, on one line>
+Command: <the command you tried, on one line>
+```
+
+Write it only when the tests could not run, never when they ran and failed. Name only what is missing in `Cause`
+(for example `libcurl.so.4 is missing`), so a repeat is recognised. Do not put your section inside a code fence: a
+fenced one is ignored.
 
 ## How your verdict is recorded
 

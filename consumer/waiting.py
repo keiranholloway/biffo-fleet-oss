@@ -16,7 +16,8 @@ completed check suite for that sha is delivered (`recheck_check_suite()`), or, a
 check suite on it is pending. A met PR wait releases the PR through poll.dispatch_pr().
 A PR whose diff could not be read waits on a timer instead (`recheck_at`, wait_for_diff_retry()), and is released
 only once the timer is due and the diff reads. A PR the CodeQL gate could not judge waits the same way
-(wait_for_code_scanning_retry()).
+(wait_for_code_scanning_retry()), and is also released before the timer is due, by a completed check suite on its
+head, once the gate can judge it.
 
 `wait_on()` is the one entry point and the only writer of record conditions: it validates
 (target exists in an enabled repo, no cycle; chain depth is never refused), writes the
@@ -39,6 +40,7 @@ closer checks the epic's own criteria (an epic is never released to `ready`). An
 only what its closer waits on, has no milestone to check: its closer wait is met like an issue's (_only_closer_wait()).
 """
 from __future__ import annotations
+from consumer import run_item
 from consumer.branding import PRODUCT_NAME
 
 import functools
@@ -50,7 +52,7 @@ import threading
 import time
 
 from consumer import bounds, extensions, intake, lease, pool, reads, retry
-from consumer.credentials import env_for
+from consumer.credentials import env_for, gh_env
 from consumer.owner_comments import trusted_comments, with_comments
 from consumer.reads import COULD_NOT_READ
 from consumer.issue_state import (
@@ -183,7 +185,8 @@ def _parse_condition(text) -> Target | None:
 
 
 _EXTRA_KEYS = ("attempts", "events", "checks", "choice", "unknown", "failure", "core_wait", "recheck_at", "timed_rechecks", "stall",
-               "evidence", "rerouted", "rerouted_at_sha", "no_verdict", "depends", "retry_gap", "human_end")
+               "evidence", "rerouted", "rerouted_at_sha", "no_verdict", "depends", "retry_gap", "human_end",
+               "review_sent", "review_wait", "closer_check")
 Event = tuple[str, str]  # (type, match): a PR's wait on `event(check_suite, <head sha>)`
 Check = tuple[str, tuple[str, ...]]  # (primitive, args): a wait on `check(release_published, <repo>, <tag>)`
 class _Unwritten:
@@ -233,7 +236,8 @@ def _parse_check(text) -> Check | None:
 def format_record(targets: list[Target], reason: str, *, attempts=(), events=(), checks=(), choice=None,
                   unknown=None, failure=None, core_wait=None, recheck_at=None, timed_rechecks=None, stall=None, evidence=None,
                   rerouted=None, rerouted_at_sha=None, no_verdict=None, depends=None, retry_gap=None,
-                  human_end=None) -> str:
+                  human_end=None, review_sent=None,
+                  review_wait=None, closer_check=None) -> str:
     """The record comment. Besides the wait (`conditions`, `reason`) its data carries the loop
     budget's `attempts` ([{at, agent, outcome}]) and the latest `failure` (escalate.fail())."""
     events = [tuple(e) for e in events or []]
@@ -271,6 +275,12 @@ def format_record(targets: list[Target], reason: str, *, attempts=(), events=(),
         payload["retry_gap"] = retry_gap  # retry.py: the fleet gap among the targets, which is not the item's own work
     if isinstance(human_end, dict) and human_end:
         payload["human_end"] = human_end  # {target: [owner/repo#N]}: where its chain of waits needs a person
+    if isinstance(review_sent, dict) and review_sent:
+        payload["review_sent"] = review_sent  # decide.record_review_sent(): {reviews: [id], at: epoch seconds}
+    if isinstance(review_wait, dict) and review_wait:
+        payload["review_wait"] = review_wait  # decide.await_review(): {head: sha, since: epoch seconds}
+    if isinstance(closer_check, dict) and closer_check:
+        payload["closer_check"] = closer_check  # close_by_code.py: what the closer's pending verdict checked
     data = json.dumps(payload, separators=(", ", ": "))
     data = data.replace("--", "-\\u002d")  # never close the HTML comment from inside the data
     lines = [f"<!-- {RECORD_MARKER} {data} -->"]
@@ -343,6 +353,12 @@ def parse_record(body) -> dict | None:
         rec["recheck_at"] = float(data["recheck_at"])
     if isinstance(data.get("timed_rechecks"), int) and not isinstance(data["timed_rechecks"], bool) and data["timed_rechecks"]:
         rec["timed_rechecks"] = data["timed_rechecks"]
+    if isinstance(data.get("review_sent"), dict) and data["review_sent"]:
+        rec["review_sent"] = data["review_sent"]
+    if isinstance(data.get("review_wait"), dict) and data["review_wait"]:
+        rec["review_wait"] = data["review_wait"]
+    if isinstance(data.get("closer_check"), dict) and data["closer_check"]:
+        rec["closer_check"] = data["closer_check"]
     if isinstance(data.get("stall"), dict) and data["stall"]:
         rec["stall"] = data["stall"]
     if isinstance(data.get("evidence"), dict) and data["evidence"]:
@@ -391,7 +407,7 @@ _no_token = threading.local()  # why this thread's last _gh() could not run: no 
 
 def _gh(repo: str, args: list[str]) -> subprocess.CompletedProcess | None:
     try:
-        env = env_for(repo)
+        env = gh_env(repo, args, env_for)
     except RuntimeError as e:
         _no_token.error = str(e)
         return None
@@ -1144,8 +1160,9 @@ def _park(item: Item, body: str) -> bool:
 
     ask = format_decision_comment(failure_decision("this wait, which nothing can release by itself"))
     ok = transition(item, STATE_NEEDS_HUMAN)
-    _run(["gh", "issue", "comment", str(item.number), "--repo", item.repo, "--body",
-          with_action(f"{body}\n\n{ask}\n\n(via {PRODUCT_NAME})", item.kind)], env=env_for(item.repo))
+    if ok:  # a failed write is retried every pass, and must not add a comment each time
+        _run(["gh", "issue", "comment", str(item.number), "--repo", item.repo, "--body",
+              with_action(f"{body}\n\n{ask}\n\n(via {PRODUCT_NAME})", item.kind)], env=env_for(item.repo))
     return ok
 
 
@@ -1265,7 +1282,7 @@ def _runnable_checks(checks: list[Check]) -> tuple[list[Check], bool, str]:
 
 
 def wait_on(item: Item, targets, reason: str = "", *, keep_state: bool = False, events=None, checks=None,
-            on_refusal=None, until_closed: bool = False, replay: bool = False) -> bool:
+            on_refusal=None, until_closed: bool = False, replay: bool = False, failed_ok: bool = False) -> bool:
     """The one way the fleet makes an item wait; the only writer of record conditions.
     `targets` is one target or several (int, "#N", "repo#N" or "owner/repo#N", relative to the
     item's repo). Conditions already recorded stay. `events` ([(type, match)], PRs only: today
@@ -1287,7 +1304,8 @@ def wait_on(item: Item, targets, reason: str = "", *, keep_state: bool = False, 
     already counts as met (a post-merge wait whose PR merged) also gets `check(issue_closed, <ref>)`, so the item
     waits until it closes, and this call never releases the item or runs its next step. `replay=True` (write_kept())
     makes a wait kept after it was accepted: a closer's wait whose check is met by now is recorded, not refused as
-    already met (it flips at the next check pass, as the written wait would have), so it never takes the fault gap."""
+    already met (it flips at the next check pass, as the written wait would have), so it never takes the fault gap.
+    `failed_ok=True` records a check that already FAILED: the next re-check routes it (a deploy wait)."""
     refuse = _refuse if on_refusal is None else lambda _item, problem: _hand_back(_item, problem, on_refusal)
     single = isinstance(targets, (str, int)) or (isinstance(targets, tuple) and len(targets) == 2
                                                  and isinstance(targets[1], int))
@@ -1329,7 +1347,7 @@ def wait_on(item: Item, targets, reason: str = "", *, keep_state: bool = False, 
                 raise
             released = Item(*cycle.back)
             _validate(item, resolved)
-        never = _never_met(item, checks) if checks else ""
+        never = _never_met(item, checks) if checks and not failed_ok else ""
         if never:
             raise _Invalid(never)
         met_now = _already_met(checks) if checks and reason in _CLOSER_REASONS and not replay else ""
@@ -1512,14 +1530,15 @@ def wake_spent_waits(repo: str, exclude: int | None = None) -> list[str]:
         if STATE_EPIC in labels:
             from consumer import epic  # lazy: epic imports this module
 
-            outcome = epic.run_counted_epic_closure(repo, n)
+            outcome = epic.run_counted_epic_closure(repo, n, trigger=run_item.TIMED_RECHECK)
             if outcome in (epic.CLOSURE_DEFERRED, epic.CLOSURE_UNREAD, epic.CLOSURE_UNRECORDED):  # it swallows the deferral itself
                 _remark_spent(item, mark)
             out.append(f"{repo}#{n}: {outcome}")
             continue
         from consumer.closure import recheck_closure  # lazy: closure imports this module
 
-        step = functools.partial(_woken_step, item, mark, functools.partial(recheck_closure, repo, n))
+        step = functools.partial(_woken_step, item, mark, functools.partial(recheck_closure, repo, n,
+                                                                          trigger=run_item.TIMED_RECHECK))
         out.append(f"{repo}#{n}: {_next_step(item, as_unknown(find_record(item)[1]) or {}, step)}")
     return out
 
@@ -1644,6 +1663,41 @@ def supersede_stall(item: Item) -> bool:
     return ok
 
 
+def _is_fault(item: Item) -> bool | None:
+    """Whether the issue is held for the owner (a fleet fault or unapproved finding); None when it cannot be read. Only the fleet
+    repo's issues are read: elsewhere every dispatch reads the body and skips a held one."""
+    from consumer import capability_gap
+
+    if item.repo != capability_gap.FLEET_REPO:
+        return False
+    data = _gh_json(item.repo, ["api", f"repos/{item.repo}/issues/{item.number}"])
+    if not isinstance(data, dict):
+        return None
+    return capability_gap.is_fault_row(item.repo, data)
+
+
+def _hold_met_fault(item: Item, rec: dict) -> str | None:
+    """A fleet fault whose wait is over (met, or failed and never to be met) goes back to the owner: no agent runs and
+    it is never `ready`. A deploy wait is held at once, as its step can run while a check is still pending. None when
+    the item is no fault, or still waits on a check."""
+    held = _is_fault(item)
+    if held is None:  # cannot tell whether it is held: it is
+        retry.failed(item, "it could not be read to tell whether it is a fleet fault")
+        return "could not be read: left waiting, retried by the check pass"
+    if not held:
+        return None
+    from consumer import capability_gap, deploy_gate  # lazy: import cycle
+
+    if not deploy_gate.parse_wait_reason(rec.get("reason")) and any(
+            check_met(c) not in (True, FAILED) for c in rec.get("checks") or []):
+        return None
+    ok = capability_gap.hold_fault(item.number)
+    if ok:
+        _clear(item, met=True)
+    log(f"waiting: {item.repo}#{item.number} wait over, a fleet fault: held for the owner (ok: {ok})")
+    return "held for the owner" if ok else "release FAILED"
+
+
 def _release_escalated(item: Item) -> str:
     """Releases a stalled item escalated to `needs-human` once all its recorded conditions are met. A
     `needs-human` item without `stall.escalated_at` is a real decision and is left alone."""
@@ -1653,6 +1707,11 @@ def _release_escalated(item: Item) -> str:
     rec = found or {}
     if not (rec.get("stall") or {}).get("escalated_at"):
         return "not waiting"
+    held = _is_fault(item)
+    if held is None:  # cannot tell whether it is held: it is
+        return "escalated, the issue could not be read: retried on the next pass"
+    if held:
+        return "a fleet fault issue is held for the owner: not released"
     targets = rec.get("targets") or []
     checks = rec.get("checks") or []
     if not (targets or checks) or rec.get("events"):
@@ -1676,7 +1735,7 @@ def _release_escalated(item: Item) -> str:
 
         log(f"waiting: {item.repo}#{item.number} escalated epic wait cleared, passed to the epic closer")
         try:
-            outcome = run_counted_epic_closure(item.repo, item.number)
+            outcome = run_counted_epic_closure(item.repo, item.number, trigger=run_item.MET_WAIT)
         except Exception as e:  # noqa: BLE001 -- still escalated: retried on the next pass
             outcome = None
             log(f"waiting: {item.repo}#{item.number} epic closer raised: {e!r}")
@@ -1707,8 +1766,8 @@ def _open_waiting_prs(repo: str) -> list[tuple[int, list[Target], list[Event]]]:
     return out
 
 
-def _open_prs_at_head(repo: str, sha: str) -> list[tuple[int, list[Event]]]:
-    """(number, event conditions) of every open PR in `repo` whose head is `sha`. Reads the open PRs
+def _open_prs_at_head(repo: str, sha: str) -> list[tuple[int, list[str], dict]]:
+    """(number, label names, fleet record) of every open PR in `repo` whose head is `sha`. Reads the open PRs
     and their records directly, not a `waiting` label search, which lags a fresh label write."""
     rows = _gh_json(repo, ["pr", "list", "--repo", repo, "--state", "open", "--limit", "200",
                            "--json", "number,headRefOid,author,labels"])
@@ -1720,7 +1779,8 @@ def _open_prs_at_head(repo: str, sha: str) -> list[tuple[int, list[Event]]]:
     at_head = [r for r in (rows if isinstance(rows, list) else []) if str(r.get("headRefOid") or "").lower() == sha]
     for row in with_comments(repo, _intake_pr_rows(repo, at_head)):
         rec = record_from_comments(row.get("comments"))
-        out.append((int(row["number"]), (rec or {}).get("events", [])))
+        labels = [label.get("name") for label in row.get("labels") or []]
+        out.append((int(row["number"]), labels, rec or {}))
     return out
 
 
@@ -1916,12 +1976,18 @@ def wait_for_code_scanning_retry(item: Item, reason: str) -> bool:
     return wait_for_timer(item, f"{reason} -- {CODE_SCANNING_RETRY_MARK}", CODE_SCANNING_RETRY_SECONDS)
 
 
+def _is_code_scanning_wait(rec: dict) -> bool:
+    """True while the record is a wait_for_code_scanning_retry() wait (a released one keeps its reason, not its
+    timer)."""
+    return bool(rec.get("recheck_at")) and CODE_SCANNING_RETRY_MARK in rec.get("reason", "")
+
+
 def _code_scanning_still_unread(item: Item, rec: dict, count: bool = True) -> bool:
     """True for a code-scanning wait whose gate still cannot judge the PR's head: the PR is held, nothing is
     dispatched, and (`count`) a failed read counts on the retry path, which past its cap makes the PR wait on a fleet
     gap (retry.failed()). A head CodeQL has not finished on is not a failed read: it stays held, uncounted, for
     TIMED_RECHECK_SECONDS after the timer was due (`recheck_at`, which this does not move), then counts as any other."""
-    if not rec.get("recheck_at") or CODE_SCANNING_RETRY_MARK not in rec.get("reason", ""):
+    if not _is_code_scanning_wait(rec):
         return False
     from consumer import decide  # lazy: decide imports transition, which imports this module
 
@@ -2002,7 +2068,7 @@ def forget_entries() -> None:
 
 def _triage_stateless(target: Target) -> str:
     from consumer import poll  # lazy: poll imports this module
-    from consumer.capability_gap import is_fleet_capability_issue
+    from consumer.capability_gap import is_fault_row
     from consumer.escalate import fail_on_fault, step_fault
 
     repo, number = target
@@ -2017,7 +2083,7 @@ def _triage_stateless(target: Target) -> str:
     if not intake.require(repo, number, data.get("labels") or []):
         return "not triaged: no intake label"
     title, body = data.get("title") or "", data.get("body") or ""
-    if is_fleet_capability_issue(repo, title, body):
+    if is_fault_row(repo, data):
         fail_on_fault(Item(repo, number), "waiting", "STATELESS_BLOCKER", step_fault(
             "a fleet fault issue other items wait on, which triage never takes and nothing works",
             "Other items wait on this issue, but it carries no state, so nothing would ever move it."))
@@ -2167,10 +2233,11 @@ def _recheck_pr(item: Item) -> str:
     return message if context is None else _release_pr(item, context)
 
 
-def _pr_wait(item: Item, count: bool = True) -> tuple[str | None, str]:
+def _pr_wait(item: Item, count: bool = True, early: bool = False) -> tuple[str | None, str]:
     """(release context, "") when the `waiting` PR's wait is met (a failed check included: the pipeline decides what
     the failure means), else (None, why it still waits). `count`: a diff that still cannot be read counts as a
-    failure on the retry path (False for a look that is not a re-check of the PR)."""
+    failure on the retry path (False for a look that is not a re-check of the PR). `early`: an event woke the PR, so a
+    code-scanning wait is judged now instead of when its timer is due (every other timed wait keeps its timer)."""
     comment_id, rec = find_record(item)
     if unknown(rec):
         return None, _retry_unread(item)
@@ -2190,7 +2257,7 @@ def _pr_wait(item: Item, count: bool = True) -> tuple[str | None, str]:
             return None, exhausted
         return None, "still waiting on " + ", ".join(_fmt(t) for t in unmet) + (f" ({note})" if note else "")
     due = (rec or {}).get("recheck_at")
-    if due and time.time() < due:
+    if due and time.time() < due and not (early and _is_code_scanning_wait(rec)):
         return None, "still waiting until its timed re-check"
     states = [(c, check_met(c)) for c in (rec or {}).get("checks") or []]
     if _unknown_expired(item, rec, [c for c, st in states if st == UNKNOWN]):
@@ -2217,7 +2284,7 @@ def take_met_pr_wait(item: Item) -> bool:
 
     try:
         labels = current_labels(item.repo, item.number)
-        if labels is None or STATE_WAITING not in labels or _pr_wait(item, count=False)[0] is None:
+        if labels is None or STATE_WAITING not in labels or _pr_wait(item, count=False, early=True)[0] is None:
             return False
         if transition(item, None):
             _clear(item, met=True)
@@ -2356,6 +2423,10 @@ def _recheck_issue(item: Item) -> str:
     unmet = extensions.filter_unmet(item, unmet)
     enter_stateless(unmet)
     unmet_note = extensions.wait_note(item, rec, unmet)
+    if not unmet and not time.time() < (rec.get("recheck_at") or 0):
+        outcome = _hold_met_fault(item, rec)  # before any branch below runs an agent or writes `ready`
+        if outcome:
+            return outcome
     if not unmet and rec.get("no_verdict"):
         from consumer import no_verdict  # lazy: no_verdict imports this module's callers
 
@@ -2402,16 +2473,22 @@ def _recheck_issue(item: Item) -> str:
         primitive, args = failed[0]
         if deploy_wait or rec.get("reason") == DISPATCH_WAIT_REASON:
             if primitive == "delivered":  # (repo, sha): the repo's delivery path is broken
-                return deploy_gate.route_failed_deploy(item, "delivery", args[1], run_repo=args[0])
+                if deploy_wait:
+                    return deploy_gate.failed_delivery(item, args[0], args[1])
+                return deploy_gate.route_failed_delivery(item, args[0], args[1])
             return deploy_gate.route_failed_deploy(item, args[1], args[2], dispatched=not deploy_wait,
                                                    run_repo=args[0])
         if rec.get("reason") in (CLOSER_PENDING_REASON, UPSTREAM_WAIT_REASON):
             from consumer.closure import recheck_closure  # lazy: closure imports this module
 
-            outcome = _next_step(item, rec, lambda: recheck_closure(item.repo, item.number))
+            outcome = _next_step(item, rec, lambda: recheck_closure(item.repo, item.number, trigger=run_item.MET_WAIT))
             log(f"waiting: {item.repo}#{item.number} {_check_condition(failed[0])} failed, closure re-run: {outcome}")
             return f"closure re-run (a check it waited on failed): {outcome}"
-        _fail_or_retry(item, "CHECK_FAILED", f"{_check_condition(failed[0])} failed and can no longer be met")
+        where = deploy_gate.failed_in(*args) if primitive == "delivered" else COULD_NOT_READ
+        # A plugin's delivery fails in its vendoring instances, which the condition does not name.
+        named = "" if where is COULD_NOT_READ or where[0] == [args[0]] else f" in {', '.join(where[0])}"
+        cause = f"{_check_condition(failed[0])} failed{named} and can no longer be met"
+        _fail_or_retry(item, "CHECK_FAILED", cause, cause if named else "")
         return "needs-human: a check it waited on failed"
     if deploy_wait and not rec.get("checks") and deploy_gate.never_deploys(item.repo):
         # A change in a repo that never deploys (a template repo) not yet delivered to a deploying instance: look for
@@ -2433,6 +2510,14 @@ def _recheck_issue(item: Item) -> str:
         if retargeted:
             return retargeted
         return "still waiting on " + ", ".join(_check_condition(c) for c in pending)
+    if item.kind != "pr":  # the wait cleared: an issue whose condition code can read is closed here
+        from consumer import close_by_code  # lazy: it imports this module
+
+        settled = close_by_code.close_if_met(item.repo, item.number)
+        if settled is not None:
+            _clear(item, met=True)
+            log(f"waiting: {item.repo}#{item.number} wait cleared, {settled}")
+            return settled
     if deploy_wait:
         # The merge is deployed: the live verifier runs now.
         outcome = _next_step(item, rec, lambda: deploy_gate.release_after_deploy(item, *deploy_wait),
@@ -2452,10 +2537,15 @@ def _recheck_issue(item: Item) -> str:
         return upstream
     if rec.get("reason") in (CLOSER_PENDING_REASON, UPSTREAM_WAIT_REASON, DISPATCH_WAIT_REASON):
         # The closer found no defect and only waited on this (or on a dev run the fleet dispatched for it): its
-        # conditions are met, so the closer runs again.
+        # conditions are met, so the closer runs again, unless code can settle it on what the closer already checked.
+        from consumer import close_by_code  # lazy: it imports this module
         from consumer.closure import recheck_closure  # lazy: closure imports this module
 
-        outcome = _next_step(item, rec, lambda: recheck_closure(item.repo, item.number))
+        # A wait on nothing but its re-check time ran out; any other met a condition.
+        timed = rec.get("recheck_at") and not rec.get("targets") and not rec.get("checks")
+        trigger = run_item.TIMED_RECHECK if timed else run_item.MET_WAIT
+        outcome = _next_step(item, rec, lambda: close_by_code.attempt(item, rec)
+                             or recheck_closure(item.repo, item.number, trigger=trigger))
         log(f"waiting: {item.repo}#{item.number} closer wait met, closure re-run: {outcome}")
         return f"closure re-run: {outcome}"
     ok = transition(item, STATE_READY)
@@ -2746,22 +2836,33 @@ def _recheck_one(item: Item, changed: str) -> None:
     log(f"waiting: {item.repo}#{item.number} re-checked ({changed} changed): {outcome}")
 
 
-def prs_waiting_on_check_suite(repo: str, head_sha: str) -> list[int]:
-    """Numbers of the open `waiting` PRs in `repo` whose record waits on event(check_suite, head_sha)."""
+def prs_waiting_on_check_suite(repo: str, head_sha: str) -> list[tuple[int, bool]]:
+    """(number, on the event) of the open PRs in `repo` at `head_sha` that a completed check suite there can release:
+    True for a record that waits on event(check_suite, head_sha), False for a `waiting` PR the CodeQL gate could not
+    judge, which waits on a timer (wait_for_code_scanning_retry()) and is released only if the gate now can."""
     sha = (head_sha or "").lower()
     if not sha:
         return []
-    return [number for number, events in _open_prs_at_head(repo, sha)
-            if (EVENT_CHECK_SUITE, sha) in [(t, m.lower()) for t, m in events]]
+    found = []
+    for number, labels, rec in _open_prs_at_head(repo, sha):
+        if (EVENT_CHECK_SUITE, sha) in [(t, m.lower()) for t, m in rec.get("events", [])]:
+            found.append((number, True))
+        elif STATE_WAITING in labels and _is_code_scanning_wait(rec):
+            found.append((number, False))
+    return found
 
 
 def recheck_check_suite(repo: str, head_sha: str, context: str = "check_suite") -> list[str]:
     """A check suite for `head_sha` completed: re-dispatch every PR waiting on exactly that sha
-    (a payload for any other sha re-dispatches nothing). Never raises."""
+    (a payload for any other sha re-dispatches nothing). A code-scanning wait is re-dispatched only once all it waits
+    on is met, the CodeQL gate able to judge the head included; a look that finds it is not counts no failed read.
+    Never raises."""
     outcomes = []
     try:
-        for number in prs_waiting_on_check_suite(repo, head_sha):
-            outcomes.append(f"{repo}#{number}: {_release_pr(Item(repo, number, 'pr'), context)}")
+        for number, on_event in prs_waiting_on_check_suite(repo, head_sha):
+            item = Item(repo, number, "pr")
+            release, message = (context, "") if on_event else _pr_wait(item, count=False, early=True)
+            outcomes.append(f"{repo}#{number}: {message if release is None else _release_pr(item, context)}")
     except Exception as e:  # noqa: BLE001
         log(f"waiting: check_suite re-check of {repo} at {head_sha} failed: {e!r}")
     return outcomes

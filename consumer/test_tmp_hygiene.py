@@ -108,6 +108,82 @@ class Headroom(unittest.TestCase):
             self.assertTrue(th.guard_dispatch())
             filed.assert_not_called()
 
+    def _configured(self, agents: str):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = Path(d.name) / "config.toml"
+        path.write_text(f"[agents]\n{agents}\n")
+        p = mock.patch.dict(os.environ, {"BIFFO_FLEET_CONFIG": str(path)})
+        p.start()
+        self.addCleanup(p.stop)
+        return path
+
+    def test_configured_percent_applies_to_space_and_inodes(self):
+        path = self._configured("headroom_percent = 95")
+        with mock.patch.object(th, "usage_percent", return_value=(92.0, 92.0)):
+            self.assertTrue(th.headroom_ok()[0])
+        path.write_text("[agents]\nheadroom_percent = 50.5\n")  # re-read without a restart
+        with mock.patch.object(th, "usage_percent", return_value=(92.0, 10.0)):
+            ok, detail = th.headroom_ok()
+        self.assertFalse(ok)
+        self.assertIn("(threshold 50.5%)", detail)
+
+    def test_min_free_gb_replaces_the_space_percentage(self):
+        self._configured("headroom_min_free_gb = 10")
+        with mock.patch.object(th, "usage_percent", return_value=(92.0, 12.0)), \
+                mock.patch.object(th, "free_gb", return_value=19.0), \
+                mock.patch.object(th, "file_headroom_issue") as filed:
+            self.assertTrue(th.guard_dispatch())
+            filed.assert_not_called()
+        with mock.patch.object(th, "usage_percent", return_value=(10.0, 12.0)), \
+                mock.patch.object(th, "free_gb", return_value=9.0):
+            ok, detail = th.headroom_ok()
+        self.assertFalse(ok)
+        self.assertIn("9.0 GB free, needs 10 GB", detail)
+        self.assertIn("lower [agents] headroom_min_free_gb", detail)
+        self.assertNotIn("free inodes", detail)
+
+    def test_min_free_gb_leaves_inodes_on_the_percentage(self):
+        self._configured("headroom_min_free_gb = 1")
+        with mock.patch.object(th, "usage_percent", return_value=(10.0, 86.0)), \
+                mock.patch.object(th, "free_gb", return_value=100.0):
+            ok, detail = th.headroom_ok()
+        self.assertFalse(ok)
+        self.assertIn("free inodes", detail)
+        self.assertNotIn("free space on it", detail)
+
+    def test_free_gb_reads_the_filesystem(self):
+        st = mock.Mock(f_bavail=5_000_000, f_frsize=4096, f_blocks=10_000_000)
+        with mock.patch.object(os, "statvfs", return_value=st):
+            self.assertAlmostEqual(th.free_gb("/x"), 20.48)
+
+    def test_deferral_names_the_filesystem_and_the_remedy(self):
+        path = self._configured("headroom_percent = 85")
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(th, "usage_percent", return_value=(92.0, 12.0)), \
+                mock.patch.object(th, "filesystem_of", return_value="the filesystem mounted at /data (/dev/sda1)"), \
+                mock.patch.object(th, "log") as log, mock.patch.object(th, "file_headroom_issue") as filed, \
+                mock.patch.object(th, "trim_caches_daily"), mock.patch.object(th, "record_fleet_tmp"), \
+                mock.patch.object(th, "reap_literal_tmp_hourly"):
+            self.assertFalse(th.guard_dispatch(root))
+        detail = filed.call_args.args[0]
+        for part in (root, "the filesystem mounted at /data (/dev/sda1)", "free space on it",
+                     "headroom_min_free_gb", str(path)):
+            self.assertIn(part, detail)
+        log.assert_any_call(f"tmp-headroom: deferring dispatch, {detail}")
+
+    def test_filesystem_of_picks_the_innermost_mount(self):
+        mounts = ("overlay / overlay rw 0 0\n/dev/sda1 /data ext4 rw 0 0\n"
+                  "shm /data\\040other shm rw 0 0\n")
+        with mock.patch("builtins.open", mock.mock_open(read_data=mounts)):
+            self.assertEqual(th.filesystem_of("/data/.cache/work"), "the filesystem mounted at /data (/dev/sda1)")
+            self.assertEqual(th.filesystem_of("/data other/w"), "the filesystem mounted at /data other (shm)")
+            self.assertEqual(th.filesystem_of("/database"), "the filesystem mounted at / (overlay)")
+
+    def test_filesystem_of_without_proc(self):
+        with mock.patch("builtins.open", side_effect=OSError):
+            self.assertEqual(th.filesystem_of("/"), "the filesystem mounted at /")
+
     def test_poller_leaves_message_when_deferred(self):
         from consumer import poll, pool
         sqs = mock.Mock()

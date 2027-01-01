@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+from consumer import run_item
 from consumer import decision, poll, waiting
 from consumer.decision_options import parse_decision_options
 from consumer.test_poll import SECRET, attrs, sign
@@ -122,7 +123,7 @@ class OwnerReplyTest(unittest.TestCase):
         with patch("consumer.poll.current_issue_view", return_value=(False, {"waiting"})), \
                 patch("consumer.waiting.find_record", return_value=record):
             self.assertEqual(deliver(["waiting"], "the deploy is fine, I checked it"), "CLOSE: closed")
-        closure.assert_called_once_with("owner/repo", 5, "t", "b", "main")
+        closure.assert_called_once_with("owner/repo", 5, "t", "b", "main", trigger=run_item.OWNER_COMMENT)
 
     @patch("consumer.poll.check_issue_closure")
     def test_an_owner_comment_on_an_issue_waiting_on_its_open_pr_rechecks_the_wait(self, closure, *_):

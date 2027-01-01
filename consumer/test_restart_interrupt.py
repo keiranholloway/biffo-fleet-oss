@@ -29,6 +29,14 @@ class RestartDuringPushTests(unittest.TestCase):
         self.assertIn("interrupted", comment.call_args[0][2])
         self.assertEqual(tr.call_args[0][1], "ready")
 
+    def test_a_failed_ready_write_says_nothing_was_requeued(self):
+        with patch("consumer.issue_state.current_issue_labels", return_value=["fleet-in-progress"]), \
+             patch.object(implement, "post_comment_on_issue") as comment, \
+             patch("consumer.transition.transition", return_value=False):
+            out = implement.requeue_interrupted("o/r", 5, "the push")
+        comment.assert_not_called()
+        self.assertIn("not re-queued", out)
+
     def test_sigterm_handler_requests_drain(self):
         self_deploy._stop.clear()
         self.addCleanup(self_deploy._stop.clear)

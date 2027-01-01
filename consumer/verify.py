@@ -15,7 +15,7 @@ import sys
 import subprocess
 from pathlib import Path
 
-from consumer import intake, no_verdict, pool
+from consumer import capability_gap, intake, no_verdict, pool, run_item
 from consumer.reads import COULD_NOT_READ
 from consumer.environment_brief import with_safety_rule
 from consumer.closure import check_issue_closure, fetch_issue, fleet_evidence_for, is_closed, post_issue_comment
@@ -158,6 +158,9 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
     if is_closed(issue):
         return f"issue #{issue_number} is closed: post-merge step not run"
     body = issue.get("body", "") or ""
+    held = capability_gap.held_for_owner(repo_full_name, issue_number, issue.get("title", ""), body, "verifier")
+    if held:  # a held review finding: no agent, the closer included
+        return f"post-merge step not run: issue #{issue_number}: {held}"
     cls = classify_issue_body(body)
     items = list(cls.live_items) + list(cls.post_merge_items)
     if not items:
@@ -175,7 +178,8 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
         if STATE_WAITING not in labels:
             return f"issue #{issue_number}: already verified for PR #{pr_number} and handed on -- skipped (redelivery)"
         closer = check_issue_closure(repo_full_name, issue_number, title, body, base_ref,
-                                     extra_evidence=_with(done, unverified))
+                                     extra_evidence=_with(done, unverified),
+                                     trigger=run_item.VERIFIER)
         return f"issue #{issue_number}: already verified for PR #{pr_number}, closer not yet run; closer: {closer}"
 
     if self_verify.is_fleet_repo(repo_full_name):
@@ -191,7 +195,8 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
         if not post_issue_comment(repo_full_name, issue_number, evidence):
             return f"issue #{issue_number}: evidence comment FAILED to post -- closer not invoked"
         closer = check_issue_closure(repo_full_name, issue_number, title, body, base_ref,
-                                     extra_evidence=_with(record_text, unverified))
+                                     extra_evidence=_with(record_text, unverified),
+                                     trigger=run_item.VERIFIER)
         return f"issue #{issue_number}: self-verified, evidence posted; closer: {closer}"
     undelivered = delivery_gate(repo_full_name, issue_number)
     if undelivered is not None:
@@ -204,7 +209,8 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
     workdir = checkout_pr(repo_full_name, base_ref)
     write_dispatch_status(workdir, repo_full_name, issue_number, "verifying live")
     try:
-        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
+        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name,
+                                              number=issue_number)
         owner = owner_input(Item(repo_full_name, issue_number))
         owner_text = owner.section()
         brief = build_verifier_brief(title, body, items, workdir, install_status, owner_text,
@@ -220,12 +226,14 @@ def verify_from_merged_pr(repo_full_name: str, pr_number: int, pr_body: str | No
     if settled.waiting:
         # Nothing was verified: the issue waits, and no closure check runs on it meanwhile.
         return f"issue #{issue_number}: {settled.waiting}"
+    record_text = _with_core_state(record_text, repo_full_name, issue_number)
     beside = beside_record(full_text)  # posted too: a redelivery runs the closer on the comment alone
     evidence = f"{marker_for(repo_full_name, pr_number)}\n{record_text}{beside}{paid_gate.run_marker(fp, record_text)}"
     if not post_issue_comment(repo_full_name, issue_number, evidence):
         return f"issue #{issue_number}: evidence comment FAILED to post -- closer not invoked"
     closer = check_issue_closure(repo_full_name, issue_number, title, body, base_ref,
-                                 extra_evidence=_with(record_text + beside, unverified))
+                                 extra_evidence=_with(record_text + beside, unverified),
+                                 trigger=run_item.VERIFIER)
     return f"issue #{issue_number}: verified, evidence posted; closer: {closer}"
 
 
@@ -328,6 +336,13 @@ def core_state_note(repo_full_name: str, issue_number: int) -> str:
     return ""
 
 
+def _with_core_state(record_text: str, repo_full_name: str, issue_number: int) -> str:
+    """The verifier's record with core_state_note() under it: every verifier run's record passes through here, so the
+    posted comment and the closer's evidence both carry it."""
+    note = core_state_note(repo_full_name, issue_number)
+    return f"{record_text.rstrip()}\n\n{note}\n" if note else record_text
+
+
 def verify_live_issue(repo_full_name: str, issue_number: int, issue_title: str, issue_body: str,
                       base_ref: str, extra_evidence: str = "", fallback_items=(), result: dict | None = None) -> str:
     """Verifier lane for an issue whose remaining work is live-only (triage VERIFY, or the
@@ -376,7 +391,8 @@ def verify_live_issue(repo_full_name: str, issue_number: int, issue_title: str, 
     workdir = checkout_pr(repo_full_name, base_ref)
     write_dispatch_status(workdir, repo_full_name, issue_number, "verifying live")
     try:
-        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
+        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name,
+                                              number=issue_number)
         owner = owner_input(Item(repo_full_name, issue_number))
         owner_text = owner.section()
         brief = build_verifier_brief(issue_title, issue_body, items, workdir, install_status, owner_text,
@@ -395,15 +411,14 @@ def verify_live_issue(repo_full_name: str, issue_number: int, issue_title: str, 
         return settled.waiting
     if judged:
         record_text = format_record(VerificationRecord(judged + parse_record(record_text).results))
-    note = core_state_note(repo_full_name, issue_number)
-    if note:
-        record_text = f"{record_text.rstrip()}\n\n{note}\n"
+    record_text = _with_core_state(record_text, repo_full_name, issue_number)
     beside = beside_record(full)
     if not post_issue_comment(
             repo_full_name, issue_number, f"{marker}\n{record_text}{beside}{paid_gate.run_marker(fp, record_text)}"):
         return "NONE: evidence comment FAILED to post -- closer not invoked"
     evidence = (f"{extra_evidence}\n\n{record_text}" if extra_evidence else record_text) + beside
-    closer = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, base_ref, extra_evidence=evidence)
+    closer = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, base_ref, extra_evidence=evidence,
+                                 trigger=run_item.VERIFIER)
     return f"VERIFY: verified, evidence posted; closer: {closer}"
 
 
@@ -425,7 +440,8 @@ def _close_on_self_record(repo_full_name: str, issue_number: int, issue_title: s
     if not post_issue_comment(repo_full_name, issue_number, f"{marker_for(repo_full_name, pr_number)}\n{record_text}"):
         return "NONE: evidence comment FAILED to post -- closer not invoked"
     evidence = f"{extra_evidence}\n\n{record_text}" if extra_evidence else record_text
-    closer = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, base_ref, extra_evidence=evidence)
+    closer = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, base_ref, extra_evidence=evidence,
+                                 trigger=run_item.VERIFIER)
     return f"self-verified, evidence posted; closer: {closer}"
 
 

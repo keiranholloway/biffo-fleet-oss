@@ -15,6 +15,10 @@ The fleet knows the item for certain where it starts a run, so the run is tagged
 * A run the fleet retries after no verdict is noted again as `retried`, from no_verdict.after_no_verdict(), which
   runs after the run ended and may be outside the block: last_run_id() names the run it retries.
 
+* A closer run is also tagged with what triggered it (biffo-fleet#1548): one of TRIGGERS, set by triggered_by()
+  around the run and carried in the same way, so it reaches the usage record. A run tagged with none, or with a value
+  outside the set, is counted as unknown.
+
 The variables are not FLEET_* names: those are the fleet's bounded knobs (fleet-bounds.yml). Repo names and numbers only
 -- the records are published to a public bucket. Nothing here raises.
 """
@@ -31,8 +35,27 @@ ENV_REPO = "BIFFO_RUN_REPO"
 ENV_NUMBER = "BIFFO_RUN_NUMBER"
 ENV_RUN_ID = "BIFFO_RUN_ID"
 ENV_DEADLINE = "BIFFO_RUN_DEADLINE"  # epoch seconds at which run_bounded()'s timeout kills the run
+ENV_TRIGGER = "BIFFO_RUN_TRIGGER"
+
+# What a closer run was started by. Published in fleet-metrics.json, so only these fixed names are ever recorded.
+MERGE = "after_merge"
+LOOKS_DONE = "triage_looks_done"
+ALREADY_DONE = "implementer_already_done"
+MET_WAIT = "met_wait"
+TIMED_RECHECK = "timed_recheck"
+LATER_GREEN = "later_green_run"
+VERIFIER = "verifier"
+OWNER_COMMENT = "owner_comment"
+EPIC_COMPLETION = "epic_completion"
+OWNER_ONLY = "owner_only"
+DEPLOY_DIAGNOSIS = "deploy_diagnosis"
+BROKEN_REVIEW = "broken_verdict_review"  # the second opinion on a prosecutor BROKEN
+TRIGGERS = frozenset({MERGE, LOOKS_DONE, ALREADY_DONE, MET_WAIT, TIMED_RECHECK, LATER_GREEN, VERIFIER, OWNER_COMMENT,
+                      EPIC_COMPLETION, OWNER_ONLY, DEPLOY_DIAGNOSIS,
+                      BROKEN_REVIEW})
 
 _ITEM: ContextVar[tuple[str, int] | None] = ContextVar("run_item", default=None)
+_TRIGGER: ContextVar[str | None] = ContextVar("run_trigger", default=None)
 
 _LAST_LIMIT = 4096
 _last: dict[tuple[str, int, str], str] = {}
@@ -53,6 +76,25 @@ def working_on(repo: str, number: int):
         _ITEM.reset(token)
 
 
+def valid_trigger(value) -> str | None:
+    """`value` when it is one of TRIGGERS, else None."""
+    return value if isinstance(value, str) and value in TRIGGERS else None
+
+
+@contextlib.contextmanager
+def triggered_by(trigger: str | None):
+    """Agent runs started inside the block were triggered by `trigger`."""
+    token = _TRIGGER.set(valid_trigger(trigger))
+    try:
+        yield
+    finally:
+        _TRIGGER.reset(token)
+
+
+def current_trigger() -> str | None:
+    return _TRIGGER.get()
+
+
 def current() -> tuple[str, int] | None:
     return _ITEM.get()
 
@@ -66,6 +108,9 @@ def tag_env(env: dict, item: tuple[str, int] | None, run_id: str) -> None:
     for name in (ENV_REPO, ENV_NUMBER):
         env.pop(name, None)
     env[ENV_RUN_ID] = run_id
+    env.pop(ENV_TRIGGER, None)
+    if current_trigger():
+        env[ENV_TRIGGER] = current_trigger()
     if item is not None:
         env[ENV_REPO], env[ENV_NUMBER] = item[0], str(item[1])
 

@@ -14,7 +14,7 @@ INTAKE_THREADS = 256  # message handlers and background tasks; the bound on agen
 
 
 class AgentDeferred(Exception):
-    """An agent may not start now (a self-deploy drain, a usage-limit pause, or /tmp too full): the work stays
+    """An agent may not start now (a self-deploy drain, a usage-limit pause, or no disk headroom): the work stays
     queued and its message is left for redelivery."""
 
 
@@ -30,6 +30,28 @@ class RecordUnread(AgentDeferred):
 
 
 _local = threading.local()
+
+# Deferred `ready` hand-offs, which have no message to redeliver them: (repo, issue or None for the queue) -> the
+# issue numbers that hand-off leaves out.
+_handoffs: dict[tuple[str, int | None], frozenset[int]] = {}
+_handoffs_lock = threading.Lock()
+
+
+def remember_handoff(repo: str, only: int | None = None, exclude=()) -> None:
+    with _handoffs_lock:
+        _handoffs[(repo, only)] = frozenset(exclude)
+
+
+def handoffs_pending() -> bool:
+    with _handoffs_lock:
+        return bool(_handoffs)
+
+
+def take_handoffs() -> dict[tuple[str, int | None], frozenset[int]]:
+    with _handoffs_lock:
+        taken = dict(_handoffs)
+        _handoffs.clear()
+        return taken
 
 
 def deferred_on_this_thread() -> bool:
@@ -65,8 +87,8 @@ def on_attempt_cut(mark) -> None:
 
 def defer(reason: str, error: type[AgentDeferred] = AgentDeferred):
     """Leaves this thread's message for redelivery (the restarted or resumed poller runs it): raises `error`. An
-    attempt this dispatch already charged was cut short by the fleet (drain, pause, /tmp guard), not by the work, so it is
-    marked a fleet fault and not counted (a run of self-deploys could otherwise spend its budget
+    attempt this dispatch already charged was cut short by the fleet (drain, pause, headroom guard), not by the work,
+    so it is marked a fleet fault and not counted (a run of self-deploys could otherwise spend its budget
     on runs the fleet itself stopped). A crash (OOM, signal) never comes through here, so crash loops stay bounded."""
     _local.deferred = True
     _local.error = error
@@ -124,12 +146,13 @@ class Dispatcher:
 
     def acquire_agent(self, poll_seconds: float = 1.0) -> None:
         """Waits for an agent slot. Raises AgentDeferred at once when a self-deploy is draining or a usage-limit
-        pause holds (no new agent starts, even for work already waiting) or /tmp has no headroom."""
+        pause holds (no new agent starts, even for work already waiting) or the work root's filesystem has
+        no headroom."""
         from consumer import tmp_hygiene, usage_limit  # lazy: usage_limit imports this module
 
         usage_limit.defer_if_held()
         if not self_deploy.restart_requested() and not tmp_hygiene.guard_dispatch():
-            defer("tmp headroom")
+            defer("disk headroom")
         with self.cond:
             while True:
                 if self_deploy.restart_requested():
@@ -231,14 +254,28 @@ def submit_background(fn, *args, **kwargs) -> None:
     d.submit(guarded)
 
 
-class agent_slot:
-    """Context manager around starting one agent: takes an agent slot from the poller's Dispatcher (no
-    Dispatcher, no gate). Raises AgentDeferred when the agent may not start."""
+class work_slot:
+    """Context manager around one heavy step (an agent, or a dependency install): takes one of the poller's
+    FLEET_MAX_CONCURRENCY slots (no Dispatcher, no gate). Raises AgentDeferred when it may not start. Never
+    nest it: with every slot held, the inner wait would never end."""
 
     def __enter__(self):
         self.d = _DISPATCHER
         if self.d is not None:
             self.d.acquire_agent()
+        return self
+
+    def __exit__(self, *exc):
+        if self.d is not None:
+            self.d.release_agent()
+        return False
+
+
+class agent_slot(work_slot):
+    """A work_slot around starting one agent, which is also when its attempt is charged."""
+
+    def __enter__(self):
+        super().__enter__()
         record, _local.on_start = getattr(_local, "on_start", None), None
         if record is not None:  # the agent starts: its attempt is charged now (budget.allow() recorded nothing)
             try:
@@ -247,8 +284,3 @@ class agent_slot:
                 self.__exit__(None, None, None)
                 raise
         return self
-
-    def __exit__(self, *exc):
-        if self.d is not None:
-            self.d.release_agent()
-        return False

@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from consumer import run_item
 from consumer._testing import no_decider
 from consumer.transition import Item
 from unittest.mock import MagicMock, patch
@@ -425,7 +426,7 @@ class CheckEpicCompletionTest(unittest.TestCase):
 
     def test_all_met_runs_the_closer_on_the_epic_and_asks_nobody(self):
         outcome, comment, tr, closure = self._run([101, "o/other#7"], met=[("owner/repo", 101), ("o/other", 7)])
-        closure.assert_called_once_with("owner/repo", 42)
+        closure.assert_called_once_with("owner/repo", 42, trigger=run_item.EPIC_COMPLETION)
         comment.assert_not_called()  # no "Reply Approved" validation request
         tr.assert_not_called()       # no needs-human: the closer's own outcome routes the epic
         self.assertIn("all 2 milestone(s) closed: CLOSE: closed", outcome)

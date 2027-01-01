@@ -174,6 +174,39 @@ class ContainerInstallTest(unittest.TestCase):
     def test_ci_runs_it_on_the_built_image(self):
         workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text()
         self.assertIn('python3 scripts/container_install_ci.py "$IMAGE"', workflow)
+        self.assertIn('scripts/container_derived_ci.sh "$IMAGE"', workflow)
+
+    def derived_ci(self, node_version="v24.23.0", uid="10001"):
+        """The script with a fake `docker`: what it built, and how it ended."""
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = build ]; then cat > "$BUILT/$4"; fi\n'
+                f'case "$*" in *"--entrypoint node "*) echo {node_version};; *"--entrypoint id "*) echo {uid};; esac\n'
+            )
+            docker.chmod(0o755)
+            env = {**os.environ, "PATH": os.pathsep.join([tmp, os.environ["PATH"]]), "BUILT": tmp}
+            done = subprocess.run([str(REPO / "scripts" / "container_derived_ci.sh"), "image"], cwd=REPO, env=env,
+                                  capture_output=True, text=True, timeout=60, check=False)
+            built = {f.name: f.read_text() for f in Path(tmp).glob("image-*")}
+            return built, done
+
+    def test_ci_builds_the_documented_derived_images_as_written(self):
+        built, done = self.derived_ci()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for name, guide, heading in (
+            ("image-derived", "organisation.md", "## Extra tools"),
+            ("image-derived-node", "container.md", "### A system library and another Node major"),
+        ):
+            text = (REPO / "docs" / "operating" / guide).read_text().split(f"\n{heading}\n")[1]
+            documented = re.search(r"```dockerfile\n(.*?)```", text, re.DOTALL).group(1)
+            self.assertEqual(built[name], documented.replace("FROM biffo-fleet\n", "FROM image\n"))
+
+    def test_ci_fails_on_another_node_major_or_user(self):
+        for wrong in ({"node_version": "v20.19.2"}, {"uid": "0"}):
+            with self.subTest(wrong):
+                self.assertNotEqual(self.derived_ci(**wrong)[1].returncode, 0)
 
 
 class DockerfileTest(unittest.TestCase):
@@ -193,6 +226,23 @@ class DockerfileTest(unittest.TestCase):
         for package in ("git", "openssl", "tini"):
             self.assertIn(f'"{package}=${{{package.upper()}_VERSION}}"', DOCKERFILE)
         self.assertIn("@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}", DOCKERFILE)
+
+    def test_the_snapshot_sources_stay_usable_after_the_snapshot_expires(self):
+        # The image's own sed, run on the two stanzas of the base image's debian.sources.
+        sed = re.search(r"^    sed -i \\\n(.*?)/etc/apt/sources.list.d/debian.sources; \\$", DOCKERFILE, re.M | re.S)
+        scripts = [e.replace("\\$", "$").replace("${DEBIAN_SNAPSHOT}", "20000101T000000Z")
+                   for e in re.findall(r'-e "(.+)" \\$', sed.group(1), re.M)]
+        sources = "".join(f"Types: deb\nURIs: http://deb.debian.org/{name}\nSuites: trixie\n\n"
+                          for name in ("debian", "debian-security"))
+        r = subprocess.run(["sed", *(a for s in scripts for a in ("-e", s))], input=sources, capture_output=True,
+                           text=True, timeout=60, check=True)
+        stanzas = r.stdout.strip().split("\n\n")
+        self.assertEqual(len(stanzas), 2)
+        for stanza in stanzas:
+            self.assertIn("URIs: http://snapshot.debian.org/archive/", stanza)
+            self.assertIn("\nCheck-Valid-Until: no\n", stanza)
+        # The image's own `apt-get update` relies on the same setting, so building it exercises it.
+        self.assertNotIn("Acquire::Check-Valid-Until", DOCKERFILE)
 
     def test_runs_as_non_root_with_one_volume_and_the_poller_in_the_foreground(self):
         self.assertRegex(re.findall(r"^USER (\S+)$", DOCKERFILE, re.M)[-1], r"^[1-9]\d*:[1-9]\d*$")

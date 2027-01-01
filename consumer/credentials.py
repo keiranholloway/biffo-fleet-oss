@@ -11,6 +11,7 @@ import shutil
 from pathlib import Path
 
 from consumer import config, extensions, gh_app
+from consumer.repos import load_enabled_repos
 
 _cfg = config.get()
 # Owners the fleet writes to: the configured installations, owner logins and the owners of the enabled repos.
@@ -39,7 +40,7 @@ def gh_token_for(repo_full_name: str) -> str:
     try:
         return gh_app.installation_token(owner)
     except gh_app.AppAuthError as e:
-        _log(f"gh_token_for: refusing write to {repo_full_name}: {e}")
+        _log(f"gh_token_for: no installation token for {repo_full_name}: {e}")
         raise RuntimeError(f"gh_token_for: cannot mint GitHub App token for '{owner}' ({repo_full_name}): {e}") from e
 
 
@@ -86,6 +87,33 @@ def env_for(repo_full_name: str) -> dict:
     env.update(git_identity_env())
     # Read by a checkout-local .npmrc for private org npm packages (dispatch.configure_private_registry).
     set_node_auth_token(env, repo_full_name)
+    return env
+
+
+def _is_read(args: list[str]) -> bool:
+    """A `gh` call (arguments after `gh`) that cannot write: `api` with no method or body flag, or an issue/PR view."""
+    if args[:1] == ["api"]:
+        writes = ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input")
+        return not any(a.startswith(writes) for a in args[1:])
+    return args[:2] in (["issue", "view"], ["pr", "view"])
+
+
+def gh_env(repo_full_name: str, args: list[str], full=None) -> dict:
+    """The environment for `gh <args>` against repo_full_name: `full` (the caller's env_for), except that a read of a
+    repo whose owner has no App installation gets a read-only token (it reads public repos only: a private or missing
+    one answers 404). Writes there, and every other token failure, raise as env_for does."""
+    try:
+        return (full or env_for)(repo_full_name)
+    except RuntimeError as e:
+        if not (isinstance(e.__cause__, gh_app.NoInstallationError) and _is_read(args)):
+            raise
+    try:
+        token = gh_app.public_read_token()
+    except gh_app.AppAuthError as e:
+        raise RuntimeError(f"gh_env: cannot mint a read-only token to read {repo_full_name}: {e}") from e
+    env = dict(os.environ)
+    env["GH_TOKEN"] = token
+    env.pop("GITHUB_TOKEN", None)
     return env
 
 
@@ -186,11 +214,12 @@ def _file_missing_readonly_issue(repo_full_name: str, reason: str) -> None:
     )
 
 
-def readonly_gh_token_for(repo_full_name: str, file_issue: bool = True) -> str | None:
+def readonly_gh_token_for(repo_full_name: str, file_issue: bool = True,
+                          permissions_for: str | None = None) -> str | None:
     """A read-only (target-repo-scoped) installation token, or None (after filing a
     deduplicated fleet fault issue) if minting fails. Never the full token."""
     try:
-        return gh_app.readonly_installation_token(repo_full_name)
+        return gh_app.readonly_installation_token(repo_full_name, permissions_for=permissions_for)
     except gh_app.AppAuthError as e:
         _log(f"agent-env: read-only token mint failed for {repo_full_name}: {e}")
         if file_issue:
@@ -225,11 +254,16 @@ def harden_agent_env(env: dict, repo_full_name: str | None = None) -> dict:
         filed = not token  # the primary mint already filed the issue if it failed
         if token:
             env["GH_TOKEN"] = token
-        for owner in sorted(KNOWN_OWNERS):  # read-only token per other owner, for cross-org reads
+        # Read-only token per other owner, for cross-org reads, minted for an enabled repo of that owner. An owner
+        # with no enabled repo (e.g. an [owners] login the App is not installed on) is not probed. Another owner's
+        # token takes that owner's opted-in extra permissions only, never those of the repo picked to mint it.
+        repos = {owner_of(r): r for r in sorted(load_enabled_repos())}
+        repos[owner_of(repo_full_name)] = repo_full_name
+        for owner, repo in sorted(repos.items()):
             if owner == owner_of(repo_full_name):
                 other = token
             else:  # file at most one issue per dispatch: only if the primary mint did not already
-                other = readonly_gh_token_for(f"{owner}/-", file_issue=not filed)
+                other = readonly_gh_token_for(repo, file_issue=not filed, permissions_for=owner)
                 filed = filed or not other
             if other:
                 env["GH_TOKEN_" + owner.upper().replace("-", "_")] = other

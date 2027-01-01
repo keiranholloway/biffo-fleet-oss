@@ -59,12 +59,54 @@ edge_lambda_name = "my-fleet-webhook-forwarder"
 [agents]
 # Repos whose pre-push hook legitimately runs for minutes.
 heavy_hook_repos = []
+# The liveness scan releases an in-progress issue that no run holds once it was claimed this many minutes ago.
+claim_grace_minutes = 10
 # How many times in a row the rebaser may resolve one PR's conflicts before the PR waits on the merge order.
 max_consecutive_rebases = 5
+# Dispatch is deferred while the filesystem holding the work root has more than this percentage of its space or inodes
+# used. That is the whole filesystem, not only the fleet's files (in a container: the data volume's).
+headroom_percent = 85
+# Set above 0 to judge space by free room instead: dispatch is deferred below this many GB (10^9 bytes) free, and
+# headroom_percent then applies to inodes only. Useful on a large shared disk.
+headroom_min_free_gb = 0
 
 # Per-repo agent wall-clock cap in seconds (default 600 for a repo not listed).
 [agents.timeouts]
 # "example-owner/example-repo" = 800
+
+# Extra READ permissions for the agents' read-only token, per owner or owner/repo (a repo gets both entries). Nothing
+# is added by default. Allowed: administration, deployments, discussions, environments, merge_queues, packages, pages,
+# repository_projects, security_events (code scanning alerts), vulnerability_alerts (Dependabot alerts). The App's
+# installation must grant each one, or no read-only token can be minted (`biffo-fleet doctor` says which).
+# A token covers every repo of the owner's installation: an "owner/repo" key chooses which agents get the permission,
+# not which repos they can read with it. Restart the fleet after a change.
+[agents.readonly_extra_permissions]
+# "example-owner/example-repo" = ["vulnerability_alerts"]
+
+# A short command per repo that `biffo-fleet doctor` and each poller start run to show the agents can use its
+# toolchain: it checks out the base branch, installs dependencies and runs the command with `sh -c` in the environment
+# agents get. None configured
+# (the default): no repo code is run. timeout_seconds limits each command (the install has its own 300s limit).
+[smoke]
+timeout_seconds = 300
+
+[smoke.commands]
+# "example-owner/example-repo" = "npm test --workspace packages/core"
+
+# The title and body of the PRs the fleet opens, per repo; both optional. The title is also the commit and
+# squash-merge subject. Placeholders: {title} (as written), {type} (its Conventional Commit prefix such as
+# docs(readme), else feat), {subject} (the title without that prefix), {issue} (the issue number).
+[pr.title_format]
+# "example-owner/example-repo" = "{type}: {subject} (#{issue})"
+
+# Path of the repo's PR template, when it is not at a usual place such as .github/pull_request_template.md.
+[pr.template]
+# "example-owner/example-repo" = ".github/PULL_REQUEST_TEMPLATE/default.md"
+
+# Minutes a PR waits for a required review that has not arrived yet before a person is asked (default 30). The
+# reviews are read again at each check pass. 0: no reviewer is expected there, so a person is asked at once.
+[pr.review_wait_minutes]
+# "example-owner/example-repo" = 30
 
 # Per-owner credential files (JSON). Leave a table empty to configure nothing for that owner.
 [credentials.cloudwatch_readonly]

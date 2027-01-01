@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from consumer import run_item
 from consumer._testing import no_decider
 from consumer import issue_state
 from consumer.transition import Item
@@ -231,6 +232,9 @@ class PendingClosureTest(unittest.TestCase):
         p = patch("consumer.closure.owner_blocks_close", return_value=None)  # no owner "Not done" comment
         p.start()
         self.addCleanup(p.stop)
+        p = patch("consumer.closure.unanswered_owner_scope", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
         p.start()
         self.addCleanup(p.stop)
@@ -311,11 +315,13 @@ class PendingClosureTest(unittest.TestCase):
     def test_pending_on_an_item_that_waits_on_this_issue_closes_it(self):
         # The closer waited on an item ("a push completes in time", its
         # own done-when) while that item waits on this one: a deadlock.
-        text = "### Pending\n- push completes in time -- waits on: o/r#448\nVERDICT: UNVERIFIED"
+        text = ("### Verification basis\n- push completes in time -- unobserved: no push seen\n"
+                "### Pending\n- push completes in time -- waits on: o/r#448\nVERDICT: UNVERIFIED")
         with patch("consumer.waiting.is_met", return_value=False), \
                 patch("consumer.waiting.reaches", return_value=True) as reaches, \
                 patch("consumer.closure.live_instance_gate", return_value=None), \
                 patch("consumer.closure.owner_blocks_close", return_value=None), \
+                patch("consumer.closure.unanswered_owner_scope", return_value=[]), \
                 patch("consumer.closure.apply_route", return_value=True) as route, \
                 patch("consumer.closure.apply_label", return_value=True):
             outcome, state, dep, close, comment = self._run("UNVERIFIED", text)
@@ -389,7 +395,7 @@ class PendingClosureTest(unittest.TestCase):
              patch("consumer.closure.recheck_closure", return_value="CLOSE: closed") as rerun:
             out = waiting.recheck(Item("o/r", 78))
         tr.assert_not_called()  # the closer re-runs with the issue still `waiting`
-        rerun.assert_called_once_with("o/r", 78)
+        rerun.assert_called_once_with("o/r", 78, trigger=run_item.MET_WAIT)
         clear.assert_called_once_with(Item("o/r", 78), met=True)  # closed: the wait is dropped
         self.assertIn("closure re-run", out)
 
@@ -652,6 +658,9 @@ class CheckIssueClosureTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         p = patch("consumer.closure.owner_blocks_close", return_value=None)  # no owner "Not done" comment
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("consumer.closure.unanswered_owner_scope", return_value=[])
         p.start()
         self.addCleanup(p.stop)
         p = patch("consumer.waiting.find_record", return_value=(None, None))  # a readable item with no record
@@ -932,6 +941,9 @@ class QuietCloserTest(unittest.TestCase):
         p = patch("consumer.closure.owner_blocks_close", return_value=None)  # no owner "Not done" comment
         p.start()
         self.addCleanup(p.stop)
+        p = patch("consumer.closure.unanswered_owner_scope", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         patcher = patch("consumer.closure.owner_input", return_value=OwnerInput([], ""))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1140,7 +1152,8 @@ class CheckClosureFromMergedPrTest(unittest.TestCase):
 
         outcome = closure.check_closure_from_merged_pr("owner/repo", "Refs #169", "main")
 
-        mock_check.assert_called_once_with("owner/repo", 169, "the title", "the body", "main", extra_evidence="")
+        mock_check.assert_called_once_with("owner/repo", 169, "the title", "the body", "main", extra_evidence="",
+                                           trigger=run_item.MERGE)
         self.assertIn("169", outcome)
         self.assertIn("closed", outcome)
 

@@ -9,6 +9,7 @@ consumer/issue_ref.py already parses, so the entire downstream pipeline (prosecu
 -> auto-fix/auto-rebase -> closure-check) picks it up with zero changes.
 """
 from __future__ import annotations
+from consumer import run_item
 from consumer.branding import PRODUCT_NAME
 
 import re
@@ -18,7 +19,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from consumer import fleet_events, no_verdict
+from consumer import could_not_run, fleet_events, no_verdict
 from consumer import pool
 from consumer.reads import COULD_NOT_READ
 from consumer import config
@@ -30,7 +31,7 @@ from consumer.out_of_scope import BLOCKED_BY_BRIEF, ELSEWHERE_BRIEF, OOS_BRIEF
 from consumer.ci_evidence import default_branch_ci_evidence
 from consumer.dispatch import untrack_dispatch_status, AGENT_TIMEOUT_SECONDS, agent_timeout_for, ORCHESTRATOR_HOME, run_bounded, killed, kill_reason, agent_output_path, cleanup, install_dependencies, commit_failure_detail, process_failure_detail, push_failure_detail, read_result_text, write_dispatch_status, step_failed, GIT_STEP_FAILED, PUSH_SETUP_FAILED
 from consumer.closure_gaps import fetch_gaps_section, fetch_requeued_gaps
-from consumer import precondition, refused_work
+from consumer import fences, pr_conventions, precondition, refused_work, split_work
 from consumer.routes import apply_route
 from consumer.open_pr_dependency import route_to_open_pr
 from consumer import extensions
@@ -226,25 +227,63 @@ NO_DIFF_REASON = "no real diff to commit"
 POST_MERGE_HEADING = "### Verified after merge"
 
 
+def without_pr_parts(full_text: str) -> str:
+    """The implementer's message without what it addresses to the fleet rather than to a reader of the PR: the
+    `<pr-body>` block, the `### PR title` heading with its line, and `VERDICT:` lines."""
+    lines = full_text.splitlines()
+    drop, opened = set(), None
+    for i, line in enumerate(lines):
+        if line.strip() == pr_conventions.BODY_OPEN:
+            if opened is not None:
+                drop.add(opened)
+            opened = i
+        elif line.strip() == pr_conventions.BODY_CLOSE:
+            drop.update(range(i if opened is None else opened, i + 1))
+            opened = None
+    if opened is not None:  # never closed: only the tag goes, what follows it may be the only account of the work
+        drop.add(opened)
+    for i, line in enumerate(lines):
+        if i in drop or line.strip().lower() != PR_TITLE_HEADING.lower():
+            continue
+        drop.add(i)
+        title = next((j for j in range(i + 1, len(lines)) if lines[j].strip()), None)
+        if title is not None and not lines[title].startswith("#"):
+            drop.add(title)
+    kept = "\n".join(ln for i, ln in enumerate(lines) if i not in drop and not ln.strip().startswith("VERDICT:"))
+    return re.sub(r"\n{3,}", "\n\n", kept).strip()
+
+
 def extract_post_merge_items(full_text: str) -> str:
     """The implementer's own list of remaining post-merge done-when items and how each will
     be verified. Uses the text under a `### Verified after merge` heading in its final
-    message if it wrote one; otherwise falls back to its whole final message (minus the
-    VERDICT line) so the PR body never silently omits what remains.
+    message if it wrote one; otherwise falls back to its whole final message so the PR body
+    never silently omits what remains, minus what the body does not repeat: without_pr_parts()
+    and the instances section, which the body already carries.
     """
     lines = full_text.splitlines()
     for i, line in enumerate(lines):
         if line.strip().lower() == POST_MERGE_HEADING.lower():
             section = []
-            for nxt in lines[i + 1:]:
-                if nxt.startswith("#") or nxt.strip().startswith("VERDICT:"):
+            for nxt, seen in fences.lines_after(full_text, i):
+                if seen.startswith("#") or seen.strip().startswith(("VERDICT:", pr_conventions.BODY_OPEN)):
                     break
                 section.append(nxt)
             text = "\n".join(section).strip()
             if text:
                 return text
-    kept = [ln for ln in lines if not ln.strip().startswith("VERDICT:")]
-    return "\n".join(kept).strip() or "(the implementer did not itemise the remaining post-merge work)"
+    kept, in_instances, quoted = [], False, False
+    for line, seen in zip(lines, fences.mask(full_text).splitlines()):
+        if line.strip().lower() == INSTANCES_HEADING.lower():
+            in_instances, quoted = True, seen != line
+            continue
+        end = line if quoted else seen
+        if in_instances and not (re.match(r"#{1,6}\s", end)
+                                 or end.strip().startswith(("VERDICT:", pr_conventions.BODY_OPEN))):
+            continue
+        in_instances = False
+        if line.strip().lower() != POST_MERGE_HEADING.lower():  # an empty one: the body writes its own
+            kept.append(line)
+    return without_pr_parts("\n".join(kept)) or "(the implementer did not itemise the remaining post-merge work)"
 
 
 INSTANCES_HEADING = "### Instances of this cause"
@@ -257,8 +296,8 @@ def extract_instances(full_text: str) -> str:
     for i, line in enumerate(lines):
         if line.strip().lower() == INSTANCES_HEADING.lower():
             section = []
-            for nxt in lines[i + 1:]:
-                if re.match(r"#{1,6}\s", nxt) or nxt.strip().startswith("VERDICT:"):
+            for nxt, seen in fences.lines_after(full_text, i):
+                if re.match(r"#{1,6}\s", seen) or seen.strip().startswith(("VERDICT:", pr_conventions.BODY_OPEN)):
                     break
                 section.append(nxt)
             return "\n".join(section).strip()
@@ -270,7 +309,7 @@ PR_TITLE_HEADING = "### PR title"
 
 def extract_decided_title(full_text: str) -> str:
     """The one-line PR title the implementer wrote under a `### PR title` heading to match
-    the owner-decided scope, or "" if absent."""
+    the owner-decided scope or the repo's title convention, or "" if absent."""
     lines = full_text.splitlines()
     for i, line in enumerate(lines):
         if line.strip().lower() == PR_TITLE_HEADING.lower():
@@ -278,47 +317,55 @@ def extract_decided_title(full_text: str) -> str:
                 if nxt.startswith("#") or nxt.strip().startswith("VERDICT:"):
                     break
                 if nxt.strip():
-                    t = nxt.strip()
-                    return t[5:].strip() if t.lower().startswith("feat:") else t
+                    return nxt.strip().strip("`")
     return ""
 
 
 def build_pr_title_and_body(
     issue_number: int, issue_title: str, issue_body: str, post_merge_items: str = "",
     owner_comments: list[dict] | None = None, decided_title: str = "", lead: str = "", instances: str = "",
+    conventions: pr_conventions.Conventions = pr_conventions.Conventions(), written_body: str = "",
 ) -> tuple[str, str]:
     """PR title and body. The PR text is the prosecutor's claim, so when owner comments exist
     the body leads with a "Decided scope (from owner comment <link>)" section quoting the
     newest owner comment, the stale issue text is demoted under an explicit "superseded
     where it conflicts" label, and the title is the implementer's decided-scope title rather
     than the stale issue title (a neutral fallback if it wrote none).
+
+    `conventions` are the target repo's own: its title format, and its PR template, which the body follows
+    (`written_body` is the implementer's filled copy) in place of a copy of the issue text.
+
+    `lead` is an implementer's whole message, so it goes through without_pr_parts(). No closing keyword in the title
+    or anywhere in the body stays live, whoever wrote it: the closer decides when the issue closes.
     """
     owner_comments = owner_comments or []
-    body = f"Refs #{issue_number}\n\n" + (f"{lead.strip()}\n\n" if lead.strip() else "")
+    lead = without_pr_parts(lead)
+    body = f"Refs #{issue_number}\n\n" + (f"{lead}\n\n" if lead else "")
     if owner_comments:
         newest = owner_comments[-1]
         link = newest.get("url") or f"issue #{issue_number}"
         login = (newest.get("author") or {}).get("login") or "owner"
         quoted = "\n".join(f"> {ln}" for ln in (newest.get("body") or "").strip().splitlines())
-        title = decided_title or f"implement #{issue_number} as decided by owner comment"
+        issue_title = f"implement #{issue_number} as decided by owner comment"
         body += f"## Decided scope (from owner comment {link})\n\n@{login}:\n\n{quoted}\n\n"
         if len(owner_comments) > 1:
             body += "(Earlier owner comments on the issue also apply; the newest governs where they conflict.)\n\n"
-        if issue_body and issue_body.strip():
+        if issue_body and issue_body.strip() and not conventions.template:
             body += (
                 "### Original issue text (superseded wherever the decided scope above conflicts)\n\n"
                 f"{issue_body.strip()}\n\n"
             )
-    else:
-        title = issue_title
-        if issue_body and issue_body.strip():
-            body += f"{issue_body.strip()}\n\n"
+    elif issue_body and issue_body.strip() and not conventions.template:
+        body += f"{issue_body.strip()}\n\n"
+    if conventions.template:
+        body += f"{pr_conventions.filled_template(conventions.template, written_body)}\n\n"
     if instances.strip():
         body += f"{INSTANCES_HEADING}\n\n{instances.strip()}\n\n"
     if post_merge_items.strip():
         body += f"{POST_MERGE_HEADING}\n\n{post_merge_items.strip()}\n\n"
     body += f"Implemented by {PRODUCT_NAME}'s implementer agent."
-    return f"feat: {title}", body
+    title = conventions.title(decided_title, issue_title, issue_number)
+    return pr_conventions.neutralise_closing(title), pr_conventions.neutralise_closing(body)
 
 
 TRANSCRIPT_DIR = ORCHESTRATOR_HOME / "implementer-transcripts"
@@ -367,17 +414,20 @@ def abandoned_branch_lease(workdir: Path, branch: str, repo_full_name: str, env:
 def commit_push_and_open_pr(
     workdir: Path, branch: str, repo_full_name: str, issue_number: int, issue_title: str, default_branch: str, issue_body: str = "", post_merge_items: str = "",
     owner_comments: list[dict] | None = None, decided_title: str = "", lead: str = "", instances: str = "",
+    conventions: pr_conventions.Conventions = pr_conventions.Conventions(), written_body: str = "",
 ) -> tuple[str | None, str]:
     """Runs _commit_push_and_open_pr with its own npm cache directory, so a commit hook's `npx` never installs into
     the directory another run is using (the download cache stays shared)."""
     with agent_tmp_env(env_for(repo_full_name)) as env:
         return _commit_push_and_open_pr(workdir, branch, repo_full_name, issue_number, issue_title, default_branch, issue_body,
-                                        post_merge_items, owner_comments, decided_title, lead, env, instances)
+                                        post_merge_items, owner_comments, decided_title, lead, env, instances,
+                                        conventions, written_body)
 
 
 def _commit_push_and_open_pr(
     workdir: Path, branch: str, repo_full_name: str, issue_number: int, issue_title: str, default_branch: str, issue_body: str,
     post_merge_items: str, owner_comments: list[dict] | None, decided_title: str, lead: str, env: dict, instances: str = "",
+    conventions: pr_conventions.Conventions = pr_conventions.Conventions(), written_body: str = "",
 ) -> tuple[str | None, str]:
     """The deterministic act the implementer itself never performs. Refuses to commit an
     empty diff -- a DONE verdict with nothing actually changed on disk is not a real
@@ -387,6 +437,10 @@ def _commit_push_and_open_pr(
     (e.g. a pre-push hook's real stderr) rather than a bare, undiagnosable None. A push blocked by the template repo's own pre-push verify hook
     produced a needs-human comment with zero detail on what the hook actually objected to.
     """
+    pr_title, pr_body = build_pr_title_and_body(
+        issue_number, issue_title, issue_body, post_merge_items, owner_comments, decided_title, lead, instances,
+        conventions, written_body,
+    )
     add = _run(["git", "add", "-A"], cwd=workdir, env=env)
     if add.returncode != 0:
         return None, f"git add failed: {process_failure_detail(add)}"
@@ -411,10 +465,15 @@ def _commit_push_and_open_pr(
                        pool.RecordUnread)
         trailer_block = format_trailers(trailers)
         trailer_part = f"{trailer_block}\n\n" if trailer_block else ""
-        commit_args = ["git", "commit", "-m", f"feat: implement #{issue_number}\n\nRefs #{issue_number}\n\n{trailer_part}Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>"]
+        message = f"\n\nRefs #{issue_number}\n\n{trailer_part}Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>"
+        commit_args = ["git", "commit", "-m", f"{pr_title}{message}"]
         commit = _run(commit_args, cwd=workdir, env=env)
         if commit.returncode != 0 and is_npx_rename_fault(commit_failure_detail(commit)):
             commit = _run(commit_args, cwd=workdir, env=env)  # an npx rename race in the hook: once more, never a decision
+        if commit.returncode > 0 and pr_conventions.refused_subject(commit_failure_detail(commit)):
+            # The repo's commit-msg rules refuse this title (length, case): the branch commit takes the plain
+            # subject. The squash subject is still the PR title (decide.merge()).
+            commit = _run(["git", "commit", "-m", f"feat: implement #{issue_number}{message}"], cwd=workdir, env=env)
         if commit.returncode < 0:
             return None, f"git commit {INTERRUPTED_PREFIX} (signal {-commit.returncode}); the fleet was restarting"
         if commit.returncode != 0:
@@ -433,14 +492,11 @@ def _commit_push_and_open_pr(
     if push.returncode != 0:
         return None, f"{PUSH_FAILED_PREFIX} {push_failure_detail(push)}"
 
-    pr_title, pr_body = build_pr_title_and_body(
-        issue_number, issue_title, issue_body, post_merge_items, owner_comments, decided_title, lead, instances
-    )
     pr = _run(
         [
             "gh", "pr", "create", "--repo", repo_full_name, "--base", default_branch, "--head", branch,
-            # "feat:" prefix: the PR title becomes the squash-merge commit subject and a repo's
-            # release gate may parse it as Conventional Commits.
+            # The title is the commit and squash-merge subject: the repo's convention, else Conventional
+            # Commits, which a repo's release gate may parse.
             "--title", pr_title,
             # The body is the prosecutor's claim; with owner comments it states the decided scope.
             "--body", pr_body,
@@ -508,13 +564,14 @@ def requeue_interrupted(repo_full_name: str, issue_number: int, where: str) -> s
     # Charged: a child killed by a signal may be the OOM killer, every run (a loop only the budget stops).
     budget.record_outcome(repo_full_name, issue_number, "implementer", f"interrupted by a signal ({where})")
     if _claim_held(repo_full_name, issue_number, current_issue_labels(repo_full_name, issue_number), "re-queued"):
+        if not transition(Item(repo_full_name, issue_number), STATE_READY):
+            return f"interrupted ({where}): the `ready` write failed, not re-queued"
         post_comment_on_issue(
             repo_full_name, issue_number,
             f"The implementer was interrupted ({where}) by a signal, most likely a poller restart or "
             "self-deploy, before it could open a PR. This is not a verdict on the work, so the issue is "
             f"re-queued as `ready` and will be claimed again.\n\n(via {PRODUCT_NAME})",
         )
-        transition(Item(repo_full_name, issue_number), STATE_READY)
     return f"interrupted ({where}): re-queued as ready"
 
 
@@ -727,7 +784,8 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
         repo_full_name, issue_number, default_branch, resume=kind != extensions.KIND_CORE_UPGRADE)
     write_dispatch_status(workdir, repo_full_name, issue_number, "implementing")
     try:
-        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name)
+        install_status = install_dependencies(workdir, env_for(repo_full_name), repo_full_name=repo_full_name,
+                                              number=issue_number)
         owner = owner_input(Item(repo_full_name, issue_number))
         owner_comments = owner.comments
         owner_comments_text = owner.section()
@@ -738,14 +796,18 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
         owner_comments_text += gaps_section
         owner_comments_text += _prior_failure_section(repo_full_name, issue_number)
         owner_comments_text += _saved_work_section(workdir, default_branch, env_for(repo_full_name))
+        conventions = pr_conventions.load(workdir, repo_full_name)
         # Gaps the closer re-queued are product work the verified Done-when asks for: one that belongs in another repo
         # is filed there (out_of_scope.ELSEWHERE_BRIEF).
         requeued = fetch_requeued_gaps(repo_full_name, issue_number)
         if requeued is COULD_NOT_READ:
             pool.defer(f"{repo_full_name}#{issue_number}: its closer verdict could not be read", pool.RecordUnread)
         gap_routing = ELSEWHERE_BRIEF if requeued else ""
+        # A closer's gap list is not split: that bounds an issue to one split (split_work.py).
+        extra_brief = gap_routing or split_work.brief(issue_body, agent_timeout_for(repo_full_name) // 60)
         ci = default_branch_ci_evidence(repo_full_name, default_branch, f"{issue_title}\n{issue_body}\n{owner_comments_text}")
-        brief = build_implement_brief(issue_title, issue_body, workdir, install_status, owner_comments_text, ci, gap_routing)
+        brief = build_implement_brief(issue_title, issue_body, workdir, install_status, owner_comments_text, ci,
+                                      extra_brief + pr_conventions.brief_section(conventions))
         preserved: list[Path] = []
         lead = ""
         attempt_evidence: list[str] = []  # precondition.fingerprint() of each failed attempt's evidence
@@ -763,6 +825,7 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                                               timeout, result)),
                 missing=lambda v: v[0] is None and not v[2], unrun=(None, "", None))
             token, full_text, classified = settled.value
+            could_not_run.report(repo_full_name, issue_number, full_text, "implementer")
             if settled.waiting:
                 return settled.waiting
             if classified:
@@ -780,6 +843,12 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                     repo_full_name, issue_number, full_text)):
                 return blocked_by
 
+            split_refused = ""
+            if token == "COULD_NOT_COMPLETE" and not gap_routing:
+                split, split_refused = split_work.route(repo_full_name, issue_number, issue_body, full_text)
+                if split:
+                    return split
+
             if token == "COULD_NOT_COMPLETE" and gap_routing:
                 routed = _route_gaps_elsewhere(repo_full_name, issue_number, issue_title, issue_body, default_branch,
                                                full_text)
@@ -792,7 +861,11 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
 
             if token == "ALREADY_DONE":
                 # A closure question, not a human one: hand straight to the closer.
-                outcome = check_issue_closure(repo_full_name, issue_number, issue_title, issue_body, default_branch, extra_evidence=full_text)
+                from consumer import close_by_code  # lazy: it imports the wait engine
+
+                outcome = close_by_code.close_if_met(repo_full_name, issue_number) or check_issue_closure(
+                    repo_full_name, issue_number, issue_title, issue_body, default_branch, extra_evidence=full_text,
+                    trigger=run_item.ALREADY_DONE)
                 from consumer.transition import _labels_of
                 labels = None if outcome.startswith("CLOSE: closed") else _labels_of(Item(repo_full_name, issue_number))
                 if not outcome.startswith("CLOSE: closed") and _claim_held(repo_full_name, issue_number, labels):
@@ -810,7 +883,8 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                     failure_detail = f"implementer reported {token} but template-ownership routing failed: {routing.error}"
                     repeat = _is_repeat(failure_detail, attempt_evidence)
                     if attempt < MAX_ATTEMPTS and not repeat:
-                        brief = build_retry_brief(issue_title, issue_body, workdir, failure_detail, install_status, owner_comments_text, ci, gap_routing)
+                        brief = build_retry_brief(issue_title, issue_body, workdir, failure_detail, install_status, owner_comments_text, ci,
+                                                  extra_brief + pr_conventions.brief_section(conventions))
                         continue
                     if routing.step_failed:
                         _escalate_step_failure(repo_full_name, issue_number, failure_detail, [])
@@ -824,7 +898,10 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
                 instances = "" if lead else extract_instances(full_text)  # a lead is the whole message already
                 pr_url, reason = commit_push_and_open_pr(
                     workdir, branch, repo_full_name, issue_number, issue_title, default_branch, issue_body, **({"lead": lead} if lead else {}),
-                    **({"owner_comments": owner_comments, "decided_title": extract_decided_title(full_text)} if owner_comments else {}),
+                    **({"owner_comments": owner_comments} if owner_comments else {}),
+                    **({"decided_title": extract_decided_title(full_text)} if owner_comments or conventions.documented else {}),
+                    **({"conventions": conventions, "written_body": pr_conventions.extract_body(full_text)}
+                       if conventions != pr_conventions.Conventions() else {}),
                     **({"post_merge_items": extract_post_merge_items(full_text)} if pending else {}),
                     **({"instances": instances} if instances else {}),
                 )
@@ -880,6 +957,7 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
             else:
                 failure_detail = (
                     f"implementer verdict: {token if token is not None else 'NONE'}\n\n{full_text}"
+                    + (f"\n\nThe split was not filed: {split_refused}." if split_refused else "")
                 )
 
             if token not in ("DONE", "DONE_PENDING_POST_MERGE"):
@@ -890,7 +968,8 @@ def implement_issue(repo_full_name: str, issue_number: int, issue_title: str, is
             repeat = _is_repeat(failure_detail, attempt_evidence)
             # A hung push is not something a code change fixes: don't spend the retry on it.
             if attempt < MAX_ATTEMPTS and not repeat and not push_timed_out and not (classified and token is None):  # a failed CLI run is final
-                brief = build_retry_brief(issue_title, issue_body, workdir, failure_detail, install_status, owner_comments_text, ci, gap_routing)
+                brief = build_retry_brief(issue_title, issue_body, workdir, failure_detail, install_status, owner_comments_text, ci,
+                                                  extra_brief + pr_conventions.brief_section(conventions))
                 continue
 
             if fleet_step:

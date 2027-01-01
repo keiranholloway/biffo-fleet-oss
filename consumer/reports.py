@@ -72,9 +72,18 @@ def install_repo() -> str:
     return next((r for r in repos if _is_private(r)), repos[0] if repos else "")
 
 
+def _already_posted(item, lead: str) -> bool:
+    """Whether the fleet has already posted this fault's comment. Unreadable comments count as not posted."""
+    from consumer.owner_comments import fetch_raw_comments, fleet_bodies
+
+    return any(lead in body for body in fleet_bodies(fetch_raw_comments(item.repo, item.number)))
+
+
 def park_without_fleet_repo(item, cause: str, detail: str = "") -> bool:
     """With no fleet repo, puts `item` at `needs-human` with the fault's cause in its own comment. True when both
-    are written; False (nothing to do here) when a fleet repo is set, or when a write failed."""
+    are done; False when a fleet repo is set (nothing to do here), or when it failed, which is logged with the cause.
+    A fleet record that cannot be parsed is not written over: the item is parked without it, and as the record then
+    cannot say the fault was posted, the item's comments do, so it is posted once."""
     if fleet_repo():
         return False
     from consumer import escalate, waiting
@@ -83,14 +92,24 @@ def park_without_fleet_repo(item, cause: str, detail: str = "") -> bool:
     ref = f"{item.repo}#{item.number}"
     evidence = f"\n\n```\n{detail.strip()[:3000]}\n```" if detail.strip() else ""
     key = f"Fleet fault: {cause}"
+    lead = f"The fleet hit a fault it cannot get past on this item: {cause}\n\n"
     body = (
-        f"The fleet hit a fault it cannot get past on this item: {cause}{evidence}\n\n"
+        f"{lead.rstrip()}{evidence}\n\n"
         "No `[repos] fleet` is set, so no fleet fault issue is filed.\n\n"
         f"{format_decision_comment(escalate.failure_decision(key))}\n\n(via {PRODUCT_NAME})"
     )
+
+    def failed(why: str) -> bool:
+        log(f"reports: could not park {ref} ({cause}): {why}")
+        return False
+
     try:
+        comment_id, record = waiting.find_record(item)
+        if comment_id is waiting.COULD_NOT_READ:
+            return failed("its fleet record could not be read")
+        known = record is not waiting.RECORD_UNKNOWN
         # Recorded first: a later startup leaves a parked fault alone (precondition.reroute_item()).
-        if not waiting.update_record(
+        if known and not waiting.update_record(
             item,
             failure={
                 "agent": "fleet",
@@ -100,17 +119,16 @@ def park_without_fleet_repo(item, cause: str, detail: str = "") -> bool:
                 "no_fleet_repo": True,
             },
         ):
-            return False
+            return failed("its fleet record could not be written")
+
+        def post(_repo, _number, text) -> bool:
+            if not known and _already_posted(item, lead):
+                return True
+            return escalate._post(item, text)
+
         # The fixed question, no decider: decide() posts it and writes the label.
-        return bool(
-            escalate.decide(
-                item,
-                reserved=key,
-                fallback_comment=body,
-                propose=False,
-                post_comment=lambda _repo, _number, text: escalate._post(item, text),
-            )
-        )
+        if not escalate.decide(item, reserved=key, fallback_comment=body, propose=False, post_comment=post):
+            return failed("its comment or its `needs-human` label could not be written")
+        return True
     except Exception as e:  # noqa: BLE001 -- a failure path must not raise over its own bookkeeping
-        log(f"reports: could not park {ref} ({cause}): {e!r}")
-        return False
+        return failed(repr(e))

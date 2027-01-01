@@ -27,6 +27,7 @@ NOT_AN_AGENT_RUN = {
     ("dispatch.py", "install_dependencies"): "a package install",
     ("implement.py", "_commit_push_and_open_pr"): "git push",
     ("refused_work.py", "name_failing_tests"): "a re-run of a failed check",
+    ("smoke.py", "_smoke"): "a repo's smoke command",
 }
 # The prosecutor's run is routed by decide._no_progress(), which these two reach with a missing token.
 PROSECUTOR_CALLERS = {("poll.py", "_dispatch_pr"), ("decide.py", "decide")}

@@ -74,8 +74,14 @@ Report an unrelated defect as its own block instead, independent of your verdict
 ```
 ### Unrelated defect found
 <a short, specific title for the new issue>
+Severity: <Critical, High, Standard or Low, alone on this line>
 <the body to file there -- precise enough to stand alone with no link back>
 ```
+
+Grade each with a severity from ADR-0021 (`docs/architecture/adr-0021.md`); a missing or invalid one counts as
+Standard. In the fleet's own repo the issue is held until an owner approves it. In every repo, what you file (this
+block or `### Remaining scope`) while reviewing the pull request of a review-filed issue is held too: the fleet does
+that itself, so file as usual.
 
 One block per distinct defect. Write it whatever your verdict ends up being.
 
@@ -167,6 +173,21 @@ Return exactly one of:
   though you cannot run it.
 
 `SURVIVES` is never a default and never a shrug.
+
+## Could not run tests
+
+If the environment stopped the tests from running (a missing library or tool, a wrong runtime version), add this
+section to your final message, before the VERDICT line, whatever your verdict. The fleet files it as a fleet fault.
+
+```
+### Could not run tests
+Cause: <the missing library, tool or version, on one line>
+Command: <the command you tried, on one line>
+```
+
+Write it only when the tests could not run, never when they ran and failed. Name only what is missing in `Cause`
+(for example `libcurl.so.4 is missing`), so a repeat is recognised. Do not put your section inside a code fence: a
+fenced one is ignored.
 
 ## Blocked by a precondition
 
