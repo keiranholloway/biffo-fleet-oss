@@ -214,7 +214,11 @@ Every key `config.toml` can hold is in [Config keys](../reference/config.md);
 
 ## Upgrading
 
-Back up nothing: state is rebuilt from GitHub. Then, depending on how you installed:
+For a container, follow [Upgrading](container.md#upgrading) on the container page instead.
+
+Back up nothing: state is rebuilt from GitHub. Your config, the App's key and the Claude login stay where they are, so
+you do not run `setup` again. Read `CHANGELOG.md` and the
+[notes for particular versions](container.md#notes-for-particular-versions) first. Then, depending on how you installed:
 
 **Package install** (`pip install biffo-fleet` or `pip install .` into a virtualenv):
 
@@ -223,6 +227,9 @@ pip install --upgrade biffo-fleet        # or, from a source checkout: git pull 
 biffo-fleet doctor
 systemctl --user restart biffo-fleet-poller.service
 ```
+
+To choose a version, or to go back to an earlier one, name it: `pip install biffo-fleet==X.Y.Z`, then the same last
+two commands.
 
 **Clone install** (the unit runs from a git clone):
 
@@ -235,8 +242,9 @@ systemctl --user restart biffo-fleet-poller.service
 
 If a release adds new keys to `config.example.toml`, they are optional: your config keeps working.
 If a release changes the unit template, re-run `biffo-fleet service install --force` and then
-`systemctl --user daemon-reload`. A fleet that has its own repo enabled upgrades itself on merge
-([Running](running.md)).
+`systemctl --user daemon-reload`. Give it every option you installed with, such as `--queue-url`, `--memory-max` and
+`--max-concurrency`: it rewrites both unit files, and an option you leave out gets its default (`18G` and 8 agents).
+A fleet that has its own repo enabled upgrades itself on merge ([Running](running.md)).
 
 ## Uninstalling
 

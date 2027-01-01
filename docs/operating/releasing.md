@@ -14,7 +14,9 @@ own `project.version`, as the release pull request below does (`scripts/check_ch
 1. Run `python3 scripts/gather_changelog.py X.Y.Z`. It gathers the fragments in `changelog.d/`, and
    anything listed under `Unreleased`, into a new `## [X.Y.Z]` section of `CHANGELOG.md` and deletes
    the fragments. Set `project.version` to `X.Y.Z`, check the result with
-   `python3 scripts/check_release.py vX.Y.Z`, and merge that.
+   `python3 scripts/check_release.py vX.Y.Z`. If an operator has to do something, or will see the fleet behave
+   differently, add the version to [Notes for particular versions](container.md#notes-for-particular-versions).
+   Merge that.
 2. Tag the merge commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
 The `Release` workflow then checks the tag against `pyproject.toml` and the changelog

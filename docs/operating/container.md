@@ -183,20 +183,109 @@ docker run --rm -v biffo-fleet-data:/data --entrypoint tar biffo-fleet -C /data 
 ## Upgrading
 
 **Self-deploy is off in the container.** A merge into the fleet's own repository changes nothing in a
-running container: upgrading means a new image. Update the source checkout, build, and replace the
-container. The volume is kept.
+running container: upgrading means a new image and a new container on the same volume. The GitHub App,
+the Claude login, your config and the enabled repos are all on the volume, so you do not run `setup`
+again, and nothing changes in GitHub's settings.
+
+Before you start:
+
+- Read the notes for every version after yours in `CHANGELOG.md`, and
+  [Notes for particular versions](#notes-for-particular-versions) below. This prints the version you run:
+
+    ```sh
+    docker exec biffo-fleet python3 -c 'import importlib.metadata as m; print(m.version("biffo-fleet"))'
+    ```
+
+- The `docker run` commands here have the values of [Install](#install). Where they start the fleet, keep the memory
+  limit and the environment settings you started your container with: put your own `--memory` and `--memory-swap` in
+  place of `20g`, and add every `-e` you used, such as `-e FLEET_MAX_CONCURRENCY=1`. The
+  [organisation guide](organisation.md#5-start-it), for example, starts with 8g and one job at a time. If you start the
+  container with anything else beyond Install's command, such as `-e ANTHROPIC_API_KEY`, add it to every `docker run`
+  here, `doctor` included. This prints your container's limit in bytes, then its environment (which includes any API
+  key):
+
+    ```sh
+    docker inspect -f '{{.HostConfig.Memory}} {{.Config.Env}}' biffo-fleet
+    ```
+
+- If you want a backup, make it as in [Persistence](#persistence).
+
+1. **Keep the current image** under a second name, so that you can [go back](#going-back-to-the-previous-version):
+
+    ```sh
+    docker tag biffo-fleet biffo-fleet:previous
+    ```
+
+    Do this once for each upgrade. If a later step fails and you start again, skip it, for an image of your own
+    too: step 2 moves the name to the new version, so tagging again would replace the copy you kept.
+
+2. **Get the new image** while the old container keeps working. Put the version you want in place of `X.Y.Z`:
+
+    ```sh
+    docker pull ghcr.io/keiranholloway/biffo-fleet-oss:X.Y.Z
+    docker tag ghcr.io/keiranholloway/biffo-fleet-oss:X.Y.Z biffo-fleet
+    ```
+
+    If you build from a source checkout instead: `git pull --ff-only && docker build -t biffo-fleet .`
+
+    If you run an image of your own built on this one, do step 1 for that image too, and then build it
+    again. Use its name in place of `biffo-fleet` as the image, the last word before any `doctor`, in the
+    commands below.
+
+3. **Check your config and login with the new image.** Do not go on until this passes; the old
+   container is still running and is not affected.
+
+    ```sh
+    docker run --rm --cap-drop ALL --security-opt no-new-privileges -v biffo-fleet-data:/data biffo-fleet doctor
+    ```
+
+4. **Replace the container.** `docker stop` waits for running agents to finish, which can take 20
+   minutes ([Stopping](#stopping)). `docker rm` removes the container, not the volume. In `docker run`, keep your
+   own memory limit and `-e` settings, as under "Before you start".
+
+    ```sh
+    docker stop biffo-fleet
+    docker rm biffo-fleet
+    docker run -d --name biffo-fleet --restart unless-stopped --stop-timeout 1260 --memory 20g --memory-swap 20g --cap-drop ALL --security-opt no-new-privileges -v biffo-fleet-data:/data biffo-fleet
+    docker logs -f biffo-fleet
+    ```
+
+5. **Check it.** The command above that prints the version should print the new one. Then give the fleet one
+   small issue and follow it to the end before you give it more work.
+
+Never remove the volume `biffo-fleet-data` in an upgrade: that deletes the App's key and the Claude login.
+
+### Going back to the previous version
+
+Start the image you kept in step 1, on the same volume. Here too, keep the memory limit and `-e` settings you
+started your container with, in place of the values shown:
 
 ```sh
-git pull --ff-only
-docker build -t biffo-fleet .
 docker stop biffo-fleet
 docker rm biffo-fleet
-docker run --rm -v biffo-fleet-data:/data biffo-fleet doctor
+docker tag biffo-fleet:previous biffo-fleet
 docker run -d --name biffo-fleet --restart unless-stopped --stop-timeout 1260 --memory 20g --memory-swap 20g --cap-drop ALL --security-opt no-new-privileges -v biffo-fleet-data:/data biffo-fleet
 ```
 
-If you use the published image, replace the first two commands with the `docker pull` and `docker tag`
-of [Install](#install).
+If you run an image of your own, such as `biffo-fleet-tools`, also run
+`docker tag biffo-fleet-tools:previous biffo-fleet-tools` before the `docker run`, and end the `docker run` with
+`biffo-fleet-tools` instead of `biffo-fleet`.
+
+An older version ignores config keys it does not know. Issues, comments and labels the newer version
+made on GitHub stay as they are.
+
+### Notes for particular versions
+
+**0.3.0**, from 0.2.1:
+
+- Nothing in your config has to change: every new key is optional (see `config.example.toml`).
+- A short test command per repo under `[smoke.commands]` lets `doctor` and each start of the poller check that
+  agents can run that repo's tests. `doctor` also warns when a repo declares a Node or Python version that the
+  agents do not run ([Toolchain warnings and faults](#toolchain-warnings-and-faults)).
+- More is held for you. What a review of a review-filed issue's pull request finds waits at `needs-human`
+  until an owner replies `Approve`. One issue, "Fleet held items", lists everything held.
+- An issue too large for one run is split by the fleet into 2 to 6 smaller ones.
+- An image of your own no longer needs `-o Acquire::Check-Valid-Until=false` for `apt-get update`.
 
 ## Uninstalling
 
@@ -303,7 +392,7 @@ Each result reads `package: path`. Here the package is `libcurl4t64`.
     file invalid.
 
 3. Run `doctor` in the new image. It checks out the repo's base branch, installs its dependencies and runs the
-   command:
+   command. Use the memory limit you start your container with, in place of `20g`:
 
     ```sh
     docker run --rm --cap-drop ALL --security-opt no-new-privileges --memory 20g --memory-swap 20g -v biffo-fleet-data:/data biffo-fleet-tools doctor
